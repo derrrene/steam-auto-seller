@@ -1834,6 +1834,10 @@ function connectSse() {
       triggerLoadInventory(true);
     }
   });
+  es.addEventListener('inventoryUpdated', (e) => {
+    state.inventory = JSON.parse(e.data);
+    renderInventoryExplorer();
+  });
   es.addEventListener('configUpdated', (e) => {
     state.config = JSON.parse(e.data);
     renderTopAndSidebar();

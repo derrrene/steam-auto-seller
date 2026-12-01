@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import SteamUser from 'steam-user';
 import SteamCommunity from 'steamcommunity';
 import SteamTotp from 'steam-totp';
-import { formatCurrencyAmount, getCurrencyInfo, parseSteamWalletInfoHtml } from '../utils/currencies.js';
+import { formatCurrencyAmount, getCurrencyByCountry, getCurrencyInfo, parseSteamWalletInfoHtml } from '../utils/currencies.js';
 import { logger } from './logger.js';
 
 export class SteamClientService extends EventEmitter {
@@ -15,6 +15,8 @@ export class SteamClientService extends EventEmitter {
     this.lastError = null;
     this.steamId = null;
     this.personaName = null;
+    this.accountCountry = null;
+    this.hasWallet = false;
     this.walletBalance = null;
     this.walletCurrency = null;
     this.walletUpdatedAt = null;
@@ -38,6 +40,8 @@ export class SteamClientService extends EventEmitter {
       lastError: this.lastError,
       steamId: this.steamId || secrets.steamId || null,
       personaName: this.personaName,
+      accountCountry: this.accountCountry,
+      hasWallet: this.hasWallet,
       walletBalance: this.walletBalance,
       walletCurrency: activeCurrency,
       walletFormatted:
@@ -99,25 +103,43 @@ export class SteamClientService extends EventEmitter {
       logger.success('steam', `Logged into Steam as ${this.steamId}`);
     });
 
-    this.client.on('accountInfo', (name) => {
+    this.client.on('accountInfo', (name, country) => {
       this.personaName = name;
+      if (country) {
+        this.accountCountry = country;
+        if (!this.walletCurrency) {
+          const info = getCurrencyByCountry(country);
+          this.walletCurrency = info;
+          const changed = this.configStore.applyDetectedCurrency(info.id);
+          if (this.walletBalance === null) this.walletBalance = 0;
+          this.walletUpdatedAt = new Date().toISOString();
+          logger.info(
+            'steam',
+            `Detected Steam region (${country}): ${info.code} | Wallet ${formatCurrencyAmount(this.walletBalance, info)}`
+          );
+          this.emit('walletUpdated', { currency: info, balance: this.walletBalance, currencyChanged: changed });
+        }
+      }
       this.emit('status', this.getStatus());
     });
 
     this.client.on('wallet', (hasWallet, currency, balance) => {
-      if (currency) {
-        const info = getCurrencyInfo(currency);
-        this.walletCurrency = info;
-        this.walletBalance = hasWallet && Number.isFinite(Number(balance)) ? Number(balance) : 0;
-        this.walletUpdatedAt = new Date().toISOString();
-        const changed = this.configStore.applyDetectedCurrency(info.id);
-        logger.info(
-          'steam',
-          `Detected Steam Wallet: ${formatCurrencyAmount(this.walletBalance, info)} (${info.code})`
-        );
-        this.emit('walletUpdated', { currency: info, balance: this.walletBalance, currencyChanged: changed });
-        this.emit('status', this.getStatus());
-      }
+      this.hasWallet = Boolean(hasWallet);
+      const info = currency
+        ? getCurrencyInfo(currency)
+        : this.walletCurrency || getCurrencyByCountry(this.accountCountry);
+      this.walletCurrency = info;
+      this.walletBalance = Number.isFinite(Number(balance)) ? Number(balance) : 0;
+      this.walletUpdatedAt = new Date().toISOString();
+      const changed = this.configStore.applyDetectedCurrency(info.id);
+      logger.info(
+        'steam',
+        `Detected Steam Wallet: ${formatCurrencyAmount(this.walletBalance, info)} (${info.code}${
+          this.hasWallet ? '' : ', unfunded'
+        })`
+      );
+      this.emit('walletUpdated', { currency: info, balance: this.walletBalance, currencyChanged: changed });
+      this.emit('status', this.getStatus());
     });
 
     this.client.on('refreshToken', (token) => {
@@ -158,8 +180,11 @@ export class SteamClientService extends EventEmitter {
       this._pendingGuardCallback = null;
 
       // Sync wallet immediately if steam-user already populated client.wallet before webSession
-      if (this.client?.wallet?.currency) {
-        const info = getCurrencyInfo(this.client.wallet.currency);
+      if (this.client?.wallet) {
+        this.hasWallet = Boolean(this.client.wallet.hasWallet);
+        const info = this.client.wallet.currency
+          ? getCurrencyInfo(this.client.wallet.currency)
+          : this.walletCurrency || getCurrencyByCountry(this.accountCountry);
         this.walletCurrency = info;
         this.walletBalance = Number.isFinite(Number(this.client.wallet.balance))
           ? Number(this.client.wallet.balance)

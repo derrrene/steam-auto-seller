@@ -53,6 +53,13 @@ async function bootstrap() {
       confirmationManager.startPolling();
       confirmationManager.checkAndProcess().catch(() => {});
     }
+    // Pre-load full inventory automatically right after connecting so Inventory & Charts is ready immediately
+    if (!configStore.getConfig().general.demoMode) {
+      autoSeller
+        .loadFullInventory()
+        .then((inv) => broadcast('inventoryUpdated', inv))
+        .catch((err) => logger.warn('scanner', `Auto-load inventory failed: ${err.message}`));
+    }
   });
 
   if (configStore.getConfig().general.autoScheduleEnabled) {

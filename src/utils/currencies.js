@@ -45,9 +45,57 @@ export const STEAM_CURRENCIES = {
   41: { id: 41, code: 'UYU', symbol: '$U', decimals: 2, suffix: false },
 };
 
+export const COUNTRY_TO_CURRENCY_ID = {
+  US: 1, PR: 1, GU: 1, VI: 1,
+  GB: 2, UK: 2,
+  DE: 3, FR: 3, NL: 3, BE: 3, ES: 3, IT: 3, PT: 3, AT: 3, FI: 3, IE: 3, GR: 3, SK: 3, SI: 3, EE: 3, LV: 3, LT: 3, LU: 3, MT: 3, CY: 3, HR: 3, SE: 3, DK: 3, CZ: 3, HU: 3, RO: 3, BG: 3,
+  CH: 4, LI: 4,
+  RU: 5,
+  PL: 6,
+  BR: 7,
+  JP: 8,
+  NO: 9,
+  ID: 10,
+  MY: 11,
+  PH: 12,
+  SG: 13,
+  TH: 14,
+  VN: 15,
+  KR: 16,
+  TR: 17,
+  UA: 18,
+  MX: 19,
+  CA: 20,
+  AU: 21,
+  NZ: 22,
+  CN: 23,
+  IN: 24,
+  CL: 25,
+  PE: 26,
+  CO: 27,
+  ZA: 28,
+  HK: 29,
+  TW: 30,
+  SA: 31,
+  AE: 32,
+  AR: 34,
+  IL: 35,
+  KZ: 37,
+  KW: 38,
+  QA: 39,
+  CR: 40,
+  UY: 41,
+};
+
 export function getCurrencyInfo(currencyId) {
   const num = Number(currencyId);
   return STEAM_CURRENCIES[num] || STEAM_CURRENCIES[1];
+}
+
+export function getCurrencyByCountry(countryCode) {
+  if (!countryCode || typeof countryCode !== 'string') return STEAM_CURRENCIES[1];
+  const id = COUNTRY_TO_CURRENCY_ID[countryCode.trim().toUpperCase()] || 1;
+  return getCurrencyInfo(id);
 }
 
 export function formatCurrencyAmount(amount, currencyInfo = STEAM_CURRENCIES[1]) {

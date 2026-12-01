@@ -9,6 +9,7 @@ import {
 } from '../src/utils/steamFees.js';
 import {
   formatCurrencyAmount,
+  getCurrencyByCountry,
   getCurrencyInfo,
   parseSteamWalletInfoHtml,
 } from '../src/utils/currencies.js';
@@ -194,6 +195,11 @@ test('Currency mapper formats currencies and parses Steam wallet HTML', () => {
   const parsed = parseSteamWalletInfoHtml(html);
   assert.equal(parsed.currencyCode, 'CAD');
   assert.equal(parsed.balance, 19.25);
+
+  assert.equal(getCurrencyByCountry('US').code, 'USD');
+  assert.equal(getCurrencyByCountry('CA').code, 'CAD');
+  assert.equal(getCurrencyByCountry('DE').code, 'EUR');
+  assert.equal(getCurrencyByCountry('GB').code, 'GBP');
 });
 
 test('Confirmation price parser supports multiple Steam currencies', () => {
