@@ -17,17 +17,18 @@ function describeConfirmationType(type) {
  * "Sell - $0.14 ($0.12)" or "List item for $2.35".
  */
 export function extractPriceFromConfirmation(conf) {
-  const fields = [conf.receiving, conf.title, ...(Array.isArray(conf.summary) ? conf.summary : [])];
+  const fields = [conf.title, conf.receiving, ...(Array.isArray(conf.summary) ? conf.summary : [])];
+  let maxFound = null;
   for (const field of fields) {
     if (typeof field !== 'string') continue;
-    // Match currency amounts like $0.14 or $12.50
-    const match = field.match(/\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/);
-    if (match) {
+    for (const match of field.matchAll(/\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/g)) {
       const val = parseSteamPriceString(match[1]);
-      if (val !== null) return val;
+      if (val !== null && (maxFound === null || val > maxFound)) {
+        maxFound = val;
+      }
     }
   }
-  return null;
+  return maxFound;
 }
 
 export class ConfirmationManager extends EventEmitter {
