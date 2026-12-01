@@ -406,7 +406,7 @@ function renderScanResults() {
       const item = scan.skipped.find(
         (i) => String(i.appId) === tr.dataset.skipAppid && i.marketHashName === tr.dataset.skipName
       );
-      if (item && item.marketable) openPriceChartModal(item);
+      if (item) openPriceChartModal(item);
     });
   });
 
@@ -1350,9 +1350,7 @@ function renderInventoryExplorer() {
           <td>${changeHtml}</td>
           <td>${spark ? buildSparklineSvg(spark) : '<span class="muted">Click to load</span>'}</td>
           <td>
-            <button type="button" class="btn secondary btn-sm btn-open-chart" data-row-idx="${idx}" ${
-        !item.marketable ? 'disabled' : ''
-      }>View Graph</button>
+            <button type="button" class="btn secondary btn-sm btn-open-chart" data-row-idx="${idx}">View Graph</button>
           </td>
         </tr>
       `;
@@ -1362,7 +1360,7 @@ function renderInventoryExplorer() {
   tbody.querySelectorAll('tr[data-row-idx]').forEach((tr) => {
     tr.addEventListener('click', () => {
       const row = rows[Number(tr.dataset.rowIdx)];
-      if (row && row.marketable) openPriceChartModal(row);
+      if (row) openPriceChartModal(row);
     });
   });
 }
@@ -1422,6 +1420,14 @@ async function openPriceChartModal(item) {
       }),
     });
     state.chartData = res.chart;
+
+    // Pick a timeframe that actually has chart points if the current one is too sparse
+    const currentPts = res.chart?.timeframes?.[state.chartTimeframe]?.points?.length || 0;
+    if (currentPts < 2) {
+      const order = ['30d', '90d', '365d', 'all', '7d'];
+      const bestTf = order.find((k) => (res.chart?.timeframes?.[k]?.points?.length || 0) >= 2);
+      if (bestTf) state.chartTimeframe = bestTf;
+    }
 
     // Sync fetched 7d summary back into inventory list immediately
     if (state.inventory?.items && res.chart?.timeframes?.['7d']?.stats) {
@@ -1713,8 +1719,8 @@ async function triggerLoadInventory(silent = false) {
 document.getElementById('btnLoadInventory').addEventListener('click', () => triggerLoadInventory(false));
 
 document.getElementById('btnFetchAllPrices').addEventListener('click', async () => {
-  const rows = getFilteredInventoryRows().filter((r) => r.marketable);
-  if (rows.length === 0) return toast('No marketable items in current filter.', 'info');
+  const rows = getFilteredInventoryRows();
+  if (rows.length === 0) return toast('No items in current filter.', 'info');
   const wrap = document.getElementById('priceProgressWrap');
   wrap.classList.remove('hidden');
   document.getElementById('priceProgressText').textContent = `Starting price lookup for ${rows.length} item(s)...`;

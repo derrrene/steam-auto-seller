@@ -150,9 +150,7 @@ export class AutoSellerService extends EventEmitter {
           totalCopies,
         });
 
-        const cached = item.marketable
-          ? this.pricingEngine.getCachedSummary(plugin.appId, item.marketHashName, lookbackDays)
-          : null;
+        const cached = this.pricingEngine.getCachedSummary(plugin.appId, item.marketHashName, lookbackDays);
 
         const pricing = cached
           ? computeTargetListingPrice(
@@ -223,12 +221,12 @@ export class AutoSellerService extends EventEmitter {
     const sourceItems =
       Array.isArray(requestedItems) && requestedItems.length > 0
         ? requestedItems
-        : (this.lastFullInventory?.items || []).filter((i) => i.marketable);
+        : this.lastFullInventory?.items || [];
 
     // Deduplicate by appId:marketHashName so copies only fetch once
     const uniqueMap = new Map();
     for (const item of sourceItems) {
-      if (item.marketable === false) continue;
+      if (!item?.marketHashName) continue;
       const key = `${item.appId}:${item.marketHashName}`;
       if (!uniqueMap.has(key)) {
         uniqueMap.set(key, item);
