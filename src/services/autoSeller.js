@@ -87,6 +87,11 @@ export class AutoSellerService extends EventEmitter {
     }
   }
 
+  clearCachedViews() {
+    this.lastScanResult = null;
+    this.lastFullInventory = null;
+  }
+
   /**
    * Load ALL items across all (or requested) game plugins so the user can preview
    * their entire inventory, inspect cached prices, and view price history graphs.
@@ -551,7 +556,7 @@ export class AutoSellerService extends EventEmitter {
   /**
    * List matched items on Steam Market (or simulate in Dry-Run / Demo Mode).
    */
-  async sellItems(items) {
+  async sellItems(items, { maxItemsOverride = null } = {}) {
     if (this.isSelling) {
       throw new Error('A selling batch is already running.');
     }
@@ -562,7 +567,10 @@ export class AutoSellerService extends EventEmitter {
     const config = this.configStore.getConfig();
     const dryRun = Boolean(config.general.dryRun);
     const demoMode = Boolean(config.general.demoMode);
-    const maxPerRun = Math.max(1, Number(config.general.maxListingsPerRun || 25));
+    const maxPerRun = Math.max(
+      1,
+      Number(maxItemsOverride ?? config.general.maxListingsPerRun ?? 25)
+    );
     const delayMs = Math.max(500, Number(config.general.listingDelayMs || 2500));
 
     if (!dryRun && !demoMode && !this.steamClient.isLoggedIn()) {

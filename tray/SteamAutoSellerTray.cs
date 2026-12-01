@@ -24,21 +24,54 @@ namespace SteamAutoSellerTray
 
             string appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             string url = "http://127.0.0.1:" + DefaultPort;
+            string runJobId = ParseRunJobArg(args);
 
             bool createdNew = false;
             using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
             {
                 if (!createdNew)
                 {
-                    // Another instance is already running - simply open the dashboard and exit.
-                    OpenBrowser(url);
+                    // Another instance is already running.
+                    // If user double-clicked the icon, open the dashboard; if Windows Task Scheduler
+                    // fired a timed job while already running, let the running server handle it silently.
+                    if (string.IsNullOrEmpty(runJobId))
+                    {
+                        OpenBrowser(url);
+                    }
                     return;
                 }
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayAppContext(appDir, DefaultPort));
+                Application.Run(new TrayAppContext(appDir, DefaultPort, runJobId));
             }
+        }
+
+        private static string ParseRunJobArg(string[] args)
+        {
+            if (args == null) return null;
+            for (int i = 0; i < args.Length - 1; i++)
+            {
+                if (string.Equals(args[i], "--run-job", StringComparison.OrdinalIgnoreCase))
+                {
+                    string id = args[i + 1] != null ? args[i + 1].Trim() : "";
+                    if (id.Length > 0 && id.Length <= 48)
+                    {
+                        bool safe = true;
+                        for (int j = 0; j < id.Length; j++)
+                        {
+                            char c = id[j];
+                            if (!(char.IsLetterOrDigit(c) || c == '-' || c == '_'))
+                            {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        if (safe) return id;
+                    }
+                }
+            }
+            return null;
         }
 
         public static void OpenBrowser(string url)
@@ -157,6 +190,7 @@ namespace SteamAutoSellerTray
         private readonly string dashboardUrl;
         private readonly string dataDir;
         private readonly string logFile;
+        private readonly string startupJobId;
         private readonly object logLock = new object();
 
         private NotifyIcon trayIcon;
@@ -166,10 +200,11 @@ namespace SteamAutoSellerTray
         private volatile bool shuttingDown = false;
         private volatile bool restartingManually = false;
 
-        public TrayAppContext(string appDir, int port)
+        public TrayAppContext(string appDir, int port, string startupJobId)
         {
             this.appDir = appDir;
             this.port = port;
+            this.startupJobId = startupJobId;
             this.dashboardUrl = "http://127.0.0.1:" + port;
             this.dataDir = Path.Combine(appDir, "data");
             this.logFile = Path.Combine(this.dataDir, "server.log");
@@ -185,7 +220,8 @@ namespace SteamAutoSellerTray
 
             BuildTrayUi();
             Application.ApplicationExit += OnApplicationExit;
-            StartServer(true);
+            bool isTimedAutoStart = !string.IsNullOrEmpty(this.startupJobId);
+            StartServer(!isTimedAutoStart, this.startupJobId);
         }
 
         private void BuildTrayUi()
@@ -356,11 +392,10 @@ namespace SteamAutoSellerTray
             return false;
         }
 
-        private void StartServer(bool openBrowserWhenReady)
+        private void StartServer(bool openBrowserWhenReady, string runJobId)
         {
             if (shuttingDown) return;
 
-            // If port is already listening (e.g. manually started via npm start), just open dashboard
             if (IsPortListening())
             {
                 SetUiStatus("Steam Auto-Seller - Running", "Steam Auto-Seller (Running)");
@@ -394,12 +429,17 @@ namespace SteamAutoSellerTray
                 return;
             }
 
-            SetUiStatus("Steam Auto-Seller - Starting...", "Steam Auto-Seller (Starting...)");
-            AppendLog("[TRAY] Launching " + nodeExe + " src/server.js");
+            bool isJobMode = !string.IsNullOrEmpty(runJobId);
+            string nodeArgs = isJobMode ? "\"src\\server.js\" --run-job " + runJobId : "\"src\\server.js\"";
+            SetUiStatus(
+                isJobMode ? "Steam Auto-Seller - Timed Job..." : "Steam Auto-Seller - Starting...",
+                isJobMode ? "Steam Auto-Seller (Timed Job)" : "Steam Auto-Seller (Starting...)"
+            );
+            AppendLog("[TRAY] Launching " + nodeExe + " " + nodeArgs);
 
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = nodeExe;
-            psi.Arguments = "\"src\\server.js\"";
+            psi.Arguments = nodeArgs;
             psi.WorkingDirectory = appDir;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -480,7 +520,7 @@ namespace SteamAutoSellerTray
             if (code == 42)
             {
                 Thread.Sleep(600);
-                StartServer(false);
+                StartServer(false, null);
                 return;
             }
 
@@ -529,7 +569,7 @@ namespace SteamAutoSellerTray
             restartingManually = true;
             StopNodeProcess();
             restartingManually = false;
-            StartServer(true);
+            StartServer(true, null);
         }
 
         private void QuitApp()

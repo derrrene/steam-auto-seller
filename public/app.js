@@ -3,6 +3,8 @@ const state = {
   config: null,
   currencies: [],
   account: null,
+  accounts: { activeAccountId: null, accounts: [] },
+  editingAccountId: null, // null = active account, '__new__' = adding a brand-new account
   steam: null,
   seller: null,
   confirmations: null,
@@ -10,6 +12,7 @@ const state = {
   lastScan: null,
   inventory: null,
   history: null,
+  timedSells: { isWindows: true, jobs: [], activeRun: null },
   update: null,
   updateDismissed: false,
   selectedAssetIds: new Set(),
@@ -241,6 +244,32 @@ function renderTopAndSidebar() {
     sideConnectBtn.classList.toggle('hidden', !showConnect);
     const hasSaved = Boolean(state.account?.hasRefreshToken || state.account?.hasPassword);
     sideConnectBtn.textContent = hasSaved ? 'Reconnect to Steam' : 'Sign In to Steam';
+  }
+
+  // Sidebar multi-account switcher
+  const accSel = document.getElementById('sidebarAccountSelect');
+  const savedAccounts = state.accounts?.accounts || [];
+  if (accSel) {
+    accSel.classList.toggle('hidden', savedAccounts.length === 0);
+    if (savedAccounts.length > 0) {
+      accSel.innerHTML =
+        savedAccounts
+          .map(
+            (a) =>
+              `<option value="${esc(a.id)}" ${a.id === state.accounts.activeAccountId ? 'selected' : ''}>${esc(
+                a.label || a.username || a.id
+              )}</option>`
+          )
+          .join('') + '<option value="__add_new__">+ Add Another Account...</option>';
+    }
+  }
+
+  // Timed sells nav badge
+  const enabledTimed = (state.timedSells?.jobs || []).filter((j) => j.enabled).length;
+  const timedBadge = document.getElementById('navTimedCount');
+  if (timedBadge) {
+    timedBadge.textContent = String(enabledTimed);
+    timedBadge.classList.toggle('hidden', enabledTimed === 0);
   }
 
   // Guard prompt in Setup tab
@@ -717,18 +746,338 @@ function renderHistory() {
           .join('');
 }
 
+function renderAccountsManager() {
+  const listEl = document.getElementById('accountsList');
+  if (!listEl) return;
+  const accounts = state.accounts?.accounts || [];
+  const activeId = state.accounts?.activeAccountId;
+
+  if (accounts.length === 0) {
+    listEl.innerHTML = '<div class="empty-cell">No Steam accounts saved yet. Add your first account below.</div>';
+    return;
+  }
+
+  listEl.innerHTML = accounts
+    .map((acc) => {
+      const isActive = acc.id === activeId;
+      const isConnected = isActive && state.steam?.status === 'connected';
+      return `
+        <div class="account-card ${isActive ? 'active' : ''}">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px">
+            <strong>${esc(acc.label || acc.username || 'Steam Account')}</strong>
+            ${
+              isConnected
+                ? '<span class="plan-badge auto">Connected</span>'
+                : isActive
+                ? '<span class="tag-badge" style="color:var(--accent)">Active</span>'
+                : ''
+            }
+          </div>
+          <div class="muted">${esc(acc.username || '(no username yet)')}</div>
+          <div class="badges-row">
+            ${acc.hasPassword ? '<span class="tag-badge">Password</span>' : ''}
+            ${acc.hasRefreshToken ? '<span class="tag-badge">Auto-Login Token</span>' : ''}
+            ${acc.hasSharedSecret ? '<span class="tag-badge">2FA Codes</span>' : ''}
+            ${acc.hasIdentitySecret ? '<span class="tag-badge">Auto-Confirm</span>' : ''}
+          </div>
+          <div class="btn-row" style="margin-top:4px">
+            ${
+              !isActive
+                ? `<button type="button" class="btn primary btn-sm btn-acc-select" data-id="${esc(acc.id)}">Switch &amp; Connect</button>`
+                : `<button type="button" class="btn secondary btn-sm btn-acc-edit" data-id="${esc(acc.id)}">Edit</button>`
+            }
+            ${
+              !isActive
+                ? `<button type="button" class="btn secondary btn-sm btn-acc-edit" data-id="${esc(acc.id)}">Edit</button>`
+                : ''
+            }
+            <button type="button" class="btn danger btn-sm btn-acc-del" data-id="${esc(acc.id)}">Delete</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('.btn-acc-select').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/accounts/${encodeURIComponent(btn.dataset.id)}/select`, {
+          method: 'POST',
+          body: JSON.stringify({ autoConnect: true }),
+        });
+        state.editingAccountId = null;
+        await refreshFullState();
+        toast('Switched Steam account!', 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  listEl.querySelectorAll('.btn-acc-edit').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.editingAccountId = btn.dataset.id;
+      renderAccountForm();
+      document.getElementById('credLabel')?.focus();
+    });
+  });
+
+  listEl.querySelectorAll('.btn-acc-del').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!window.confirm('Delete this Steam account from your local encrypted vault?')) return;
+      try {
+        await api(`/api/accounts/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
+        if (state.editingAccountId === btn.dataset.id) state.editingAccountId = null;
+        await refreshFullState();
+        toast('Account removed.', 'info');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+}
+
 function renderAccountForm() {
-  if (!state.account) return;
-  document.getElementById('credUsername').value = state.account.username || '';
-  document.getElementById('credPassword').placeholder = state.account.hasPassword
+  renderAccountsManager();
+  const modeBadge = document.getElementById('credFormModeBadge');
+  const titleEl = document.getElementById('credFormTitle');
+  const saveBtn = document.getElementById('btnSaveCreds');
+  const hiddenId = document.getElementById('credEditingId');
+
+  if (state.editingAccountId === '__new__') {
+    hiddenId.value = '__new__';
+    titleEl.textContent = 'Add New Steam Account';
+    modeBadge.textContent = 'New Account';
+    saveBtn.textContent = 'Add Account Locally';
+    document.getElementById('credLabel').value = '';
+    document.getElementById('credUsername').value = '';
+    document.getElementById('credPassword').placeholder = 'Enter Steam password';
+    document.getElementById('credSharedSecret').placeholder = 'Base64 shared_secret (optional)';
+    document.getElementById('credIdentitySecret').placeholder = 'Base64 identity_secret (optional)';
+    return;
+  }
+
+  const targetAcc =
+    (state.accounts?.accounts || []).find((a) => a.id === state.editingAccountId) || state.account;
+
+  hiddenId.value = targetAcc?.id || '';
+  titleEl.textContent = targetAcc?.id ? `Edit Account: ${targetAcc.label || targetAcc.username}` : '1. Add Your First Steam Account';
+  modeBadge.textContent = targetAcc?.id === state.accounts?.activeAccountId ? 'Active Account' : targetAcc?.id ? 'Editing Saved Account' : 'New Account';
+  saveBtn.textContent = targetAcc?.id ? 'Save Account Changes' : 'Save Account Locally';
+
+  document.getElementById('credLabel').value = targetAcc?.label || '';
+  document.getElementById('credUsername').value = targetAcc?.username || '';
+  document.getElementById('credPassword').placeholder = targetAcc?.hasPassword
     ? '•••••••• (saved locally)'
     : 'Enter Steam password';
-  document.getElementById('credSharedSecret').placeholder = state.account.hasSharedSecret
+  document.getElementById('credSharedSecret').placeholder = targetAcc?.hasSharedSecret
     ? '•••••••• (saved locally)'
     : 'Base64 shared_secret from .maFile';
-  document.getElementById('credIdentitySecret').placeholder = state.account.hasIdentitySecret
+  document.getElementById('credIdentitySecret').placeholder = targetAcc?.hasIdentitySecret
     ? '•••••••• (saved locally)'
     : 'Base64 identity_secret from .maFile';
+}
+
+// --- Timed Sells Rendering ---
+function computeWarmupPreview(sellTime, warmupMins) {
+  const parts = String(sellTime || '11:00').split(':').map(Number);
+  const h = Number.isFinite(parts[0]) ? parts[0] : 11;
+  const m = Number.isFinite(parts[1]) ? parts[1] : 0;
+  const offset = Math.max(0, Math.min(60, Number(warmupMins) || 0));
+  const total = ((h * 60 + m - offset) % 1440 + 1440) % 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function updateTimedSellPreviewText() {
+  const el = document.getElementById('timedPreviewText');
+  if (!el) return;
+  const sellTime = document.getElementById('timedJobSellTime')?.value || '11:00';
+  const warmup = Number(document.getElementById('timedJobWarmup')?.value || 5);
+  const maxItems = Number(document.getElementById('timedJobMaxItems')?.value || 100);
+  const shutdownMode = document.getElementById('timedJobShutdownMode')?.value || 'auto_started_only';
+  const warmupTime = computeWarmupPreview(sellTime, warmup);
+  const shutdownTxt =
+    shutdownMode === 'never'
+      ? 'keeps server running'
+      : shutdownMode === 'always'
+      ? 'turns server off after selling'
+      : 'turns server back off if auto-started';
+  el.innerHTML = `Server turns on at <strong>${esc(warmupTime)}</strong> &rarr; sells up to <strong>${esc(
+    maxItems
+  )}</strong> matched item(s) at <strong>${esc(sellTime)}</strong> &rarr; ${esc(shutdownTxt)}.`;
+}
+
+function renderTimedSells() {
+  // Sync Account & Plugin dropdowns in the Timed Sell form
+  const accSel = document.getElementById('timedJobAccount');
+  if (accSel) {
+    const prev = accSel.value || 'active';
+    const saved = state.accounts?.accounts || [];
+    accSel.innerHTML =
+      '<option value="active">Active Account</option>' +
+      '<option value="all">All Saved Accounts (Sequential)</option>' +
+      saved.map((a) => `<option value="${esc(a.id)}">${esc(a.label || a.username || a.id)}</option>`).join('');
+    if (Array.from(accSel.options).some((o) => o.value === prev)) accSel.value = prev;
+  }
+
+  const plugSel = document.getElementById('timedJobPlugin');
+  if (plugSel && state.plugins.length > 0) {
+    const prev = plugSel.value || 'banana';
+    plugSel.innerHTML =
+      state.plugins.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('') +
+      '<option value="all">All Enabled Games</option>';
+    if (Array.from(plugSel.options).some((o) => o.value === prev)) plugSel.value = prev;
+  }
+
+  updateTimedSellPreviewText();
+
+  // Active timed run banner
+  const activeRun = state.timedSells?.activeRun;
+  const runBanner = document.getElementById('activeTimedRunBanner');
+  if (runBanner) {
+    runBanner.classList.toggle('hidden', !activeRun);
+    if (activeRun) {
+      document.getElementById('activeTimedRunTitle').textContent = `Timed Sell Active: ${activeRun.jobName}`;
+      document.getElementById('activeTimedRunDesc').textContent = `${activeRun.phase.toUpperCase()} — ${
+        activeRun.progressText || ''
+      }`;
+    }
+  }
+
+  const listEl = document.getElementById('timedJobsList');
+  if (!listEl) return;
+  const jobs = state.timedSells?.jobs || [];
+  if (jobs.length === 0) {
+    listEl.innerHTML =
+      '<div class="empty-cell">No timed sell schedules yet. Create one on the left (e.g. sell 100 Bananas at 11:00 AM daily).</div>';
+    return;
+  }
+
+  const accMap = Object.fromEntries((state.accounts?.accounts || []).map((a) => [a.id, a.label || a.username]));
+  const plugMap = Object.fromEntries(state.plugins.map((p) => [p.id, p.name]));
+  const freqLabels = { daily: 'Every Day', weekdays: 'Weekdays', weekends: 'Weekends', once: 'One Time' };
+  const shutLabels = {
+    auto_started_only: 'Auto-off if started for job',
+    always: 'Always turns server off',
+    never: 'Stays running',
+  };
+
+  listEl.innerHTML = jobs
+    .map((j) => {
+      const accLabel =
+        j.accountId === 'all' ? 'All Saved Accounts' : j.accountId === 'active' ? 'Active Account' : accMap[j.accountId] || j.accountId;
+      const gameLabel = j.pluginId === 'all' ? 'All Enabled Games' : plugMap[j.pluginId] || j.pluginId;
+      const winBadge = j.windowsTask?.synced
+        ? `<span class="plan-badge auto">Windows Auto-Start ${esc(j.warmupTime)}</span>`
+        : j.autoStartWithWindowsTask && j.enabled
+        ? `<span class="plan-badge hold" title="${esc(j.windowsTask?.error || '')}">Task Pending</span>`
+        : '<span class="tag-badge">In-App Only</span>';
+
+      return `
+        <div class="timed-job-card ${j.enabled ? '' : 'disabled'}">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap">
+            <div>
+              <strong>${esc(j.name)}</strong>
+              <div class="muted" style="margin-top:2px">
+                Turns on <strong>${esc(j.warmupTime)}</strong> &rarr; Sells up to <strong>${j.maxItems}</strong> ${esc(
+        gameLabel
+      )} item(s) at <strong>${esc(j.sellTime)}</strong> (${esc(freqLabels[j.frequency] || j.frequency)})
+              </div>
+            </div>
+            ${winBadge}
+          </div>
+          <div class="badges-row">
+            <span class="tag-badge">Account: ${esc(accLabel)}</span>
+            <span class="tag-badge">${esc(shutLabels[j.shutdownMode] || j.shutdownMode)}</span>
+            ${j.enabled ? '<span class="plan-badge auto">Enabled</span>' : '<span class="tag-badge">Paused</span>'}
+          </div>
+          ${
+            j.lastRunAt
+              ? `<div class="muted">Last run ${new Date(j.lastRunAt).toLocaleString()} (${esc(j.lastRunStatus || '')}): ${esc(
+                  j.lastRunSummary || ''
+                )}</div>`
+              : ''
+          }
+          <div class="btn-row" style="margin-top:4px">
+            <button type="button" class="btn primary btn-sm btn-timed-run" data-id="${esc(j.id)}" ${
+        activeRun ? 'disabled' : ''
+      }>Run Now</button>
+            <button type="button" class="btn secondary btn-sm btn-timed-toggle" data-id="${esc(j.id)}">${
+        j.enabled ? 'Pause' : 'Enable'
+      }</button>
+            <button type="button" class="btn secondary btn-sm btn-timed-edit" data-id="${esc(j.id)}">Edit</button>
+            <button type="button" class="btn danger btn-sm btn-timed-del" data-id="${esc(j.id)}">Delete</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('.btn-timed-run').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/timed-sells/${encodeURIComponent(btn.dataset.id)}/run-now`, { method: 'POST' });
+        toast('Started timed sell job now!', 'info');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  listEl.querySelectorAll('.btn-timed-toggle').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const job = jobs.find((x) => x.id === btn.dataset.id);
+      if (!job) return;
+      try {
+        const res = await api('/api/timed-sells', {
+          method: 'POST',
+          body: JSON.stringify({ ...job, enabled: !job.enabled }),
+        });
+        state.timedSells = res.timedSells;
+        renderTopAndSidebar();
+        renderTimedSells();
+        toast(job.enabled ? 'Paused schedule & removed Windows task.' : 'Enabled schedule & synced Windows task.', 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  listEl.querySelectorAll('.btn-timed-edit').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const job = jobs.find((x) => x.id === btn.dataset.id);
+      if (!job) return;
+      document.getElementById('timedJobId').value = job.id;
+      document.getElementById('timedJobName').value = job.name;
+      document.getElementById('timedJobAccount').value = job.accountId || 'active';
+      document.getElementById('timedJobPlugin').value = job.pluginId || 'banana';
+      document.getElementById('timedJobMaxItems').value = job.maxItems || 100;
+      document.getElementById('timedJobFrequency').value = job.frequency || 'daily';
+      document.getElementById('timedJobSellTime').value = job.sellTime || '11:00';
+      document.getElementById('timedJobWarmup').value = job.warmupMinutes ?? 5;
+      document.getElementById('timedJobShutdownMode').value = job.shutdownMode || 'auto_started_only';
+      document.getElementById('timedJobWindowsTask').checked = job.autoStartWithWindowsTask !== false;
+      document.getElementById('timedJobEnabled').checked = job.enabled !== false;
+      document.getElementById('timedFormHeading').textContent = `Edit Schedule: ${job.name}`;
+      document.getElementById('btnTimedResetForm').classList.remove('hidden');
+      updateTimedSellPreviewText();
+    });
+  });
+
+  listEl.querySelectorAll('.btn-timed-del').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!window.confirm('Delete this timed sell schedule and its Windows Scheduled Task?')) return;
+      try {
+        const res = await api(`/api/timed-sells/${encodeURIComponent(btn.dataset.id)}`, { method: 'DELETE' });
+        state.timedSells = res.timedSells;
+        renderTopAndSidebar();
+        renderTimedSells();
+        toast('Deleted timed sell schedule.', 'info');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
 }
 
 function renderUpdateStatus() {
@@ -989,10 +1338,43 @@ document.getElementById('btnClearHistory').addEventListener('click', async () =>
   toast('Cleared history.', 'info');
 });
 
-// Account setup form
+// Sidebar Account Switcher
+document.getElementById('sidebarAccountSelect').addEventListener('change', async (e) => {
+  const val = e.target.value;
+  if (val === '__add_new__') {
+    state.editingAccountId = '__new__';
+    renderAccountForm();
+    document.querySelector('.nav-btn[data-tab="setup"]')?.click();
+    return;
+  }
+  if (!val || val === state.accounts?.activeAccountId) return;
+  try {
+    await api(`/api/accounts/${encodeURIComponent(val)}/select`, {
+      method: 'POST',
+      body: JSON.stringify({ autoConnect: true }),
+    });
+    state.editingAccountId = null;
+    await refreshFullState();
+    toast('Switched Steam account!', 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+// Multi-account setup form
+document.getElementById('btnNewAccountMode').addEventListener('click', () => {
+  state.editingAccountId = '__new__';
+  renderAccountForm();
+  document.getElementById('credLabel')?.focus();
+});
+
 document.getElementById('credentialsForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const payload = { username: document.getElementById('credUsername').value.trim() };
+  const editId = document.getElementById('credEditingId').value;
+  const payload = {
+    label: document.getElementById('credLabel').value.trim(),
+    username: document.getElementById('credUsername').value.trim(),
+  };
   const pw = document.getElementById('credPassword').value;
   const ss = document.getElementById('credSharedSecret').value.trim();
   const is = document.getElementById('credIdentitySecret').value.trim();
@@ -1001,15 +1383,79 @@ document.getElementById('credentialsForm').addEventListener('submit', async (e) 
   if (is) payload.identitySecret = is;
 
   try {
-    await api('/api/account/credentials', { method: 'POST', body: JSON.stringify(payload) });
+    if (editId === '__new__') {
+      await api('/api/accounts', { method: 'POST', body: JSON.stringify({ ...payload, setActive: true }) });
+      state.editingAccountId = null;
+      toast('Added new Steam account!', 'success');
+    } else if (editId) {
+      await api(`/api/accounts/${encodeURIComponent(editId)}`, { method: 'POST', body: JSON.stringify(payload) });
+      toast('Saved account changes!', 'success');
+    } else {
+      await api('/api/account/credentials', { method: 'POST', body: JSON.stringify(payload) });
+      toast('Saved Steam account locally!', 'success');
+    }
     document.getElementById('credPassword').value = '';
     document.getElementById('credSharedSecret').value = '';
     document.getElementById('credIdentitySecret').value = '';
     await refreshFullState();
-    toast('Saved Steam credentials locally!', 'success');
   } catch (err) {
     toast(err.message, 'error');
   }
+});
+
+// Timed Sells form listeners
+['timedJobSellTime', 'timedJobWarmup', 'timedJobMaxItems', 'timedJobShutdownMode'].forEach((id) => {
+  document.getElementById(id)?.addEventListener('input', updateTimedSellPreviewText);
+  document.getElementById(id)?.addEventListener('change', updateTimedSellPreviewText);
+});
+
+function resetTimedSellForm() {
+  document.getElementById('timedJobId').value = '';
+  document.getElementById('timedJobName').value = '';
+  document.getElementById('timedJobMaxItems').value = 100;
+  document.getElementById('timedJobSellTime').value = '11:00';
+  document.getElementById('timedJobWarmup').value = 5;
+  document.getElementById('timedJobFrequency').value = 'daily';
+  document.getElementById('timedJobShutdownMode').value = 'auto_started_only';
+  document.getElementById('timedJobWindowsTask').checked = true;
+  document.getElementById('timedJobEnabled').checked = true;
+  document.getElementById('timedFormHeading').textContent = 'Create Timed Sell Schedule';
+  document.getElementById('btnTimedResetForm').classList.add('hidden');
+  updateTimedSellPreviewText();
+}
+
+document.getElementById('btnTimedResetForm').addEventListener('click', resetTimedSellForm);
+
+document.getElementById('timedSellForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const payload = {
+    id: document.getElementById('timedJobId').value || undefined,
+    name: document.getElementById('timedJobName').value.trim(),
+    accountId: document.getElementById('timedJobAccount').value,
+    pluginId: document.getElementById('timedJobPlugin').value,
+    maxItems: Number(document.getElementById('timedJobMaxItems').value || 100),
+    frequency: document.getElementById('timedJobFrequency').value,
+    sellTime: document.getElementById('timedJobSellTime').value,
+    warmupMinutes: Number(document.getElementById('timedJobWarmup').value || 5),
+    shutdownMode: document.getElementById('timedJobShutdownMode').value,
+    autoStartWithWindowsTask: document.getElementById('timedJobWindowsTask').checked,
+    enabled: document.getElementById('timedJobEnabled').checked,
+  };
+  try {
+    const res = await api('/api/timed-sells', { method: 'POST', body: JSON.stringify(payload) });
+    state.timedSells = res.timedSells;
+    resetTimedSellForm();
+    renderTopAndSidebar();
+    renderTimedSells();
+    toast('Saved timed sell schedule & synced Windows Task Scheduler!', 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btnCancelTimedRun').addEventListener('click', async () => {
+  await api('/api/timed-sells/cancel', { method: 'POST' });
+  toast('Cancelling active timed sell run...', 'info');
 });
 
 document.getElementById('btnConnectSteam').addEventListener('click', async () => {
@@ -1056,9 +1502,19 @@ document.getElementById('maFileInput').addEventListener('change', async (e) => {
 document.getElementById('btnImportMaFile').addEventListener('click', async () => {
   const raw = document.getElementById('maFileTextarea').value.trim();
   if (!raw) return toast('Paste or choose a .maFile first.', 'error');
+  const createNew = Boolean(document.getElementById('maFileCreateNew')?.checked);
+  const editId = document.getElementById('credEditingId')?.value;
   try {
-    await api('/api/account/mafile', { method: 'POST', body: JSON.stringify({ maFile: raw }) });
+    await api('/api/account/mafile', {
+      method: 'POST',
+      body: JSON.stringify({
+        maFile: raw,
+        createNew,
+        accountId: !createNew && editId && editId !== '__new__' ? editId : null,
+      }),
+    });
     document.getElementById('maFileTextarea').value = '';
+    state.editingAccountId = null;
     await refreshFullState();
     toast('Imported .maFile secrets successfully!', 'success');
   } catch (err) {
@@ -1803,6 +2259,7 @@ async function refreshFullState() {
   state.config = data.config;
   state.currencies = Array.isArray(data.currencies) ? data.currencies : state.currencies;
   state.account = data.account;
+  state.accounts = data.accounts || { activeAccountId: data.account?.id || null, accounts: data.account?.id ? [data.account] : [] };
   state.steam = data.steam;
   state.seller = data.seller;
   state.confirmations = data.confirmations;
@@ -1810,12 +2267,14 @@ async function refreshFullState() {
   state.lastScan = data.lastScan;
   state.inventory = data.lastFullInventory;
   state.history = data.history;
+  state.timedSells = data.timedSells || state.timedSells;
   state.update = data.update;
 
   renderTopAndSidebar();
   renderScanResults();
   renderInventoryExplorer();
   renderPlugins();
+  renderTimedSells();
   renderConfirmations();
   renderHistory();
   renderAccountForm();
@@ -1893,6 +2352,19 @@ function connectSse() {
     state.confirmations = JSON.parse(e.data);
     renderTopAndSidebar();
     renderConfirmations();
+  });
+  es.addEventListener('accountsUpdated', (e) => {
+    state.accounts = JSON.parse(e.data);
+    state.account =
+      (state.accounts.accounts || []).find((a) => a.id === state.accounts.activeAccountId) || null;
+    renderTopAndSidebar();
+    renderAccountForm();
+    renderTimedSells();
+  });
+  es.addEventListener('timedSells', (e) => {
+    state.timedSells = JSON.parse(e.data);
+    renderTopAndSidebar();
+    renderTimedSells();
   });
   es.addEventListener('updateStatus', (e) => {
     const incoming = JSON.parse(e.data);

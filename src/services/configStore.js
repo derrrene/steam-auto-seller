@@ -15,9 +15,9 @@ const HISTORY_PATH = path.join(DATA_DIR, 'history.json');
 
 export const DEFAULT_CONFIG = {
   general: {
-    dryRun: true, // Always start in safe Dry-Run mode!
+    dryRun: true,
     demoMode: false,
-    currency: 1, // 1 = USD (auto-updated from Steam wallet upon login)
+    currency: 1,
     currencySymbol: '$',
     currencyCode: 'USD',
     currencyDecimals: 2,
@@ -26,18 +26,18 @@ export const DEFAULT_CONFIG = {
     autoScheduleEnabled: false,
     scheduleIntervalMinutes: 30,
     maxListingsPerRun: 25,
-    listingDelayMs: 2500, // Gentle delay between Steam Market listing requests
-    priceLookupDelayMs: 3200, // Steam rate-limits price requests aggressively
+    listingDelayMs: 2500,
+    priceLookupDelayMs: 3200,
     priceCacheTtlMinutes: 30,
   },
   confirmation: {
     autoConfirmEnabled: true,
-    autoConfirmMaxUsd: 1.0, // Auto-confirm market listings <= cap in account currency; hold anything above!
+    autoConfirmMaxUsd: 1.0,
     confirmPollIntervalSeconds: 20,
-    allowAutoConfirmTrades: false, // Market listings only by default; trades always held
+    allowAutoConfirmTrades: false,
   },
   pricing: {
-    defaultStrategy: 'week_max', // week_max | week_avg | week_median | lowest_undercut | lowest_match
+    defaultStrategy: 'week_max',
     lookbackDays: 7,
     trimOutliers: false,
     undercutCents: 1,
@@ -45,9 +45,11 @@ export const DEFAULT_CONFIG = {
     maxAutoSellPriceUsd: 15.0,
   },
   plugins: {},
+  timedSells: [],
 };
 
-const EMPTY_SECRETS = {
+const EMPTY_ACCOUNT_FIELDS = {
+  label: 'Account 1',
   username: '',
   password: '',
   sharedSecret: '',
@@ -127,6 +129,49 @@ export function decryptSecretsPayload(envelope, keyBuf) {
   return JSON.parse(decrypted.toString('utf8'));
 }
 
+export function normalizeTimedSellJob(raw = {}) {
+  const id =
+    typeof raw.id === 'string' && /^[a-z0-9_-]{3,40}$/i.test(raw.id)
+      ? raw.id
+      : `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+  let sellTime = '11:00';
+  if (typeof raw.sellTime === 'string' && /^\d{1,2}:\d{2}$/.test(raw.sellTime.trim())) {
+    const [hh, mm] = raw.sellTime.trim().split(':').map(Number);
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+      sellTime = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    }
+  }
+
+  const allowedFreq = new Set(['daily', 'weekdays', 'weekends', 'once']);
+  const frequency = allowedFreq.has(raw.frequency) ? raw.frequency : 'daily';
+
+  const allowedShutdown = new Set(['auto_started_only', 'always', 'never']);
+  const shutdownMode = allowedShutdown.has(raw.shutdownMode)
+    ? raw.shutdownMode
+    : raw.autoShutdownAfter === false
+    ? 'never'
+    : 'auto_started_only';
+
+  return {
+    id,
+    name: String(raw.name || 'Timed Sell Job').trim().slice(0, 80) || 'Timed Sell Job',
+    enabled: raw.enabled !== false,
+    accountId: String(raw.accountId || 'active'), // 'active' | 'all' | specific acc-id
+    pluginId: String(raw.pluginId || 'banana'), // 'all' | 'banana' | 'cs2' | 'steam-items' | ...
+    maxItems: Math.round(clampNum(raw.maxItems, 1, 1000, 100)),
+    sellTime,
+    warmupMinutes: Math.round(clampNum(raw.warmupMinutes, 0, 60, 5)),
+    frequency,
+    autoStartWithWindowsTask: raw.autoStartWithWindowsTask !== false,
+    shutdownMode,
+    waitConfirmSeconds: Math.round(clampNum(raw.waitConfirmSeconds, 0, 180, 15)),
+    lastRunAt: raw.lastRunAt || null,
+    lastRunStatus: raw.lastRunStatus || null,
+    lastRunSummary: raw.lastRunSummary || null,
+  };
+}
+
 class ConfigStore {
   constructor() {
     ensureDataDir();
@@ -134,7 +179,7 @@ class ConfigStore {
     this.config = deepMerge(DEFAULT_CONFIG, this.config);
     this._sanitizeConfigInPlace();
 
-    this.secrets = this._loadSecrets();
+    this.vault = this._loadVault();
     this._syncLoggerRedaction();
 
     this.history = this._loadJson(HISTORY_PATH, {
@@ -152,12 +197,14 @@ class ConfigStore {
   }
 
   _syncLoggerRedaction() {
-    logger.setRedactedValues([
-      this.secrets.password,
-      this.secrets.sharedSecret,
-      this.secrets.identitySecret,
-      this.secrets.refreshToken,
-    ]);
+    const sensitive = [];
+    for (const acc of this.vault.accounts) {
+      if (acc.password) sensitive.push(acc.password);
+      if (acc.sharedSecret) sensitive.push(acc.sharedSecret);
+      if (acc.identitySecret) sensitive.push(acc.identitySecret);
+      if (acc.refreshToken) sensitive.push(acc.refreshToken);
+    }
+    logger.setRedactedValues(sensitive);
   }
 
   _loadJson(filePath, fallback) {
@@ -181,29 +228,86 @@ class ConfigStore {
     fs.renameSync(tmp, filePath);
   }
 
-  _loadSecrets() {
+  _makeEmptyVault() {
+    return {
+      version: 2,
+      activeAccountId: null,
+      accounts: [],
+    };
+  }
+
+  _normalizeVault(raw) {
+    // Already v2 multi-account vault
+    if (raw && Array.isArray(raw.accounts)) {
+      const accounts = raw.accounts.map((acc, idx) => ({
+        id: acc.id || `acc-${idx + 1}`,
+        ...EMPTY_ACCOUNT_FIELDS,
+        ...acc,
+        label: String(acc.label || acc.username || `Account ${idx + 1}`).trim(),
+      }));
+      let activeAccountId = raw.activeAccountId || null;
+      if (accounts.length > 0 && !accounts.some((a) => a.id === activeAccountId)) {
+        activeAccountId = accounts[0].id;
+      }
+      return { version: 2, activeAccountId, accounts };
+    }
+
+    // Legacy v1 single-account secrets object -> migrate cleanly to v2
+    if (raw && typeof raw === 'object') {
+      const hasAnyData = Boolean(
+        raw.username || raw.password || raw.sharedSecret || raw.identitySecret || raw.refreshToken
+      );
+      if (!hasAnyData) {
+        return this._makeEmptyVault();
+      }
+      const migratedAcc = {
+        id: 'acc-1',
+        ...EMPTY_ACCOUNT_FIELDS,
+        ...raw,
+        label: String(raw.label || raw.username || 'Main Account').trim(),
+      };
+      return {
+        version: 2,
+        activeAccountId: migratedAcc.id,
+        accounts: [migratedAcc],
+      };
+    }
+
+    return this._makeEmptyVault();
+  }
+
+  _loadVault() {
     if (!fs.existsSync(SECRETS_PATH)) {
-      return structuredClone(EMPTY_SECRETS);
+      return this._makeEmptyVault();
     }
     try {
       const raw = JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8'));
+      let payload;
+      let needsSave = false;
+
       if (raw && raw.encrypted && raw.alg === 'aes-256-gcm') {
         const key = getOrCreateEncryptionKey();
-        return { ...EMPTY_SECRETS, ...decryptSecretsPayload(raw, key) };
+        payload = decryptSecretsPayload(raw, key);
+      } else {
+        payload = raw;
+        needsSave = true;
       }
-      // Transparently upgrade any legacy plaintext secrets.json to encrypted-at-rest
-      const migrated = { ...EMPTY_SECRETS, ...raw };
-      this._saveSecrets(migrated);
-      return migrated;
+
+      const wasLegacy = !Array.isArray(payload?.accounts);
+      const vault = this._normalizeVault(payload);
+      if (needsSave || wasLegacy) {
+        this._saveVault(vault);
+      }
+      return vault;
     } catch (err) {
-      console.error('Could not read secrets.json, starting with empty credentials:', err.message);
-      return structuredClone(EMPTY_SECRETS);
+      console.error('Could not read secrets.json, starting with empty vault:', err.message);
+      return this._makeEmptyVault();
     }
   }
 
-  _saveSecrets(secretsObj) {
+  _saveVault(vaultObj = this.vault) {
     const key = getOrCreateEncryptionKey();
-    const envelope = encryptSecretsPayload(secretsObj, key);
+    const envelope = encryptSecretsPayload(vaultObj, key);
     this._saveJson(SECRETS_PATH, envelope, true);
   }
 
@@ -219,7 +323,7 @@ class ConfigStore {
     g.demoMode = Boolean(g.demoMode);
     g.autoScheduleEnabled = Boolean(g.autoScheduleEnabled);
     g.scheduleIntervalMinutes = clampNum(g.scheduleIntervalMinutes, 5, 1440, 30);
-    g.maxListingsPerRun = Math.round(clampNum(g.maxListingsPerRun, 1, 200, 25));
+    g.maxListingsPerRun = Math.round(clampNum(g.maxListingsPerRun, 1, 1000, 25));
     g.listingDelayMs = Math.round(clampNum(g.listingDelayMs, 500, 60000, 2500));
     g.priceLookupDelayMs = Math.round(clampNum(g.priceLookupDelayMs, 1000, 60000, 3200));
     g.priceCacheTtlMinutes = clampNum(g.priceCacheTtlMinutes, 1, 1440, 30);
@@ -228,13 +332,19 @@ class ConfigStore {
     c.autoConfirmEnabled = Boolean(c.autoConfirmEnabled);
     c.autoConfirmMaxUsd = clampNum(c.autoConfirmMaxUsd, 0.01, 100000, 1.0);
     c.confirmPollIntervalSeconds = Math.round(clampNum(c.confirmPollIntervalSeconds, 10, 600, 20));
-    c.allowAutoConfirmTrades = false; // Always hold non-market trades for safety
+    c.allowAutoConfirmTrades = false;
 
     const p = this.config.pricing;
     p.lookbackDays = Math.round(clampNum(p.lookbackDays, 1, 90, 7));
     p.minBuyerPriceUsd = clampNum(p.minBuyerPriceUsd, 0.01, 10000, 0.03);
     p.maxAutoSellPriceUsd = clampNum(p.maxAutoSellPriceUsd, 0.05, 100000, 15.0);
     p.undercutCents = Math.round(clampNum(p.undercutCents, 1, 500, 1));
+
+    if (!Array.isArray(this.config.timedSells)) {
+      this.config.timedSells = [];
+    } else {
+      this.config.timedSells = this.config.timedSells.map((j) => normalizeTimedSellJob(j));
+    }
   }
 
   ensurePluginDefaults(plugins) {
@@ -266,10 +376,6 @@ class ConfigStore {
     return this.config;
   }
 
-  /**
-   * Apply automatically detected Steam wallet currency to config.
-   * Returns true if the currency actually changed.
-   */
   applyDetectedCurrency(currencyId) {
     const info = getCurrencyInfo(currencyId);
     const prevId = this.config.general.currency;
@@ -297,25 +403,157 @@ class ConfigStore {
     return this.config.plugins[pluginId];
   }
 
-  getSecrets() {
-    return this.secrets;
+  // --- Timed Sell Jobs CRUD ---
+  getTimedSells() {
+    return this.config.timedSells || [];
   }
 
-  getSafeAccountInfo() {
+  getTimedSellById(jobId) {
+    return (this.config.timedSells || []).find((j) => j.id === jobId) || null;
+  }
+
+  upsertTimedSell(rawJob) {
+    const normalized = normalizeTimedSellJob(rawJob);
+    const idx = this.config.timedSells.findIndex((j) => j.id === normalized.id);
+    if (idx >= 0) {
+      // Preserve lastRun metadata if editing settings
+      const existing = this.config.timedSells[idx];
+      this.config.timedSells[idx] = {
+        ...normalized,
+        lastRunAt: existing.lastRunAt,
+        lastRunStatus: existing.lastRunStatus,
+        lastRunSummary: existing.lastRunSummary,
+      };
+    } else {
+      this.config.timedSells.push(normalized);
+    }
+    this._saveJson(CONFIG_PATH, this.config);
+    return this.getTimedSellById(normalized.id);
+  }
+
+  updateTimedSellRunState(jobId, { lastRunAt, lastRunStatus, lastRunSummary, enabled }) {
+    const job = this.getTimedSellById(jobId);
+    if (!job) return null;
+    if (lastRunAt !== undefined) job.lastRunAt = lastRunAt;
+    if (lastRunStatus !== undefined) job.lastRunStatus = lastRunStatus;
+    if (lastRunSummary !== undefined) job.lastRunSummary = lastRunSummary;
+    if (enabled !== undefined) job.enabled = Boolean(enabled);
+    this._saveJson(CONFIG_PATH, this.config);
+    return job;
+  }
+
+  deleteTimedSell(jobId) {
+    const before = this.config.timedSells.length;
+    this.config.timedSells = this.config.timedSells.filter((j) => j.id !== jobId);
+    if (this.config.timedSells.length !== before) {
+      this._saveJson(CONFIG_PATH, this.config);
+      return true;
+    }
+    return false;
+  }
+
+  // --- Multi-Account Encrypted Vault ---
+  _toSafeAccount(acc) {
+    if (!acc) {
+      return {
+        id: null,
+        label: '',
+        username: '',
+        hasPassword: false,
+        hasSharedSecret: false,
+        hasIdentitySecret: false,
+        hasRefreshToken: false,
+        deviceId: '',
+        steamId: '',
+        encryptedAtRest: true,
+      };
+    }
     return {
-      username: this.secrets.username || '',
-      hasPassword: Boolean(this.secrets.password),
-      hasSharedSecret: Boolean(this.secrets.sharedSecret),
-      hasIdentitySecret: Boolean(this.secrets.identitySecret),
-      hasRefreshToken: Boolean(this.secrets.refreshToken),
-      deviceId: this.secrets.deviceId || '',
-      steamId: this.secrets.steamId || '',
+      id: acc.id,
+      label: acc.label || acc.username || 'Steam Account',
+      username: acc.username || '',
+      hasPassword: Boolean(acc.password),
+      hasSharedSecret: Boolean(acc.sharedSecret),
+      hasIdentitySecret: Boolean(acc.identitySecret),
+      hasRefreshToken: Boolean(acc.refreshToken),
+      deviceId: acc.deviceId || '',
+      steamId: acc.steamId || '',
       encryptedAtRest: true,
     };
   }
 
-  updateSecrets(patch) {
+  getActiveAccountId() {
+    return this.vault.activeAccountId;
+  }
+
+  getAccountRaw(accountId = null) {
+    const targetId = accountId || this.vault.activeAccountId;
+    if (!targetId) return null;
+    return this.vault.accounts.find((a) => a.id === targetId) || null;
+  }
+
+  getAllAccountsRaw() {
+    return this.vault.accounts;
+  }
+
+  getAllSafeAccounts() {
+    return {
+      activeAccountId: this.vault.activeAccountId,
+      accounts: this.vault.accounts.map((a) => this._toSafeAccount(a)),
+    };
+  }
+
+  getSecrets(accountId = null) {
+    const acc = this.getAccountRaw(accountId);
+    if (!acc) return { id: null, ...EMPTY_ACCOUNT_FIELDS };
+    return acc;
+  }
+
+  getSafeAccountInfo(accountId = null) {
+    return this._toSafeAccount(this.getAccountRaw(accountId));
+  }
+
+  setActiveAccount(accountId) {
+    const found = this.vault.accounts.find((a) => a.id === accountId);
+    if (!found) {
+      throw new Error(`Account "${accountId}" not found.`);
+    }
+    this.vault.activeAccountId = found.id;
+    this._saveVault();
+    return this.getAllSafeAccounts();
+  }
+
+  addAccount(data = {}, { setActive = true } = {}) {
+    const id = `acc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const acc = {
+      id,
+      ...EMPTY_ACCOUNT_FIELDS,
+      label: String(data.label || data.username || `Account ${this.vault.accounts.length + 1}`).trim(),
+    };
+
+    const fields = ['username', 'password', 'sharedSecret', 'identitySecret', 'deviceId', 'steamId', 'refreshToken'];
+    for (const k of fields) {
+      if (data[k] !== undefined && data[k] !== null && data[k] !== '••••••••') {
+        acc[k] = String(data[k]);
+      }
+    }
+
+    this.vault.accounts.push(acc);
+    if (setActive || !this.vault.activeAccountId) {
+      this.vault.activeAccountId = acc.id;
+    }
+    this._saveVault();
+    this._syncLoggerRedaction();
+    return this._toSafeAccount(acc);
+  }
+
+  updateAccount(accountId, patch = {}) {
+    const acc = this.vault.accounts.find((a) => a.id === accountId);
+    if (!acc) {
+      throw new Error(`Account "${accountId}" not found.`);
+    }
     const allowed = [
+      'label',
       'username',
       'password',
       'sharedSecret',
@@ -327,45 +565,106 @@ class ConfigStore {
     for (const key of allowed) {
       if (patch[key] !== undefined && patch[key] !== null) {
         if (typeof patch[key] === 'string' && patch[key] === '••••••••') continue;
-        this.secrets[key] = String(patch[key]);
+        acc[key] = String(patch[key]);
       }
     }
-    this._saveSecrets(this.secrets);
+    if (!acc.label && acc.username) {
+      acc.label = acc.username;
+    }
+    this._saveVault();
     this._syncLoggerRedaction();
-    return this.getSafeAccountInfo();
+    return this._toSafeAccount(acc);
   }
 
-  importMaFile(maFileJson) {
+  /**
+   * Backward-compatible helper: updates the active account (or creates one if vault is empty).
+   */
+  updateSecrets(patch = {}, accountId = null) {
+    const target = this.getAccountRaw(accountId);
+    if (!target) {
+      return this.addAccount(patch, { setActive: true });
+    }
+    return this.updateAccount(target.id, patch);
+  }
+
+  deleteAccount(accountId) {
+    const idx = this.vault.accounts.findIndex((a) => a.id === accountId);
+    if (idx === -1) {
+      throw new Error(`Account "${accountId}" not found.`);
+    }
+    this.vault.accounts.splice(idx, 1);
+    if (this.vault.activeAccountId === accountId) {
+      this.vault.activeAccountId = this.vault.accounts[0]?.id || null;
+    }
+    this._saveVault();
+    this._syncLoggerRedaction();
+    return this.getAllSafeAccounts();
+  }
+
+  importMaFile(maFileJson, { accountId = null, createNew = false, label = '' } = {}) {
     const parsed = typeof maFileJson === 'string' ? JSON.parse(maFileJson) : maFileJson;
     if (!parsed.shared_secret && !parsed.identity_secret) {
       throw new Error('Invalid .maFile: missing shared_secret and identity_secret');
     }
 
     const updates = {};
-    if (parsed.account_name) updates.username = parsed.account_name;
+    if (label) updates.label = label;
+    if (parsed.account_name) {
+      updates.username = parsed.account_name;
+      if (!updates.label) updates.label = parsed.account_name;
+    }
     if (parsed.shared_secret) updates.sharedSecret = parsed.shared_secret;
     if (parsed.identity_secret) updates.identitySecret = parsed.identity_secret;
     if (parsed.device_id) updates.deviceId = parsed.device_id;
     if (parsed.Session?.SteamID) updates.steamId = String(parsed.Session.SteamID);
 
-    return this.updateSecrets(updates);
+    if (accountId) {
+      return this.updateAccount(accountId, updates);
+    }
+
+    if (!createNew) {
+      // Match existing account by username or SteamID if present
+      const existing = this.vault.accounts.find(
+        (a) =>
+          (updates.username && a.username.toLowerCase() === updates.username.toLowerCase()) ||
+          (updates.steamId && a.steamId === updates.steamId)
+      );
+      if (existing) {
+        this.vault.activeAccountId = existing.id;
+        return this.updateAccount(existing.id, updates);
+      }
+      // Or fill active account if it has no username yet
+      const active = this.getAccountRaw();
+      if (active && !active.username && !active.sharedSecret) {
+        return this.updateAccount(active.id, updates);
+      }
+    }
+
+    return this.addAccount(updates, { setActive: true });
   }
 
-  clearSecrets() {
-    this.secrets = structuredClone(EMPTY_SECRETS);
-    this._saveSecrets(this.secrets);
+  clearSecrets(accountId = null) {
+    if (accountId) {
+      return this.deleteAccount(accountId);
+    }
+    this.vault = this._makeEmptyVault();
+    this._saveVault();
     this._syncLoggerRedaction();
-    return this.getSafeAccountInfo();
+    return this.getAllSafeAccounts();
   }
 
+  // --- History ---
   getHistory() {
     return this.history;
   }
 
   recordListing(entry) {
+    const active = this.getAccountRaw();
     const record = {
       id: `lst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       timestamp: new Date().toISOString(),
+      accountId: entry.accountId || active?.id || null,
+      accountLabel: entry.accountLabel || active?.label || active?.username || '',
       ...entry,
     };
     this.history.listings.unshift(record);
@@ -387,9 +686,12 @@ class ConfigStore {
   }
 
   recordConfirmation(entry) {
+    const active = this.getAccountRaw();
     const record = {
       id: `cnf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       timestamp: new Date().toISOString(),
+      accountId: entry.accountId || active?.id || null,
+      accountLabel: entry.accountLabel || active?.label || active?.username || '',
       ...entry,
     };
     this.history.confirmations.unshift(record);

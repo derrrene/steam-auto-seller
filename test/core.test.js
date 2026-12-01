@@ -21,7 +21,13 @@ import {
   parseSteamHistoryDate,
 } from '../src/services/pricingEngine.js';
 import { extractPriceFromConfirmation } from '../src/services/confirmationManager.js';
-import { encryptSecretsPayload, decryptSecretsPayload } from '../src/services/configStore.js';
+import { encryptSecretsPayload, decryptSecretsPayload, normalizeTimedSellJob } from '../src/services/configStore.js';
+import {
+  buildWindowsSchtasksArgs,
+  computeWarmupTime,
+  computeWarmupWaitMs,
+  matchesJobDay,
+} from '../src/services/timedSellManager.js';
 import { logger } from '../src/services/logger.js';
 import { isAllowedLocalHost, isAllowedLocalOrigin, verifyCsrfToken } from '../src/utils/security.js';
 import { evaluateUpdateState, isSteamInterfaceError } from '../src/services/updater.js';
@@ -241,4 +247,38 @@ test('Logger redacts registered secrets and JWT tokens', () => {
   assert.equal(out.includes('[REDACTED]'), true);
   assert.equal(out.includes('[REDACTED_JWT]'), true);
   logger.setRedactedValues([]);
+});
+
+test('Timed sell warmup math and Windows Task Scheduler arguments', () => {
+  assert.equal(computeWarmupTime('11:00', 5), '10:55');
+  assert.equal(computeWarmupTime('00:02', 5), '23:57');
+  assert.equal(computeWarmupTime('11:00', 0), '11:00');
+
+  const now1055 = new Date(2026, 11, 1, 10, 55, 0, 0);
+  assert.equal(computeWarmupWaitMs('11:00', 5, now1055), 5 * 60 * 1000);
+  const now1100 = new Date(2026, 11, 1, 11, 0, 0, 0);
+  assert.equal(computeWarmupWaitMs('11:00', 5, now1100), 0);
+
+  const job = normalizeTimedSellJob({
+    id: 'bananas11am',
+    name: 'Daily 100 Bananas',
+    pluginId: 'banana',
+    maxItems: 100,
+    sellTime: '11:00',
+    warmupMinutes: 5,
+    frequency: 'daily',
+    shutdownMode: 'auto_started_only',
+  });
+  assert.equal(job.maxItems, 100);
+  assert.equal(job.sellTime, '11:00');
+  assert.equal(job.warmupMinutes, 5);
+
+  const args = buildWindowsSchtasksArgs(job, '"SteamAutoSeller.exe" --run-job bananas11am');
+  assert.ok(args.includes('SteamAutoSeller_Job_bananas11am'));
+  assert.ok(args.includes('10:55'));
+  assert.ok(args.includes('DAILY'));
+
+  // Tuesday = weekday, Sunday = weekend
+  assert.equal(matchesJobDay('weekdays', new Date(2026, 11, 1, 11, 0)), true);
+  assert.equal(matchesJobDay('weekends', new Date(2026, 11, 1, 11, 0)), false);
 });

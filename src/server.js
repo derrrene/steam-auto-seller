@@ -10,6 +10,7 @@ import { PricingEngine } from './services/pricingEngine.js';
 import { ConfirmationManager } from './services/confirmationManager.js';
 import { AutoSellerService } from './services/autoSeller.js';
 import { UpdaterService } from './services/updater.js';
+import { TimedSellManager } from './services/timedSellManager.js';
 import { STEAM_CURRENCIES } from './utils/currencies.js';
 import { isAllowedLocalHost, isAllowedLocalOrigin, verifyCsrfToken } from './utils/security.js';
 
@@ -18,9 +19,18 @@ const PUBLIC_DIR = path.resolve(__dirname, '../public');
 const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || '127.0.0.1';
 
+function parseCliRunJobId(argv = process.argv) {
+  const idx = argv.indexOf('--run-job');
+  if (idx !== -1 && argv[idx + 1]) {
+    return String(argv[idx + 1]).trim();
+  }
+  return null;
+}
+
 async function bootstrap() {
   await pluginManager.loadAll(configStore);
 
+  const startupJobId = parseCliRunJobId();
   const csrfToken = crypto.randomBytes(32).toString('hex');
   const steamClient = new SteamClientService(configStore);
   const pricingEngine = new PricingEngine(steamClient, configStore);
@@ -32,6 +42,22 @@ async function bootstrap() {
     confirmationManager,
     pluginManager,
     configStore,
+  });
+
+  const performCleanShutdown = (reason = 'Shutdown requested') => {
+    logger.info('server', `${reason} — shutting down cleanly...`);
+    timedSellManager.stopTicker();
+    confirmationManager.stopPolling();
+    steamClient.disconnect();
+    setTimeout(() => process.exit(0), 400);
+  };
+
+  const timedSellManager = new TimedSellManager({
+    configStore,
+    steamClient,
+    autoSeller,
+    confirmationManager,
+    onAutoShutdown: (job) => performCleanShutdown(`Timed sell job "${job.name}" completed`),
   });
 
   // Only check for updates automatically when a Steam interface error occurs (not on startup/schedule)
@@ -48,13 +74,13 @@ async function bootstrap() {
   });
 
   steamClient.on('webSessionReady', () => {
-    const secrets = configStore.getSecrets();
+    const secrets = configStore.getSecrets(steamClient.activeAccountId);
     if (secrets.identitySecret) {
       confirmationManager.startPolling();
       confirmationManager.checkAndProcess().catch(() => {});
     }
-    // Pre-load full inventory automatically right after connecting so Inventory & Charts is ready immediately
-    if (!configStore.getConfig().general.demoMode) {
+    // Pre-load full inventory automatically right after connecting (skip during timed job runs to avoid double scan)
+    if (!configStore.getConfig().general.demoMode && !timedSellManager.activeRun) {
       autoSeller
         .loadFullInventory()
         .then((inv) => broadcast('inventoryUpdated', inv))
@@ -157,6 +183,7 @@ async function bootstrap() {
   autoSeller.on('priceProgress', (ev) => broadcast('priceProgress', ev));
   confirmationManager.on('updated', (st) => broadcast('confirmations', st));
   updater.on('status', (st) => broadcast('updateStatus', st));
+  timedSellManager.on('updated', (st) => broadcast('timedSells', st));
 
   app.get('/api/events', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -175,6 +202,7 @@ async function bootstrap() {
       config: configStore.getConfig(),
       currencies: Object.values(STEAM_CURRENCIES),
       account: configStore.getSafeAccountInfo(),
+      accounts: configStore.getAllSafeAccounts(),
       steam: steamClient.getStatus(),
       seller: autoSeller.getStatus(),
       confirmations: confirmationManager.getState(),
@@ -182,6 +210,7 @@ async function bootstrap() {
       lastScan: autoSeller.lastScanResult,
       lastFullInventory: autoSeller.lastFullInventory,
       history: configStore.getHistory(),
+      timedSells: timedSellManager.getState(),
       update: updater.getState(),
       logs: logger.getRecent(120),
     });
@@ -252,12 +281,90 @@ async function bootstrap() {
     res.json({ ok: true, pluginId: plugin.id, config: saved });
   });
 
-  // --- Account & .maFile Setup ---
+  // --- Multi-Account & .maFile Setup ---
+  app.get('/api/accounts', (_req, res) => {
+    res.json({ ok: true, accounts: configStore.getAllSafeAccounts() });
+  });
+
+  app.post('/api/accounts', (req, res) => {
+    try {
+      const created = configStore.addAccount(req.body || {}, {
+        setActive: req.body?.setActive !== false,
+      });
+      const accounts = configStore.getAllSafeAccounts();
+      broadcast('accountsUpdated', accounts);
+      logger.success('account', `Added Steam account "${created.label}" (encrypted locally).`);
+      res.json({ ok: true, account: created, accounts });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/accounts/:id/select', async (req, res) => {
+    try {
+      const prevId = configStore.getActiveAccountId();
+      const accounts = configStore.setActiveAccount(req.params.id);
+      if (prevId !== req.params.id || steamClient.activeAccountId !== req.params.id) {
+        confirmationManager.stopPolling();
+        steamClient.disconnect();
+        autoSeller.clearCachedViews();
+        broadcast('inventoryUpdated', null);
+      }
+      broadcast('accountsUpdated', accounts);
+      logger.info('account', `Switched active Steam account to "${configStore.getSafeAccountInfo().label}".`);
+
+      if (req.body?.autoConnect !== false && !configStore.getConfig().general.demoMode) {
+        const secrets = configStore.getSecrets(req.params.id);
+        if (secrets.refreshToken || (secrets.username && secrets.password)) {
+          steamClient.connect({ accountId: req.params.id }).catch((err) => {
+            logger.warn('steam', `Could not connect switched account: ${err.message}`);
+          });
+        }
+      }
+      res.json({ ok: true, account: configStore.getSafeAccountInfo(), accounts, steam: steamClient.getStatus() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/accounts/:id', (req, res) => {
+    try {
+      const updated = configStore.updateAccount(req.params.id, req.body || {});
+      const accounts = configStore.getAllSafeAccounts();
+      broadcast('accountsUpdated', accounts);
+      logger.info('account', `Updated credentials for "${updated.label}".`);
+      res.json({ ok: true, account: updated, accounts });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/accounts/:id', (req, res) => {
+    try {
+      const wasActive = configStore.getActiveAccountId() === req.params.id;
+      const accounts = configStore.deleteAccount(req.params.id);
+      if (wasActive) {
+        confirmationManager.stopPolling();
+        steamClient.disconnect();
+        autoSeller.clearCachedViews();
+        broadcast('inventoryUpdated', null);
+      }
+      broadcast('accountsUpdated', accounts);
+      logger.warn('account', 'Removed Steam account from local encrypted vault.');
+      res.json({ ok: true, account: configStore.getSafeAccountInfo(), accounts });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
   app.post('/api/account/credentials', (req, res) => {
     try {
-      const safe = configStore.updateSecrets(req.body || {});
-      logger.info('account', 'Saved encrypted Steam credentials locally.');
-      res.json({ ok: true, account: safe });
+      const accountId = req.body?.accountId || null;
+      const safe = configStore.updateSecrets(req.body || {}, accountId);
+      const accounts = configStore.getAllSafeAccounts();
+      broadcast('accountsUpdated', accounts);
+      logger.info('account', `Saved encrypted Steam credentials locally for "${safe.label}".`);
+      res.json({ ok: true, account: safe, accounts });
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message });
     }
@@ -265,9 +372,15 @@ async function bootstrap() {
 
   app.post('/api/account/mafile', (req, res) => {
     try {
-      const safe = configStore.importMaFile(req.body?.maFile ?? req.body);
-      logger.success('account', 'Imported Steam Guard .maFile secrets (encrypted locally).');
-      res.json({ ok: true, account: safe });
+      const safe = configStore.importMaFile(req.body?.maFile ?? req.body, {
+        accountId: req.body?.accountId || null,
+        createNew: Boolean(req.body?.createNew),
+        label: req.body?.label || '',
+      });
+      const accounts = configStore.getAllSafeAccounts();
+      broadcast('accountsUpdated', accounts);
+      logger.success('account', `Imported Steam Guard .maFile for "${safe.label}" (encrypted locally).`);
+      res.json({ ok: true, account: safe, accounts });
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message });
     }
@@ -276,9 +389,12 @@ async function bootstrap() {
   app.delete('/api/account/secrets', (_req, res) => {
     steamClient.disconnect();
     confirmationManager.stopPolling();
-    const safe = configStore.clearSecrets();
-    logger.warn('account', 'Cleared all locally stored Steam credentials and secrets.');
-    res.json({ ok: true, account: safe });
+    autoSeller.clearCachedViews();
+    const accounts = configStore.clearSecrets();
+    broadcast('accountsUpdated', accounts);
+    broadcast('inventoryUpdated', null);
+    logger.warn('account', 'Cleared all locally stored Steam accounts and secrets.');
+    res.json({ ok: true, account: configStore.getSafeAccountInfo(), accounts });
   });
 
   // --- Steam Connection & Wallet ---
@@ -465,6 +581,49 @@ async function bootstrap() {
     res.json({ ok: true, history });
   });
 
+  // --- Timed Sell Jobs (auto-start at warmup time, sell N items, auto-shutdown) ---
+  app.get('/api/timed-sells', (_req, res) => {
+    res.json({ ok: true, timedSells: timedSellManager.getState() });
+  });
+
+  app.post('/api/timed-sells', async (req, res) => {
+    try {
+      const saved = configStore.upsertTimedSell(req.body || {});
+      await timedSellManager.syncWindowsTask(saved);
+      res.json({ ok: true, job: saved, timedSells: timedSellManager.getState() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/timed-sells/:id', async (req, res) => {
+    try {
+      await timedSellManager.deleteWindowsTask(req.params.id);
+      configStore.deleteTimedSell(req.params.id);
+      res.json({ ok: true, timedSells: timedSellManager.getState() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/timed-sells/:id/run-now', (req, res) => {
+    const job = configStore.getTimedSellById(req.params.id);
+    if (!job) return res.status(404).json({ ok: false, error: 'Timed sell job not found.' });
+    if (timedSellManager.activeRun) {
+      return res.status(400).json({ ok: false, error: 'Another timed sell job is already running.' });
+    }
+    // Kick off asynchronously and stream live progress via SSE
+    timedSellManager
+      .executeJob(job.id, { launchedForJob: false, skipWarmupWait: true })
+      .catch(() => {});
+    res.json({ ok: true, timedSells: timedSellManager.getState() });
+  });
+
+  app.post('/api/timed-sells/cancel', (_req, res) => {
+    timedSellManager.cancelActiveRun();
+    res.json({ ok: true, timedSells: timedSellManager.getState() });
+  });
+
   // --- Updates (manual button + automatic only on Steam interface errors) ---
   app.get('/api/updates/status', (_req, res) => {
     res.json({ ok: true, update: updater.getState() });
@@ -499,12 +658,7 @@ async function bootstrap() {
 
   app.post('/api/system/shutdown', (_req, res) => {
     res.json({ ok: true, message: 'Shutting down Steam Auto-Seller...' });
-    logger.info('server', 'Shutdown requested from dashboard.');
-    setTimeout(() => {
-      confirmationManager.stopPolling();
-      steamClient.disconnect();
-      process.exit(0);
-    }, 300);
+    performCleanShutdown('Shutdown requested from dashboard');
   });
 
   // Fallback to Dashboard SPA
@@ -523,14 +677,26 @@ async function bootstrap() {
       ).toFixed(2)}`
     );
 
-    // Auto-reconnect on startup when a saved Steam session (refreshToken) or 2FA secrets exist
+    if (startupJobId) {
+      logger.info('timed-sell', `Server auto-started by Windows Task Scheduler for job "${startupJobId}"...`);
+      timedSellManager
+        .executeJob(startupJobId, { launchedForJob: true, skipWarmupWait: false })
+        .catch((err) => logger.error('timed-sell', `Startup timed job failed: ${err.message}`));
+      return;
+    }
+
+    // Start in-process timed-sell ticker & ensure Windows scheduled tasks are synced
+    timedSellManager.startTicker();
+    timedSellManager.syncAllWindowsTasks().catch(() => {});
+
+    // Auto-reconnect active account on startup when a saved Steam session or 2FA secrets exist
     const saved = configStore.getSecrets();
     const canAutoReconnect =
       Boolean(saved.refreshToken) ||
       Boolean(saved.username && saved.password && saved.sharedSecret);
     if (canAutoReconnect && !configStore.getConfig().general.demoMode) {
-      logger.info('steam', 'Saved Steam session found — reconnecting automatically...');
-      steamClient.connect().catch((err) => {
+      logger.info('steam', `Saved Steam session found for "${saved.label || saved.username}" — reconnecting automatically...`);
+      steamClient.connect({ accountId: saved.id }).catch((err) => {
         logger.warn('steam', `Auto-reconnect did not complete: ${err.message}`);
       });
     }

@@ -31,6 +31,10 @@
           Game Plugins
           <span class="pill" id="navPluginCount">3</span>
         </button>
+        <button class="nav-btn" data-tab="timed">
+          Timed Sells
+          <span class="pill hidden" id="navTimedCount">0</span>
+        </button>
         <button class="nav-btn" data-tab="confirmations">
           Confirmations
           <span class="pill warn hidden" id="navPendingBadge">0</span>
@@ -50,6 +54,7 @@
             <strong id="steamStatusText">Disconnected</strong>
           </div>
           <div class="status-meta" id="steamAccountMeta">Not signed in</div>
+          <select id="sidebarAccountSelect" class="hidden" style="margin-top:8px; padding:5px 7px; font-size:12px" title="Switch active Steam account"></select>
           <button class="btn primary btn-sm hidden" id="btnSidebarConnect" style="width:100%; margin-top:8px">
             Connect to Steam
           </button>
@@ -352,7 +357,127 @@
         <div id="pluginsContainer" class="plugins-grid"></div>
       </section>
 
-      <!-- TAB 3: PENDING CONFIRMATIONS -->
+      <!-- TAB 4: TIMED SELLS -->
+      <section class="tab-panel" id="tab-timed">
+        <div id="activeTimedRunBanner" class="card hidden" style="border-color: var(--accent)">
+          <div class="card-header" style="margin-bottom:0">
+            <div>
+              <h2 id="activeTimedRunTitle">Timed Sell Running</h2>
+              <p class="muted" id="activeTimedRunDesc">Preparing...</p>
+            </div>
+            <button class="btn danger btn-sm" id="btnCancelTimedRun">Cancel Run</button>
+          </div>
+        </div>
+
+        <div class="setup-grid">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 id="timedFormHeading">Create Timed Sell Schedule</h2>
+                <p class="muted">
+                  Automatically turns the server on early (via Windows Task Scheduler), sells up to your item cap at the exact time, confirms under your safety cap, and turns the server back off.
+                </p>
+              </div>
+              <button type="button" class="btn secondary btn-sm hidden" id="btnTimedResetForm">New Job</button>
+            </div>
+
+            <form id="timedSellForm" class="form-stack">
+              <input type="hidden" id="timedJobId" value="" />
+              <label class="field">
+                <span>Schedule Name</span>
+                <input type="text" id="timedJobName" placeholder="e.g. Daily 100 Bananas @ 11:00 AM" required />
+              </label>
+
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Steam Account</span>
+                  <select id="timedJobAccount">
+                    <option value="active">Active Account</option>
+                    <option value="all">All Saved Accounts</option>
+                  </select>
+                </label>
+
+                <label class="field">
+                  <span>Game Plugin</span>
+                  <select id="timedJobPlugin">
+                    <option value="banana">Banana</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Max Items to Sell</span>
+                  <input type="number" id="timedJobMaxItems" min="1" max="1000" value="100" required />
+                </label>
+
+                <label class="field">
+                  <span>Frequency</span>
+                  <select id="timedJobFrequency">
+                    <option value="daily">Every Day</option>
+                    <option value="weekdays">Weekdays (Mon - Fri)</option>
+                    <option value="weekends">Weekends (Sat - Sun)</option>
+                    <option value="once">One Time Only</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Sell Time (Local)</span>
+                  <input type="time" id="timedJobSellTime" value="11:00" required />
+                </label>
+
+                <label class="field">
+                  <span>Turn Server On Early (Minutes)</span>
+                  <input type="number" id="timedJobWarmup" min="0" max="60" value="5" required />
+                </label>
+              </div>
+
+              <div class="timed-preview-pill" id="timedPreviewText">
+                Server wakes up at <strong>10:55</strong> &rarr; sells up to <strong>100</strong> items at <strong>11:00</strong> &rarr; turns back off when finished.
+              </div>
+
+              <label class="field">
+                <span>After Selling Finishes</span>
+                <select id="timedJobShutdownMode">
+                  <option value="auto_started_only">Turn server back off if it was auto-started for this job (Recommended)</option>
+                  <option value="always">Always turn server off after selling</option>
+                  <option value="never">Keep server running</option>
+                </select>
+              </label>
+
+              <label class="inline-check">
+                <input type="checkbox" id="timedJobWindowsTask" checked />
+                <span>Register Windows Task Scheduler job (turns server on even when app is closed)</span>
+              </label>
+
+              <label class="inline-check">
+                <input type="checkbox" id="timedJobEnabled" checked />
+                <span>Schedule Enabled</span>
+              </label>
+
+              <div class="btn-row">
+                <button type="submit" class="btn primary" id="btnSaveTimedJob">Save Timed Sell</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Scheduled Timed Sells</h2>
+                <p class="muted">Jobs respect your Dry-Run / Live toggle, game plugin filter rules, and mobile confirmation safety cap.</p>
+              </div>
+            </div>
+            <div id="timedJobsList" class="conf-list">
+              <div class="empty-cell">No timed sell schedules yet. Create one on the left (e.g. sell 100 Bananas at 11:00 AM daily).</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: PENDING CONFIRMATIONS -->
       <section class="tab-panel" id="tab-confirmations">
         <div class="card">
           <div class="card-header">
@@ -421,21 +546,49 @@
         </div>
       </section>
 
-      <!-- TAB 5: STEAM & .MAFILE SETUP -->
+      <!-- TAB 6: STEAM & .MAFILE SETUP -->
       <section class="tab-panel" id="tab-setup">
+        <!-- Multi-Account Manager Card -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Saved Steam Accounts</h2>
+              <p class="muted">
+                Store multiple Steam accounts locally (AES-256-GCM encrypted in <code>data/secrets.json</code>). Switch active accounts anytime or target all accounts in Timed Sells.
+              </p>
+            </div>
+            <button type="button" class="btn primary btn-sm" id="btnNewAccountMode">+ Add New Account</button>
+          </div>
+          <div id="accountsList" class="accounts-grid">
+            <div class="empty-cell">No Steam accounts saved yet. Add one below.</div>
+          </div>
+        </div>
+
         <div class="setup-grid">
           <!-- Credentials & Connection Card -->
           <div class="card">
-            <h2>1. Steam Account &amp; Connection</h2>
-            <p class="muted">
-              Stored <strong>only locally</strong> on your PC in <code>data/secrets.json</code> (gitignored). The server binds strictly to <code>127.0.0.1</code>.
-            </p>
+            <div class="card-header" style="margin-bottom:8px">
+              <div>
+                <h2 id="credFormTitle">1. Steam Account &amp; Connection</h2>
+                <p class="muted">
+                  Stored <strong>only locally</strong> on your PC in encrypted <code>data/secrets.json</code> (gitignored). Server binds strictly to <code>127.0.0.1</code>.
+                </p>
+              </div>
+              <span class="tag-badge" id="credFormModeBadge">Active Account</span>
+            </div>
 
             <form id="credentialsForm" class="form-stack">
-              <label class="field">
-                <span>Steam Username</span>
-                <input type="text" id="credUsername" autocomplete="off" placeholder="your_steam_login" />
-              </label>
+              <input type="hidden" id="credEditingId" value="" />
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Account Label</span>
+                  <input type="text" id="credLabel" autocomplete="off" placeholder="e.g. Main Account or Alt 1" />
+                </label>
+                <label class="field">
+                  <span>Steam Username</span>
+                  <input type="text" id="credUsername" autocomplete="off" placeholder="your_steam_login" />
+                </label>
+              </div>
               <label class="field">
                 <span>Steam Password</span>
                 <input type="password" id="credPassword" autocomplete="off" placeholder="Leave blank to keep saved password" />
@@ -451,10 +604,10 @@
                 </label>
               </div>
               <div class="btn-row">
-                <button type="submit" class="btn primary">Save Locally</button>
+                <button type="submit" class="btn primary" id="btnSaveCreds">Save Account Locally</button>
                 <button type="button" class="btn success" id="btnConnectSteam">Connect to Steam</button>
                 <button type="button" class="btn secondary" id="btnDisconnectSteam">Disconnect</button>
-                <button type="button" class="btn danger btn-sm" id="btnClearSecrets">Wipe Secrets</button>
+                <button type="button" class="btn danger btn-sm" id="btnClearSecrets">Wipe All Accounts</button>
               </div>
             </form>
 
@@ -474,6 +627,10 @@
               <p class="muted">Drop your <code>.maFile</code> JSON file here or paste its contents to automatically extract <code>shared_secret</code> and <code>identity_secret</code>.</p>
               <input type="file" id="maFileInput" accept=".maFile,.mafile,.json" />
               <textarea id="maFileTextarea" rows="4" placeholder='Or paste .maFile JSON here: { "shared_secret": "...", "identity_secret": "...", "account_name": "..." }'></textarea>
+              <label class="inline-check">
+                <input type="checkbox" id="maFileCreateNew" />
+                <span>Add as a separate new account</span>
+              </label>
               <button class="btn secondary" id="btnImportMaFile">Import .maFile JSON</button>
             </div>
           </div>
