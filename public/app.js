@@ -6,10 +6,14 @@ const state = {
   confirmations: null,
   plugins: [],
   lastScan: null,
+  inventory: null,
   history: null,
   update: null,
   updateDismissed: false,
   selectedAssetIds: new Set(),
+  chartItem: null,
+  chartData: null,
+  chartTimeframe: '30d',
 };
 
 // --- Helpers ---
@@ -227,7 +231,7 @@ function renderScanResults() {
             : '';
 
         return `
-          <tr>
+          <tr class="inv-row" data-chart-appid="${esc(item.appId)}" data-chart-name="${esc(item.marketHashName)}">
             <td><input type="checkbox" class="row-chk" data-asset-id="${esc(item.assetId)}" ${checked} /></td>
             <td>
               <div class="item-cell">
@@ -243,7 +247,7 @@ function renderScanResults() {
               </div>
             </td>
             <td><span class="muted">${esc((item.reasons || []).join(' · '))}</span></td>
-            <td>${buildSparklineSvg(item.pricing?.history?.sparkline)}</td>
+            <td title="Click to open full price graph">${buildSparklineSvg(item.pricing?.history?.sparkline)}</td>
             <td>
               <div class="price-main">${formatUsd(item.pricing?.buyerPaysUsd)}</div>
               <div class="price-sub">${esc(item.pricing?.basisLabel || '')}</div>
@@ -261,11 +265,21 @@ function renderScanResults() {
       .join('');
 
     tbody.querySelectorAll('.row-chk').forEach((chk) => {
+      chk.addEventListener('click', (e) => e.stopPropagation());
       chk.addEventListener('change', () => {
         const id = chk.dataset.assetId;
         if (chk.checked) state.selectedAssetIds.add(id);
         else state.selectedAssetIds.delete(id);
         updateSellButtonLabel();
+      });
+    });
+
+    tbody.querySelectorAll('tr[data-chart-name]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        const match = scan.matched.find(
+          (i) => String(i.appId) === tr.dataset.chartAppid && i.marketHashName === tr.dataset.chartName
+        );
+        if (match) openPriceChartModal(match);
       });
     });
   }
@@ -274,7 +288,7 @@ function renderScanResults() {
   skippedBody.innerHTML = scan.skipped
     .map(
       (item) => `
-      <tr>
+      <tr class="inv-row" data-skip-appid="${esc(item.appId)}" data-skip-name="${esc(item.marketHashName)}">
         <td><strong>${esc(item.gameIcon)} ${esc(item.marketHashName)}</strong></td>
         <td>${(item.badges || []).map((b) => `<span class="tag-badge">${esc(b)}</span>`).join(' ')}</td>
         <td><span class="muted">${esc((item.reasons || []).join(' · '))}</span></td>
@@ -282,6 +296,15 @@ function renderScanResults() {
     `
     )
     .join('');
+
+  skippedBody.querySelectorAll('tr[data-skip-name]').forEach((tr) => {
+    tr.addEventListener('click', () => {
+      const item = scan.skipped.find(
+        (i) => String(i.appId) === tr.dataset.skipAppid && i.marketHashName === tr.dataset.skipName
+      );
+      if (item && item.marketable) openPriceChartModal(item);
+    });
+  });
 
   updateSellButtonLabel();
 }
@@ -934,6 +957,629 @@ document.getElementById('btnDismissUpdate').addEventListener('click', () => {
   renderUpdateStatus();
 });
 
+// --- Full Inventory Explorer & Interactive Price History Charts ---
+function syncInventoryGameDropdown() {
+  const sel = document.getElementById('invGameFilter');
+  if (!sel) return;
+  const current = sel.value || 'all';
+  sel.innerHTML =
+    '<option value="all">All Games</option>' +
+    state.plugins.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+  if (Array.from(sel.options).some((o) => o.value === current)) {
+    sel.value = current;
+  }
+}
+
+function getItemUnitPrice(item) {
+  return (
+    item.marketSummary?.overview?.lowestPrice ??
+    item.pricing?.overview?.lowestPrice ??
+    item.marketSummary?.history?.latest ??
+    item.pricing?.buyerPaysUsd ??
+    null
+  );
+}
+
+function getItem7dMax(item) {
+  return item.marketSummary?.history?.max ?? item.pricing?.history?.max ?? null;
+}
+
+function getItem7dChangePct(item) {
+  const pct = item.marketSummary?.history?.changePct ?? item.pricing?.history?.changePct;
+  return Number.isFinite(pct) ? pct : null;
+}
+
+function getItemSparkline(item) {
+  return item.marketSummary?.history?.sparkline ?? item.pricing?.history?.sparkline ?? null;
+}
+
+function getFilteredInventoryRows() {
+  const inv = state.inventory;
+  if (!inv || !Array.isArray(inv.items)) return [];
+
+  const q = (document.getElementById('invSearch')?.value || '').trim().toLowerCase();
+  const gameFilter = document.getElementById('invGameFilter')?.value || 'all';
+  const ruleFilter = document.getElementById('invRuleFilter')?.value || 'all';
+  const sortMode = document.getElementById('invSort')?.value || 'price_desc';
+  const groupDups = Boolean(document.getElementById('invGroupDuplicates')?.checked);
+
+  let filtered = inv.items.filter((item) => {
+    if (gameFilter !== 'all' && item.pluginId !== gameFilter) return false;
+    if (ruleFilter === 'matched' && !item.ruleMatched) return false;
+    if (ruleFilter === 'skipped' && item.ruleMatched) return false;
+    if (ruleFilter === 'marketable' && !item.marketable) return false;
+    if (q) {
+      const hay = [item.marketHashName, item.gameName, ...(item.badges || []), ...(item.ruleReasons || [])]
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  let rows;
+  if (groupDups) {
+    const groups = new Map();
+    for (const item of filtered) {
+      const key = `${item.pluginId}:${item.appId}:${item.marketHashName}`;
+      if (!groups.has(key)) {
+        groups.set(key, {
+          ...item,
+          qty: 1,
+          matchedQty: item.ruleMatched ? 1 : 0,
+        });
+      } else {
+        const g = groups.get(key);
+        g.qty += 1;
+        if (item.ruleMatched) g.matchedQty += 1;
+        if (!g.marketSummary && item.marketSummary) g.marketSummary = item.marketSummary;
+        if (!g.pricing && item.pricing) g.pricing = item.pricing;
+      }
+    }
+    rows = Array.from(groups.values());
+  } else {
+    rows = filtered.map((item) => ({
+      ...item,
+      qty: 1,
+      matchedQty: item.ruleMatched ? 1 : 0,
+    }));
+  }
+
+  rows.sort((a, b) => {
+    const pa = getItemUnitPrice(a);
+    const pb = getItemUnitPrice(b);
+    if (sortMode === 'price_desc') return (pb ?? -1) - (pa ?? -1);
+    if (sortMode === 'price_asc') return (pa ?? 999999) - (pb ?? 999999);
+    if (sortMode === 'change_desc') return (getItem7dChangePct(b) ?? -9999) - (getItem7dChangePct(a) ?? -9999);
+    if (sortMode === 'qty_desc') return b.qty - a.qty || a.marketHashName.localeCompare(b.marketHashName);
+    return a.marketHashName.localeCompare(b.marketHashName);
+  });
+
+  return rows;
+}
+
+function renderInventoryExplorer() {
+  syncInventoryGameDropdown();
+  const inv = state.inventory;
+  const navPill = document.getElementById('navInventoryCount');
+  const tbody = document.getElementById('inventoryTableBody');
+  const fetchBtn = document.getElementById('btnFetchAllPrices');
+  const stopBtn = document.getElementById('btnStopFetchPrices');
+
+  const isFetching = Boolean(state.seller?.isFetchingPrices);
+  stopBtn.classList.toggle('hidden', !isFetching);
+
+  if (!inv) {
+    navPill.classList.add('hidden');
+    fetchBtn.disabled = true;
+    return;
+  }
+
+  navPill.textContent = String(inv.items.length);
+  navPill.classList.remove('hidden');
+  fetchBtn.disabled = isFetching || inv.items.length === 0;
+
+  // Summary stats
+  let totalEstUsd = 0;
+  for (const item of inv.items) {
+    const unit = getItemUnitPrice(item);
+    if (unit !== null) totalEstUsd += unit;
+  }
+  const uniqueKeys = new Set(inv.items.map((i) => `${i.appId}:${i.marketHashName}`));
+  const pricedUnique = new Set(
+    inv.items.filter((i) => getItemUnitPrice(i) !== null).map((i) => `${i.appId}:${i.marketHashName}`)
+  );
+
+  document.getElementById('invStatTotal').textContent = String(inv.items.length);
+  document.getElementById('invStatUnique').textContent = `${uniqueKeys.size} unique items`;
+  document.getElementById('invStatPriced').textContent = `${pricedUnique.size} / ${uniqueKeys.size}`;
+  document.getElementById('invStatMarketable').textContent = `${inv.summary?.marketableCount || 0} marketable`;
+  document.getElementById('invStatValue').textContent = formatUsd(totalEstUsd);
+  document.getElementById('invStatMatched').textContent = String(inv.summary?.matchedRuleCount || 0);
+  document.getElementById('invSubtitle').innerHTML = `Loaded ${inv.items.length} item(s) at ${new Date(
+    inv.loadedAt
+  ).toLocaleTimeString()} (${inv.demoMode ? 'Demo Inventory' : 'Steam Inventory'}). Click any row to inspect its full historical price graph.`;
+
+  const rows = getFilteredInventoryRows();
+  if (rows.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No items match the current search/filter.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = rows
+    .map((item, idx) => {
+      const unitPrice = getItemUnitPrice(item);
+      const max7d = getItem7dMax(item);
+      const changePct = getItem7dChangePct(item);
+      const spark = getItemSparkline(item);
+      const iconHtml = item.iconUrl
+        ? `<img src="${esc(item.iconUrl)}" alt="" />`
+        : `<span>${esc(item.gameIcon)}</span>`;
+      const qtyBadge = item.qty > 1 ? `<span class="tag-badge" style="color:var(--text)">x${item.qty}</span>` : '';
+      const badges = (item.badges || []).map((b) => `<span class="tag-badge">${esc(b)}</span>`).join('');
+
+      let ruleHtml;
+      if (!item.marketable) {
+        ruleHtml = '<span class="plan-badge err">Not Marketable</span>';
+      } else if (item.matchedQty === item.qty && item.qty > 0) {
+        ruleHtml = `<span class="plan-badge auto">Matches Rule</span><div class="price-sub">${esc(
+          (item.ruleReasons || []).join(' · ')
+        )}</div>`;
+      } else if (item.matchedQty > 0) {
+        ruleHtml = `<span class="plan-badge auto">${item.matchedQty}/${item.qty} Sellable</span><div class="price-sub">Rest kept by copy rule</div>`;
+      } else {
+        ruleHtml = `<span class="plan-badge hold">Protected / Skipped</span><div class="price-sub">${esc(
+          (item.ruleReasons || []).join(' · ')
+        )}</div>`;
+      }
+
+      let changeHtml = '<span class="muted">—</span>';
+      if (changePct !== null) {
+        const cls = changePct > 0 ? 'delta-pos' : changePct < 0 ? 'delta-neg' : 'delta-flat';
+        const sign = changePct > 0 ? '+' : '';
+        changeHtml = `<span class="${cls}">${sign}${changePct.toFixed(1)}%</span>`;
+      }
+
+      const stackSub =
+        unitPrice !== null && item.qty > 1
+          ? `<div class="price-sub">stack ${formatUsd(unitPrice * item.qty)}</div>`
+          : '';
+
+      return `
+        <tr class="inv-row" data-row-idx="${idx}">
+          <td>
+            <div class="item-cell">
+              <div class="item-icon" style="border-color:${esc(item.rarityColor || '#2a3444')}">${iconHtml}</div>
+              <div>
+                <div class="item-name" style="color:${esc(item.rarityColor || 'var(--text)')}">${esc(item.marketHashName)}</div>
+                <div class="badges-row">
+                  <span class="tag-badge">${esc(item.gameShortName)}</span>
+                  ${qtyBadge}
+                  ${badges}
+                </div>
+              </div>
+            </div>
+          </td>
+          <td>${ruleHtml}</td>
+          <td>
+            <div class="price-main">${unitPrice !== null ? formatUsd(unitPrice) : '<span class="muted">Not loaded</span>'}</div>
+            ${stackSub}
+          </td>
+          <td>
+            <div class="price-main" style="color:var(--accent)">${max7d !== null ? formatUsd(max7d) : '—'}</div>
+          </td>
+          <td>${changeHtml}</td>
+          <td>${spark ? buildSparklineSvg(spark) : '<span class="muted">Click to load</span>'}</td>
+          <td>
+            <button type="button" class="btn secondary btn-sm btn-open-chart" data-row-idx="${idx}" ${
+        !item.marketable ? 'disabled' : ''
+      }>View Graph</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  tbody.querySelectorAll('tr[data-row-idx]').forEach((tr) => {
+    tr.addEventListener('click', () => {
+      const row = rows[Number(tr.dataset.rowIdx)];
+      if (row && row.marketable) openPriceChartModal(row);
+    });
+  });
+}
+
+function formatChartDate(ts, rangeKey) {
+  const d = new Date(ts);
+  if (rangeKey === '7d') {
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+  if (rangeKey === '30d' || rangeKey === '90d') {
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: '2-digit' });
+}
+
+async function openPriceChartModal(item) {
+  state.chartItem = item;
+  state.chartData = null;
+
+  const modal = document.getElementById('chartModal');
+  modal.classList.remove('hidden');
+
+  const iconEl = document.getElementById('chartModalIcon');
+  iconEl.style.borderColor = item.rarityColor || '#2a3444';
+  iconEl.innerHTML = item.iconUrl
+    ? `<img src="${esc(item.iconUrl)}" alt="" />`
+    : `<span>${esc(item.gameIcon || 'APP')}</span>`;
+
+  document.getElementById('chartModalTitle').textContent = item.marketHashName;
+  document.getElementById('chartModalTitle').style.color = item.rarityColor || 'var(--text)';
+  document.getElementById('chartModalBadges').innerHTML = [
+    item.gameShortName || item.gameName,
+    item.qty > 1 ? `Owned: x${item.qty}` : null,
+    ...(item.badges || []),
+  ]
+    .filter(Boolean)
+    .map((b) => `<span class="tag-badge">${esc(b)}</span>`)
+    .join('');
+
+  document.getElementById('chartSteamLink').href = `https://steamcommunity.com/market/listings/${encodeURIComponent(
+    item.appId
+  )}/${encodeURIComponent(item.marketHashName)}`;
+  document.getElementById('chartStatsGrid').innerHTML = '';
+  document.getElementById('chartFeeSummary').textContent = '';
+  document.getElementById('chartPointMeta').textContent = 'Fetching from Steam...';
+  document.getElementById('chartStage').innerHTML =
+    '<div class="empty-cell">Loading Steam Market price history...</div>';
+
+  try {
+    const res = await api('/api/market/history', {
+      method: 'POST',
+      body: JSON.stringify({
+        appId: item.appId,
+        marketHashName: item.marketHashName,
+        demoPriceHint: item.demoPriceHint || null,
+      }),
+    });
+    state.chartData = res.chart;
+
+    // Sync fetched 7d summary back into inventory list immediately
+    if (state.inventory?.items && res.chart?.timeframes?.['7d']?.stats) {
+      const summary = {
+        history: res.chart.timeframes['7d'].stats,
+        overview: res.chart.overview,
+        hasFullHistory: true,
+        fetchedAt: res.chart.fetchedAt,
+      };
+      for (const invItem of state.inventory.items) {
+        if (Number(invItem.appId) === Number(item.appId) && invItem.marketHashName === item.marketHashName) {
+          invItem.marketSummary = summary;
+        }
+      }
+      renderInventoryExplorer();
+    }
+
+    renderChartModalContent();
+  } catch (err) {
+    document.getElementById('chartPointMeta').textContent = 'Failed to load';
+    document.getElementById('chartStage').innerHTML = `<div class="empty-cell" style="color:#ffa198">Could not load price history: ${esc(
+      err.message
+    )}</div>`;
+  }
+}
+
+function renderChartModalContent() {
+  const chart = state.chartData;
+  if (!chart) return;
+
+  const tf = state.chartTimeframe || '30d';
+  document.querySelectorAll('#chartTimeframeTabs .tf-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tf === tf);
+  });
+
+  const series = chart.timeframes?.[tf] || { points: [], stats: null };
+  const stats = series.stats;
+  const overview = chart.overview;
+  const max7d = chart.timeframes?.['7d']?.stats?.max ?? null;
+
+  // Render stats row
+  const changePct = stats?.changePct ?? null;
+  const changeColor =
+    changePct > 0 ? 'var(--green)' : changePct < 0 ? 'var(--red)' : 'var(--muted)';
+  const changeText =
+    stats && changePct !== null
+      ? `${stats.changeUsd >= 0 ? '+' : ''}${formatUsd(stats.changeUsd)} (${changePct >= 0 ? '+' : ''}${changePct.toFixed(1)}%)`
+      : '—';
+
+  document.getElementById('chartStatsGrid').innerHTML = `
+    <div class="chart-stat-box">
+      <div class="stat-label">Current Lowest</div>
+      <div class="stat-val">${formatUsd(overview?.lowestPrice ?? stats?.latest)}</div>
+    </div>
+    <div class="chart-stat-box">
+      <div class="stat-label">${esc(tf.toUpperCase())} High</div>
+      <div class="stat-val" style="color:var(--green)">${formatUsd(stats?.max)}</div>
+    </div>
+    <div class="chart-stat-box">
+      <div class="stat-label">${esc(tf.toUpperCase())} Low</div>
+      <div class="stat-val">${formatUsd(stats?.min)}</div>
+    </div>
+    <div class="chart-stat-box">
+      <div class="stat-label">Weighted Avg</div>
+      <div class="stat-val" style="color:var(--accent)">${formatUsd(stats?.avg)}</div>
+    </div>
+    <div class="chart-stat-box">
+      <div class="stat-label">Period Change</div>
+      <div class="stat-val" style="color:${changeColor}">${changeText}</div>
+    </div>
+    <div class="chart-stat-box">
+      <div class="stat-label">Volume Sold</div>
+      <div class="stat-val">${stats ? stats.totalVolume.toLocaleString() : '—'}</div>
+    </div>
+  `;
+
+  document.getElementById('chartPointMeta').textContent = stats
+    ? `${stats.dataPoints} historical sales points · Updated ${new Date(chart.fetchedAt).toLocaleTimeString()}`
+    : 'No historical sales points';
+
+  if (chart.feePreview) {
+    document.getElementById('chartFeeSummary').innerHTML = `
+      <span>Listing at 7d max (<strong>${formatUsd(chart.feePreview.buyerPaysUsd)}</strong>): Steam + Game fees <strong>-${formatUsd(
+      chart.feePreview.totalFeeUsd
+    )}</strong> → You receive <strong style="color:var(--green)">${formatUsd(chart.feePreview.sellerReceivesUsd)}</strong></span>
+      <span>Hover over the graph to inspect exact sale dates &amp; volumes</span>
+    `;
+  } else {
+    document.getElementById('chartFeeSummary').textContent = 'Hover over the graph to inspect exact sale dates and volumes.';
+  }
+
+  const stage = document.getElementById('chartStage');
+  const pts = series.points || [];
+  if (pts.length < 2) {
+    stage.innerHTML =
+      '<div class="empty-cell">Not enough Steam Market sales history available for this item yet (requires signing in to Steam for full history, or Demo Mode).</div>';
+    return;
+  }
+
+  // Build interactive SVG chart
+  const W = 780;
+  const H = 260;
+  const padL = 58;
+  const padR = 16;
+  const padT = 18;
+  const padB = 30;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const prices = pts.map((p) => p.price);
+  const vols = pts.map((p) => p.volume);
+  let minP = Math.min(...prices);
+  let maxP = Math.max(...prices);
+  if (max7d !== null) {
+    maxP = Math.max(maxP, max7d);
+  }
+  const span = maxP - minP || Math.max(0.02, maxP * 0.1);
+  const yMin = Math.max(0, minP - span * 0.1);
+  const yMax = maxP + span * 0.1;
+  const maxVol = Math.max(1, ...vols);
+
+  const minTs = pts[0].ts;
+  const maxTs = pts[pts.length - 1].ts;
+  const tsSpan = Math.max(1, maxTs - minTs);
+
+  const xOf = (ts) => padL + ((ts - minTs) / tsSpan) * plotW;
+  const yOf = (price) => padT + plotH - ((price - yMin) / Math.max(0.0001, yMax - yMin)) * plotH;
+
+  // Horizontal gridlines (5 ticks)
+  const yTicks = [];
+  for (let i = 0; i <= 4; i++) {
+    const val = yMin + ((yMax - yMin) * i) / 4;
+    const y = yOf(val);
+    yTicks.push(`
+      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#1f2937" stroke-width="1" />
+      <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#8b949e" font-size="11" font-family="monospace">$${val.toFixed(
+      2
+    )}</text>
+    `);
+  }
+
+  // X-axis date labels (5 ticks)
+  const xTicks = [];
+  for (let i = 0; i <= 4; i++) {
+    const ts = minTs + (tsSpan * i) / 4;
+    const x = xOf(ts);
+    xTicks.push(
+      `<text x="${x.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#8b949e" font-size="11">${esc(
+        formatChartDate(ts, tf)
+      )}</text>`
+    );
+  }
+
+  // Volume bars (subtle bottom 22% of plot)
+  const barW = Math.max(2, Math.min(8, plotW / pts.length - 1));
+  const volBars = pts
+    .map((p) => {
+      const h = (p.volume / maxVol) * (plotH * 0.22);
+      const x = xOf(p.ts) - barW / 2;
+      const y = padT + plotH - h;
+      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(
+        1
+      )}" fill="rgba(102, 192, 244, 0.22)" />`;
+    })
+    .join('');
+
+  // Price line & area polygon
+  const linePts = pts.map((p) => `${xOf(p.ts).toFixed(1)},${yOf(p.price).toFixed(1)}`).join(' ');
+  const areaPts = `${xOf(pts[0].ts).toFixed(1)},${(padT + plotH).toFixed(1)} ${linePts} ${xOf(
+    pts[pts.length - 1].ts
+  ).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+
+  // 7-day max dashed reference line
+  const refLineHtml =
+    max7d !== null && max7d >= yMin && max7d <= yMax
+      ? `<line x1="${padL}" y1="${yOf(max7d).toFixed(1)}" x2="${W - padR}" y2="${yOf(max7d).toFixed(
+          1
+        )}" stroke="#3fb950" stroke-width="1.2" stroke-dasharray="5,4" />
+         <text x="${W - padR - 4}" y="${(yOf(max7d) - 5).toFixed(
+          1
+        )}" text-anchor="end" fill="#3fb950" font-size="10.5" font-family="monospace">7d max $${max7d.toFixed(2)}</text>`
+      : '';
+
+  stage.innerHTML = `
+    <svg class="chart-svg" id="priceChartSvg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="priceAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#66c0f4" stop-opacity="0.32" />
+          <stop offset="100%" stop-color="#66c0f4" stop-opacity="0.01" />
+        </linearGradient>
+      </defs>
+      ${yTicks.join('')}
+      ${volBars}
+      <polygon points="${areaPts}" fill="url(#priceAreaGrad)" />
+      <polyline fill="none" stroke="#66c0f4" stroke-width="2.2" stroke-linejoin="round" points="${linePts}" />
+      ${refLineHtml}
+      ${xTicks.join('')}
+      <line id="chartHoverLine" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="#8b949e" stroke-width="1" stroke-dasharray="3,3" style="display:none" />
+      <circle id="chartHoverDot" cx="0" cy="0" r="4.5" fill="#66c0f4" stroke="#0d1117" stroke-width="2" style="display:none" />
+      <rect id="chartHitRect" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair" />
+    </svg>
+    <div id="chartTooltip" class="chart-tooltip hidden"></div>
+  `;
+
+  // Wire interactive hover crosshair
+  const svg = document.getElementById('priceChartSvg');
+  const hitRect = document.getElementById('chartHitRect');
+  const hoverLine = document.getElementById('chartHoverLine');
+  const hoverDot = document.getElementById('chartHoverDot');
+  const tooltip = document.getElementById('chartTooltip');
+
+  hitRect.addEventListener('mousemove', (e) => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((e.clientX - rect.left) / rect.width) * W;
+    const clampedX = Math.max(padL, Math.min(W - padR, relX));
+    const targetTs = minTs + ((clampedX - padL) / plotW) * tsSpan;
+
+    // Nearest point by timestamp
+    let best = pts[0];
+    let bestDist = Math.abs(pts[0].ts - targetTs);
+    for (let i = 1; i < pts.length; i++) {
+      const dist = Math.abs(pts[i].ts - targetTs);
+      if (dist < bestDist) {
+        best = pts[i];
+        bestDist = dist;
+      }
+    }
+
+    const px = xOf(best.ts);
+    const py = yOf(best.price);
+    hoverLine.setAttribute('x1', px.toFixed(1));
+    hoverLine.setAttribute('x2', px.toFixed(1));
+    hoverLine.style.display = '';
+    hoverDot.setAttribute('cx', px.toFixed(1));
+    hoverDot.setAttribute('cy', py.toFixed(1));
+    hoverDot.style.display = '';
+
+    tooltip.classList.remove('hidden');
+    tooltip.innerHTML = `
+      <div style="font-weight:700; color:var(--accent); font-family:monospace; font-size:14px">${formatUsd(best.price)}</div>
+      <div class="muted">${esc(new Date(best.ts).toLocaleString())}</div>
+      <div class="muted">Volume: <strong>${best.volume.toLocaleString()}</strong> sold</div>
+    `;
+
+    const stageRect = stage.getBoundingClientRect();
+    let left = e.clientX - stageRect.left + 14;
+    if (left + 170 > stageRect.width) left = e.clientX - stageRect.left - 170;
+    const top = Math.max(8, e.clientY - stageRect.top - 58);
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${top}px`;
+  });
+
+  hitRect.addEventListener('mouseleave', () => {
+    hoverLine.style.display = 'none';
+    hoverDot.style.display = 'none';
+    tooltip.classList.add('hidden');
+  });
+}
+
+// Inventory tab event listeners
+document.getElementById('btnLoadInventory').addEventListener('click', async () => {
+  const btn = document.getElementById('btnLoadInventory');
+  btn.disabled = true;
+  btn.textContent = 'Loading...';
+  try {
+    const res = await api('/api/inventory/load', { method: 'POST', body: JSON.stringify({}) });
+    state.inventory = res.inventory;
+    renderInventoryExplorer();
+    toast(`Loaded ${res.inventory.items.length} inventory item(s)`, 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Load Inventory';
+  }
+});
+
+document.getElementById('btnFetchAllPrices').addEventListener('click', async () => {
+  const rows = getFilteredInventoryRows().filter((r) => r.marketable);
+  if (rows.length === 0) return toast('No marketable items in current filter.', 'info');
+  const wrap = document.getElementById('priceProgressWrap');
+  wrap.classList.remove('hidden');
+  document.getElementById('priceProgressText').textContent = `Starting price lookup for ${rows.length} item(s)...`;
+  document.getElementById('priceProgressFill').style.width = '0%';
+
+  try {
+    const res = await api('/api/inventory/fetch-prices', {
+      method: 'POST',
+      body: JSON.stringify({
+        items: rows.map((r) => ({
+          appId: r.appId,
+          pluginId: r.pluginId,
+          marketHashName: r.marketHashName,
+          publisherFeeRate: r.publisherFeeRate,
+          demoPriceHint: r.demoPriceHint || null,
+        })),
+      }),
+    });
+    if (res.inventory) state.inventory = res.inventory;
+    renderInventoryExplorer();
+    toast(`Loaded prices for ${res.summary.completed}/${res.summary.total} unique item(s).`, 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btnStopFetchPrices').addEventListener('click', async () => {
+  await api('/api/inventory/fetch-prices/stop', { method: 'POST' });
+  toast('Stopping batch price lookup...', 'info');
+});
+
+['invSearch', 'invGameFilter', 'invRuleFilter', 'invSort', 'invGroupDuplicates'].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) {
+    el.addEventListener(id === 'invSearch' ? 'input' : 'change', renderInventoryExplorer);
+  }
+});
+
+// Chart modal listeners
+document.querySelectorAll('#chartTimeframeTabs .tf-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.chartTimeframe = btn.dataset.tf;
+    renderChartModalContent();
+  });
+});
+
+function closeChartModal() {
+  document.getElementById('chartModal').classList.add('hidden');
+}
+
+document.getElementById('btnCloseChartModal').addEventListener('click', closeChartModal);
+document.getElementById('chartModal').addEventListener('click', (e) => {
+  if (e.target.id === 'chartModal') closeChartModal();
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeChartModal();
+});
+
 // --- Live 2FA Guard Code Widget ---
 async function pollTotpCode() {
   const box = document.getElementById('sidebarTotpBox');
@@ -961,11 +1607,13 @@ async function refreshFullState() {
   state.confirmations = data.confirmations;
   state.plugins = data.plugins;
   state.lastScan = data.lastScan;
+  state.inventory = data.lastFullInventory;
   state.history = data.history;
   state.update = data.update;
 
   renderTopAndSidebar();
   renderScanResults();
+  renderInventoryExplorer();
   renderPlugins();
   renderConfirmations();
   renderHistory();
@@ -989,6 +1637,37 @@ function connectSse() {
   es.addEventListener('sellerStatus', (e) => {
     state.seller = JSON.parse(e.data);
     renderTopAndSidebar();
+    renderInventoryExplorer();
+  });
+  es.addEventListener('priceProgress', (e) => {
+    const ev = JSON.parse(e.data);
+    const wrap = document.getElementById('priceProgressWrap');
+    const txt = document.getElementById('priceProgressText');
+    const fill = document.getElementById('priceProgressFill');
+
+    if (ev.done) {
+      fill.style.width = '100%';
+      txt.textContent = ev.stopped
+        ? `Stopped after ${ev.current}/${ev.total} unique items.`
+        : `Done: loaded ${ev.current}/${ev.total} unique item prices.`;
+      setTimeout(() => wrap.classList.add('hidden'), 2500);
+      return;
+    }
+
+    wrap.classList.remove('hidden');
+    const pct = Math.round((ev.current / Math.max(1, ev.total)) * 100);
+    fill.style.width = `${pct}%`;
+    txt.textContent = `Fetching prices (${ev.current}/${ev.total}): ${ev.marketHashName}`;
+
+    if (state.inventory?.items) {
+      for (const item of state.inventory.items) {
+        if (Number(item.appId) === Number(ev.appId) && item.marketHashName === ev.marketHashName) {
+          item.marketSummary = ev.marketSummary;
+          item.pricing = ev.pricing;
+        }
+      }
+      renderInventoryExplorer();
+    }
   });
   es.addEventListener('confirmations', (e) => {
     state.confirmations = JSON.parse(e.data);

@@ -3,12 +3,19 @@ import { logger } from './logger.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const RANGE_DAYS = {
+  '7d': 7,
+  '30d': 30,
+  '90d': 90,
+  '365d': 365,
+  all: null,
+};
+
 /**
  * Parse Steam pricehistory date strings like "Dec 01 2026 01: +0" into epoch ms.
  */
 export function parseSteamHistoryDate(dateStr) {
   if (!dateStr || typeof dateStr !== 'string') return NaN;
-  // Format: "Mon DD YYYY HH: +0"
   const match = dateStr.match(/^([A-Za-z]{3}\s+\d{1,2}\s+\d{4})\s+(\d{1,2}):\s*([+-]\d+)$/);
   if (match) {
     const [, datePart, hourPart] = match;
@@ -19,89 +26,157 @@ export function parseSteamHistoryDate(dateStr) {
 }
 
 /**
- * Compute pricing metrics from Steam pricehistory tuples: [dateStr, medianPrice, volumeStr]
+ * Convert raw Steam pricehistory tuples ([dateStr, medianPrice, volumeStr])
+ * into sorted numeric points [{ ts, price, volume }].
  */
-export function analyzePriceHistory(rawPrices, lookbackDays = 7, nowMs = Date.now()) {
-  if (!Array.isArray(rawPrices) || rawPrices.length === 0) {
-    return null;
-  }
-
-  const cutoffMs = nowMs - lookbackDays * 24 * 60 * 60 * 1000;
-  const recent = [];
-
+export function parseRawHistoryPoints(rawPrices) {
+  if (!Array.isArray(rawPrices) || rawPrices.length === 0) return [];
+  const points = [];
   for (const row of rawPrices) {
     if (!Array.isArray(row) || row.length < 3) continue;
     const ts = parseSteamHistoryDate(row[0]);
     const price = Number(row[1]);
     const volume = Math.max(1, Number.parseInt(String(row[2]).replace(/,/g, ''), 10) || 1);
-
     if (!Number.isFinite(ts) || !Number.isFinite(price) || price <= 0) continue;
-    if (ts >= cutoffMs) {
-      recent.push({ ts, price, volume });
-    }
+    points.push({ ts, price: Number(price.toFixed(4)), volume });
   }
+  points.sort((a, b) => a.ts - b.ts);
+  return points;
+}
 
-  if (recent.length === 0) {
-    // Fallback to the last 10 available data points if item hasn't sold in lookbackDays
-    const fallbackSlice = rawPrices.slice(-10);
-    for (const row of fallbackSlice) {
-      const ts = parseSteamHistoryDate(row[0]);
-      const price = Number(row[1]);
-      const volume = Math.max(1, Number.parseInt(String(row[2]).replace(/,/g, ''), 10) || 1);
-      if (Number.isFinite(price) && price > 0) {
-        recent.push({ ts: Number.isFinite(ts) ? ts : nowMs, price, volume });
-      }
-    }
-  }
+/**
+ * Compute summary statistics for an array of sorted { ts, price, volume } points.
+ */
+function summarizePoints(points, lookbackDays = null) {
+  if (!points || points.length === 0) return null;
 
-  if (recent.length === 0) return null;
-
-  recent.sort((a, b) => a.ts - b.ts);
-
-  const sortedByPrice = [...recent].sort((a, b) => a.price - b.price);
+  const sortedByPrice = [...points].sort((a, b) => a.price - b.price);
   const min = sortedByPrice[0].price;
   const max = sortedByPrice[sortedByPrice.length - 1].price;
 
-  // 95th percentile trimmed max (ignores single-sale price spikes)
   const trimIdx = Math.min(
     sortedByPrice.length - 1,
     Math.max(0, Math.floor((sortedByPrice.length - 1) * 0.95))
   );
   const trimmedMax = sortedByPrice[trimIdx].price;
 
-  // Volume-weighted average
   let totalWeighted = 0;
   let totalVolume = 0;
-  for (const pt of recent) {
+  for (const pt of points) {
     totalWeighted += pt.price * pt.volume;
     totalVolume += pt.volume;
   }
   const avg = totalVolume > 0 ? totalWeighted / totalVolume : max;
 
-  // Median price
   const mid = Math.floor(sortedByPrice.length / 2);
   const median =
     sortedByPrice.length % 2 === 0
       ? (sortedByPrice[mid - 1].price + sortedByPrice[mid].price) / 2
       : sortedByPrice[mid].price;
 
-  // Downsample up to 24 sparkline points for compact dashboard charts
-  const step = Math.max(1, Math.floor(recent.length / 24));
+  const first = points[0].price;
+  const latest = points[points.length - 1].price;
+  const changeUsd = Number((latest - first).toFixed(2));
+  const changePct = first > 0 ? Number((((latest - first) / first) * 100).toFixed(1)) : 0;
+
+  const step = Math.max(1, Math.floor(points.length / 24));
   const sparkline = [];
-  for (let i = 0; i < recent.length; i += step) {
-    sparkline.push(Number(recent[i].price.toFixed(3)));
+  for (let i = 0; i < points.length; i += step) {
+    sparkline.push(Number(points[i].price.toFixed(3)));
   }
 
   return {
     lookbackDays,
-    dataPoints: recent.length,
+    dataPoints: points.length,
     totalVolume,
     min: Number(min.toFixed(2)),
     max: Number(max.toFixed(2)),
     trimmedMax: Number(trimmedMax.toFixed(2)),
     avg: Number(avg.toFixed(2)),
     median: Number(median.toFixed(2)),
+    first: Number(first.toFixed(2)),
+    latest: Number(latest.toFixed(2)),
+    changeUsd,
+    changePct,
     sparkline,
+  };
+}
+
+/**
+ * Compute pricing metrics from Steam pricehistory tuples: [dateStr, medianPrice, volumeStr]
+ * (or already-parsed points [{ ts, price, volume }]).
+ */
+export function analyzePriceHistory(rawPrices, lookbackDays = 7, nowMs = Date.now()) {
+  if (!Array.isArray(rawPrices) || rawPrices.length === 0) {
+    return null;
+  }
+
+  const allPoints =
+    typeof rawPrices[0] === 'object' && !Array.isArray(rawPrices[0]) && rawPrices[0]?.ts
+      ? rawPrices
+      : parseRawHistoryPoints(rawPrices);
+
+  if (allPoints.length === 0) return null;
+
+  const cutoffMs = nowMs - lookbackDays * 24 * 60 * 60 * 1000;
+  let recent = allPoints.filter((pt) => pt.ts >= cutoffMs);
+
+  if (recent.length === 0) {
+    recent = allPoints.slice(-10);
+  }
+
+  return summarizePoints(recent, lookbackDays);
+}
+
+/**
+ * Downsample and compute timeframe stats for interactive charts.
+ */
+export function buildChartSeries(allPoints, rangeKey = '30d', nowMs = Date.now(), maxPoints = 180) {
+  if (!Array.isArray(allPoints) || allPoints.length === 0) {
+    return { rangeKey, points: [], stats: null };
+  }
+
+  const days = RANGE_DAYS[rangeKey] ?? null;
+  let filtered = allPoints;
+  if (days !== null) {
+    const cutoff = nowMs - days * 24 * 60 * 60 * 1000;
+    filtered = allPoints.filter((pt) => pt.ts >= cutoff);
+    if (filtered.length === 0) {
+      filtered = allPoints.slice(-Math.min(12, allPoints.length));
+    }
+  }
+
+  const stats = summarizePoints(filtered, days);
+
+  // Downsample by bucket if needed while summing volume and keeping bucket avg price
+  let chartPoints = filtered;
+  if (filtered.length > maxPoints) {
+    const bucketSize = filtered.length / maxPoints;
+    chartPoints = [];
+    for (let i = 0; i < maxPoints; i++) {
+      const start = Math.floor(i * bucketSize);
+      const end = Math.min(filtered.length, Math.floor((i + 1) * bucketSize));
+      if (start >= end) continue;
+
+      let weightedPrice = 0;
+      let volSum = 0;
+      let lastTs = filtered[end - 1].ts;
+      for (let j = start; j < end; j++) {
+        weightedPrice += filtered[j].price * filtered[j].volume;
+        volSum += filtered[j].volume;
+      }
+      chartPoints.push({
+        ts: lastTs,
+        price: Number((weightedPrice / Math.max(1, volSum)).toFixed(3)),
+        volume: volSum,
+      });
+    }
+  }
+
+  return {
+    rangeKey,
+    points: chartPoints,
+    stats,
   };
 }
 
@@ -138,7 +213,6 @@ export function computeTargetListingPrice(marketData, pricingConfig, publisherFe
     basisLabel = `lowest listing`;
   }
 
-  // Graceful fallback if primary source wasn't available
   if (chosenBuyerUsd === null || !Number.isFinite(chosenBuyerUsd)) {
     if (overview?.lowestPrice) {
       chosenBuyerUsd = overview.lowestPrice;
@@ -172,7 +246,8 @@ export class PricingEngine {
   constructor(steamClient, configStore) {
     this.steamClient = steamClient;
     this.configStore = configStore;
-    this.cache = new Map(); // key: `${appId}:${marketHashName}` -> { fetchedAt, data }
+    // key: `${appId}:${marketHashName}` -> { fetchedAt, allPoints, overview, hasHistory, hasOverview }
+    this.cache = new Map();
     this.lastRequestAt = 0;
   }
 
@@ -190,96 +265,216 @@ export class PricingEngine {
   }
 
   /**
+   * Synchronously read cached market summary (if fresh) without hitting Steam.
+   */
+  getCachedSummary(appId, marketHashName, lookbackDays = null) {
+    const config = this.configStore.getConfig();
+    const days = lookbackDays ?? config.pricing.lookbackDays ?? 7;
+    const ttlMs = (config.general.priceCacheTtlMinutes || 30) * 60 * 1000;
+    const entry = this.cache.get(`${appId}:${marketHashName}`);
+    if (!entry || Date.now() - entry.fetchedAt >= ttlMs) {
+      return null;
+    }
+    const history = entry.allPoints.length > 0 ? analyzePriceHistory(entry.allPoints, days) : null;
+    return {
+      history,
+      overview: entry.overview,
+      hasFullHistory: entry.allPoints.length > 0,
+      fetchedAt: new Date(entry.fetchedAt).toISOString(),
+    };
+  }
+
+  /**
    * Fetch Steam Market price history and/or overview with caching & rate limiting.
    */
-  async getMarketData(appId, marketHashName, { needHistory = true, needOverview = true, demoPriceHint = null } = {}) {
+  async getMarketData(
+    appId,
+    marketHashName,
+    { needHistory = true, needOverview = true, demoPriceHint = null, lookbackDays = null } = {}
+  ) {
     const config = this.configStore.getConfig();
-    const cacheKey = `${appId}:${marketHashName}:${config.pricing.lookbackDays}`;
+    const days = lookbackDays ?? config.pricing.lookbackDays ?? 7;
+    const cacheKey = `${appId}:${marketHashName}`;
     const ttlMs = (config.general.priceCacheTtlMinutes || 30) * 60 * 1000;
 
-    const cached = this.cache.get(cacheKey);
-    if (cached && Date.now() - cached.fetchedAt < ttlMs) {
-      return cached.data;
+    let entry = this.cache.get(cacheKey);
+    const isFresh = entry && Date.now() - entry.fetchedAt < ttlMs;
+
+    if (!isFresh) {
+      entry = {
+        fetchedAt: Date.now(),
+        allPoints: [],
+        overview: null,
+        hasHistory: false,
+        hasOverview: false,
+      };
     }
 
-    // Demo Mode: synthesize realistic 7-day history without hitting Steam servers
+    // Demo Mode: synthesize realistic 365-day history without hitting Steam servers
     if (config.general.demoMode) {
-      const data = this._buildDemoMarketData(marketHashName, demoPriceHint, config.pricing.lookbackDays);
-      this.cache.set(cacheKey, { fetchedAt: Date.now(), data });
-      return data;
+      if (!isFresh || !entry.hasHistory) {
+        entry = this._buildDemoCacheEntry(marketHashName, demoPriceHint);
+        this.cache.set(cacheKey, entry);
+      }
+      return {
+        history: analyzePriceHistory(entry.allPoints, days),
+        overview: entry.overview,
+        allPoints: entry.allPoints,
+        hasFullHistory: entry.allPoints.length > 0,
+        fetchedAt: new Date(entry.fetchedAt).toISOString(),
+      };
     }
 
     const currency = config.general.currency || 1;
-    let history = null;
-    let overview = null;
+    let updated = false;
 
-    if (needHistory && this.steamClient.isLoggedIn()) {
+    if (needHistory && !entry.hasHistory && this.steamClient.isLoggedIn()) {
       try {
         await this._rateLimitWait();
         const rawHist = await this.steamClient.fetchPriceHistory(appId, marketHashName);
         if (rawHist?.success && Array.isArray(rawHist.prices)) {
-          history = analyzePriceHistory(rawHist.prices, config.pricing.lookbackDays);
+          entry.allPoints = parseRawHistoryPoints(rawHist.prices);
+          entry.hasHistory = true;
+          updated = true;
         }
       } catch (err) {
         logger.warn('pricing', `Price history failed for "${marketHashName}": ${err.message}`);
       }
     }
 
-    if (needOverview || !history) {
+    if ((needOverview || entry.allPoints.length === 0) && !entry.hasOverview) {
       try {
         await this._rateLimitWait();
         const rawOverview = await this.steamClient.fetchPriceOverview(appId, marketHashName, currency);
         if (rawOverview?.success) {
-          overview = {
+          entry.overview = {
             lowestPrice: parseSteamPriceString(rawOverview.lowest_price),
             medianPrice: parseSteamPriceString(rawOverview.median_price),
             volume24h: Number.parseInt(String(rawOverview.volume || '0').replace(/,/g, ''), 10) || 0,
           };
+          entry.hasOverview = true;
+          updated = true;
         }
       } catch (err) {
         logger.warn('pricing', `Price overview failed for "${marketHashName}": ${err.message}`);
       }
     }
 
-    const data = { history, overview, fetchedAt: new Date().toISOString() };
-    this.cache.set(cacheKey, { fetchedAt: Date.now(), data });
-    return data;
+    if (updated || !isFresh) {
+      entry.fetchedAt = Date.now();
+      this.cache.set(cacheKey, entry);
+    }
+
+    return {
+      history: entry.allPoints.length > 0 ? analyzePriceHistory(entry.allPoints, days) : null,
+      overview: entry.overview,
+      allPoints: entry.allPoints,
+      hasFullHistory: entry.allPoints.length > 0,
+      fetchedAt: new Date(entry.fetchedAt).toISOString(),
+    };
   }
 
-  _buildDemoMarketData(marketHashName, demoPriceHint, lookbackDays = 7) {
+  /**
+   * Fetch full interactive chart history across timeframes for the Inventory Explorer.
+   */
+  async getDetailedHistory(
+    appId,
+    marketHashName,
+    { demoPriceHint = null, publisherFeeRate = 0.10, lookbackDays = 7 } = {}
+  ) {
+    const data = await this.getMarketData(appId, marketHashName, {
+      needHistory: true,
+      needOverview: true,
+      demoPriceHint,
+      lookbackDays,
+    });
+
+    const now = Date.now();
+    const allPoints = data.allPoints || [];
+    const timeframes = {
+      '7d': buildChartSeries(allPoints, '7d', now),
+      '30d': buildChartSeries(allPoints, '30d', now),
+      '90d': buildChartSeries(allPoints, '90d', now),
+      '365d': buildChartSeries(allPoints, '365d', now),
+      all: buildChartSeries(allPoints, 'all', now),
+    };
+
+    const refBuyerUsd =
+      timeframes['7d'].stats?.max ??
+      data.overview?.lowestPrice ??
+      data.overview?.medianPrice ??
+      null;
+
+    const feePreview =
+      refBuyerUsd !== null
+        ? calculateSellerPriceFromBuyer(usdToCents(Math.max(0.03, refBuyerUsd)), publisherFeeRate)
+        : null;
+
+    return {
+      appId: Number(appId),
+      marketHashName,
+      fetchedAt: data.fetchedAt,
+      overview: data.overview,
+      timeframes,
+      feePreview,
+    };
+  }
+
+  /**
+   * Synthesize realistic 1-year history in Demo Mode so all timeframes (7D/30D/90D/1Y/All) render well.
+   */
+  _buildDemoCacheEntry(marketHashName, demoPriceHint) {
     const base = Number(demoPriceHint?.base ?? 0.08);
     const spread = Number(demoPriceHint?.spread ?? 0.35);
     const now = Date.now();
-    const rawPrices = [];
-    const points = Math.max(14, lookbackDays * 4);
+    const hourMs = 60 * 60 * 1000;
+    const dayMs = 24 * hourMs;
 
-    // Deterministic pseudo-random wave per item name so previews stay consistent
     let seed = 0;
     for (let i = 0; i < marketHashName.length; i++) {
       seed = (seed * 31 + marketHashName.charCodeAt(i)) % 10000;
     }
 
-    for (let i = points; i >= 0; i--) {
-      const ts = now - i * ((lookbackDays * 24 * 60 * 60 * 1000) / points);
-      const wave = Math.sin((i + seed) * 0.65) * 0.5 + 0.5;
-      const price = Math.max(0.03, Number((base * (1 - spread * 0.3 + wave * spread)).toFixed(2)));
-      const vol = 15 + ((seed + i * 7) % 120);
-      const d = new Date(ts);
-      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-      const dateStr = `${months[d.getUTCMonth()]} ${String(d.getUTCDate()).padStart(2, '0')} ${d.getUTCFullYear()} ${String(d.getUTCHours()).padStart(2, '0')}: +0`;
-      rawPrices.push([dateStr, price, String(vol)]);
+    const drift = ((seed % 21) - 10) * 0.015; // slight upward or downward long-term drift
+    const allPoints = [];
+
+    const makePoint = (ts, stepIndex, totalSteps) => {
+      const progress = stepIndex / Math.max(1, totalSteps);
+      const longWave = Math.sin(progress * Math.PI * 3.5 + seed) * spread * 0.45;
+      const medWave = Math.sin(progress * Math.PI * 14 + seed * 0.7) * spread * 0.22;
+      const microWave = Math.cos(stepIndex * 0.9 + seed) * spread * 0.14;
+      const trend = (progress - 0.5) * drift;
+      const multiplier = Math.max(0.45, 1 + trend + longWave + medWave + microWave);
+      const price = Math.max(0.03, Number((base * multiplier).toFixed(2)));
+      const volume = Math.max(1, Math.round(18 + Math.abs(Math.sin(stepIndex + seed)) * 95));
+      return { ts, price, volume };
+    };
+
+    // Days 365 -> 15 ago: daily points
+    let idx = 0;
+    const totalExpected = 351 + 14 * 4;
+    for (let d = 365; d >= 15; d--) {
+      allPoints.push(makePoint(now - d * dayMs, idx++, totalExpected));
+    }
+    // Last 14 days: 6-hour points
+    for (let h = 14 * 24; h >= 0; h -= 6) {
+      allPoints.push(makePoint(now - h * hourMs, idx++, totalExpected));
     }
 
-    const history = analyzePriceHistory(rawPrices, lookbackDays, now);
-    const lowestPrice = Math.max(0.03, Number((history.median * 0.96).toFixed(2)));
+    const hist7d = analyzePriceHistory(allPoints, 7, now);
+    const latest = allPoints[allPoints.length - 1]?.price ?? base;
+    const lowestPrice = Math.max(0.03, Number((latest * 0.97).toFixed(2)));
+
     return {
-      history,
+      fetchedAt: now,
+      allPoints,
+      hasHistory: true,
+      hasOverview: true,
       overview: {
         lowestPrice,
-        medianPrice: history.median,
-        volume24h: Math.round(history.totalVolume / Math.max(1, lookbackDays)),
+        medianPrice: hist7d?.median ?? latest,
+        volume24h: Math.round((hist7d?.totalVolume || 40) / 7),
       },
-      fetchedAt: new Date().toISOString(),
     };
   }
 }

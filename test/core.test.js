@@ -8,7 +8,9 @@ import {
 } from '../src/utils/steamFees.js';
 import {
   analyzePriceHistory,
+  buildChartSeries,
   computeTargetListingPrice,
+  parseRawHistoryPoints,
   parseSteamHistoryDate,
 } from '../src/services/pricingEngine.js';
 import { extractPriceFromConfirmation } from '../src/services/confirmationManager.js';
@@ -144,4 +146,29 @@ test('isSteamInterfaceError ignores local setup errors but flags Steam API error
   assert.equal(isSteamInterfaceError('identity_secret is required to check mobile confirmations.'), false);
   assert.equal(isSteamInterfaceError('HTTP 429 fetching price history'), true);
   assert.equal(isSteamInterfaceError('Steam rejected listing (HTTP 502)'), true);
+});
+
+test('buildChartSeries filters timeframes, computes change %, and downsamples long histories', () => {
+  const now = Date.parse('2026-12-01T12:00:00Z');
+  const dayMs = 24 * 60 * 60 * 1000;
+  const raw = [];
+  for (let d = 120; d >= 0; d--) {
+    const dt = new Date(now - d * dayMs);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const label = `${months[dt.getUTCMonth()]} ${String(dt.getUTCDate()).padStart(2, '0')} ${dt.getUTCFullYear()} 01: +0`;
+    raw.push([label, Number((1.0 + (120 - d) * 0.01).toFixed(2)), '10']);
+  }
+
+  const allPoints = parseRawHistoryPoints(raw);
+  assert.equal(allPoints.length, 121);
+
+  const s7 = buildChartSeries(allPoints, '7d', now);
+  const s30 = buildChartSeries(allPoints, '30d', now);
+  const sAll = buildChartSeries(allPoints, 'all', now, 40);
+
+  assert.ok(s7.points.length <= 8);
+  assert.ok(s30.points.length <= 31 && s30.points.length > s7.points.length);
+  assert.ok(sAll.points.length <= 40);
+  assert.ok(s30.stats.changeUsd > 0);
+  assert.ok(s30.stats.changePct > 0);
 });

@@ -15,8 +15,11 @@ export class AutoSellerService extends EventEmitter {
 
     this.isScanning = false;
     this.isSelling = false;
+    this.isFetchingPrices = false;
     this.stopRequested = false;
+    this.stopPriceFetchRequested = false;
     this.lastScanResult = null;
+    this.lastFullInventory = null;
     this.scheduleTimer = null;
     this.nextScheduledRunAt = null;
   }
@@ -26,12 +29,14 @@ export class AutoSellerService extends EventEmitter {
     return {
       isScanning: this.isScanning,
       isSelling: this.isSelling,
+      isFetchingPrices: this.isFetchingPrices,
       dryRun: config.general.dryRun,
       demoMode: config.general.demoMode,
       autoScheduleEnabled: config.general.autoScheduleEnabled,
       scheduleIntervalMinutes: config.general.scheduleIntervalMinutes,
       nextScheduledRunAt: this.nextScheduledRunAt,
       lastScanAt: this.lastScanResult?.scannedAt || null,
+      lastInventoryLoadedAt: this.lastFullInventory?.loadedAt || null,
     };
   }
 
@@ -71,6 +76,261 @@ export class AutoSellerService extends EventEmitter {
     if (this.isSelling) {
       this.stopRequested = true;
       logger.warn('seller', 'Stop requested — finishing current item then halting.');
+    }
+  }
+
+  stopPriceFetch() {
+    if (this.isFetchingPrices) {
+      this.stopPriceFetchRequested = true;
+      logger.warn('pricing', 'Stop requested — halting batch price lookup.');
+    }
+  }
+
+  /**
+   * Load ALL items across all (or requested) game plugins so the user can preview
+   * their entire inventory, inspect cached prices, and view price history graphs.
+   */
+  async loadFullInventory(requestedPluginIds = null) {
+    const config = this.configStore.getConfig();
+    const allPlugins = this.pluginManager.getAll();
+    const targetPlugins = allPlugins.filter((p) => {
+      if (Array.isArray(requestedPluginIds) && requestedPluginIds.length > 0) {
+        return requestedPluginIds.includes(p.id);
+      }
+      return true;
+    });
+
+    const items = [];
+    const errors = [];
+
+    logger.info(
+      'scanner',
+      `Loading full inventory for ${targetPlugins.map((p) => p.shortName).join(', ')} (${
+        config.general.demoMode ? 'Demo' : 'Steam'
+      })...`
+    );
+
+    for (const plugin of targetPlugins) {
+      const pluginConfig = config.plugins[plugin.id] || plugin.defaultConfig;
+      let rawItems = [];
+
+      try {
+        if (config.general.demoMode) {
+          rawItems = typeof plugin.getDemoInventory === 'function' ? plugin.getDemoInventory() : [];
+        } else {
+          rawItems = await this.steamClient.getInventory(plugin.appId, plugin.contextId);
+        }
+      } catch (err) {
+        errors.push(`${plugin.name}: ${err.message}`);
+        logger.error('scanner', `Failed to load inventory for ${plugin.name}: ${err.message}`);
+        continue;
+      }
+
+      const parsedItems = rawItems.map((raw) => plugin.parseItem(raw));
+      const copyTotals = new Map();
+      for (const item of parsedItems) {
+        copyTotals.set(item.marketHashName, (copyTotals.get(item.marketHashName) || 0) + 1);
+      }
+      const copySeen = new Map();
+      const lookbackDays = pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7;
+      const strategy = pluginConfig.pricingStrategy || config.pricing.defaultStrategy || 'week_max';
+
+      for (const item of parsedItems) {
+        const idx = copySeen.get(item.marketHashName) || 0;
+        copySeen.set(item.marketHashName, idx + 1);
+        const totalCopies = copyTotals.get(item.marketHashName) || 1;
+
+        const evalResult = plugin.matchesCriteria(item, pluginConfig, {
+          copyIndexFromZero: idx,
+          totalCopies,
+        });
+
+        const cached = item.marketable
+          ? this.pricingEngine.getCachedSummary(plugin.appId, item.marketHashName, lookbackDays)
+          : null;
+
+        const pricing = cached
+          ? computeTargetListingPrice(
+              cached,
+              {
+                strategy,
+                lookbackDays,
+                trimOutliers: pluginConfig.trimOutliers ?? config.pricing.trimOutliers ?? false,
+                undercutCents: config.pricing.undercutCents ?? 1,
+                minBuyerPriceUsd: pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? 0.03,
+              },
+              plugin.publisherFeeRate ?? 0.10
+            )
+          : null;
+
+        items.push({
+          ...item,
+          pluginId: plugin.id,
+          gameName: plugin.name,
+          gameShortName: plugin.shortName || plugin.name,
+          gameIcon: plugin.icon || 'APP',
+          publisherFeeRate: plugin.publisherFeeRate ?? 0.10,
+          copyIndex: idx + 1,
+          totalCopies,
+          ruleMatched: Boolean(evalResult.matched),
+          ruleReasons: evalResult.reasons || [],
+          marketSummary: cached,
+          pricing,
+        });
+      }
+    }
+
+    const uniqueKeys = new Set(items.map((i) => `${i.appId}:${i.marketHashName}`));
+    const pricedUnique = new Set(
+      items.filter((i) => i.pricing || i.marketSummary).map((i) => `${i.appId}:${i.marketHashName}`)
+    );
+
+    this.lastFullInventory = {
+      loadedAt: new Date().toISOString(),
+      demoMode: config.general.demoMode,
+      items,
+      errors,
+      summary: {
+        totalItems: items.length,
+        uniqueItems: uniqueKeys.size,
+        marketableCount: items.filter((i) => i.marketable).length,
+        pricedUniqueCount: pricedUnique.size,
+        matchedRuleCount: items.filter((i) => i.ruleMatched).length,
+      },
+    };
+
+    logger.success(
+      'scanner',
+      `Loaded ${items.length} inventory item(s) (${uniqueKeys.size} unique) across ${targetPlugins.length} game(s).`
+    );
+    return this.lastFullInventory;
+  }
+
+  /**
+   * Batch-fetch Steam market prices & 7d/full history for a list of unique items,
+   * emitting live SSE progress events so the Inventory Explorer updates row by row.
+   */
+  async fetchPricesForInventory(requestedItems = null) {
+    if (this.isFetchingPrices) {
+      throw new Error('A batch price lookup is already running.');
+    }
+
+    const sourceItems =
+      Array.isArray(requestedItems) && requestedItems.length > 0
+        ? requestedItems
+        : (this.lastFullInventory?.items || []).filter((i) => i.marketable);
+
+    // Deduplicate by appId:marketHashName so copies only fetch once
+    const uniqueMap = new Map();
+    for (const item of sourceItems) {
+      if (item.marketable === false) continue;
+      const key = `${item.appId}:${item.marketHashName}`;
+      if (!uniqueMap.has(key)) {
+        uniqueMap.set(key, item);
+      }
+    }
+
+    const queue = Array.from(uniqueMap.values());
+    if (queue.length === 0) {
+      return { total: 0, completed: 0, stopped: false };
+    }
+
+    this.isFetchingPrices = true;
+    this.stopPriceFetchRequested = false;
+    this.emit('status', this.getStatus());
+
+    const config = this.configStore.getConfig();
+    let completed = 0;
+
+    logger.info('pricing', `Fetching prices and history for ${queue.length} unique item(s)...`);
+
+    try {
+      for (const item of queue) {
+        if (this.stopPriceFetchRequested) {
+          logger.warn('pricing', `Stopped price lookup after ${completed}/${queue.length} item(s).`);
+          break;
+        }
+
+        const plugin = this.pluginManager.get(item.pluginId);
+        const pluginConfig = (plugin && config.plugins[plugin.id]) || plugin?.defaultConfig || {};
+        const lookbackDays = pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7;
+        const strategy = pluginConfig.pricingStrategy || config.pricing.defaultStrategy || 'week_max';
+        const feeRate = plugin?.publisherFeeRate ?? item.publisherFeeRate ?? 0.10;
+
+        const marketData = await this.pricingEngine.getMarketData(item.appId, item.marketHashName, {
+          needHistory: true,
+          needOverview: true,
+          demoPriceHint: item.demoPriceHint || null,
+          lookbackDays,
+        });
+
+        const marketSummary = {
+          history: marketData.history,
+          overview: marketData.overview,
+          hasFullHistory: marketData.hasFullHistory,
+          fetchedAt: marketData.fetchedAt,
+        };
+
+        const pricing = computeTargetListingPrice(
+          marketData,
+          {
+            strategy,
+            lookbackDays,
+            trimOutliers: pluginConfig.trimOutliers ?? config.pricing.trimOutliers ?? false,
+            undercutCents: config.pricing.undercutCents ?? 1,
+            minBuyerPriceUsd: pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? 0.03,
+          },
+          feeRate
+        );
+
+        // Update all copies in lastFullInventory
+        if (this.lastFullInventory?.items) {
+          for (const invItem of this.lastFullInventory.items) {
+            if (
+              Number(invItem.appId) === Number(item.appId) &&
+              invItem.marketHashName === item.marketHashName
+            ) {
+              invItem.marketSummary = marketSummary;
+              invItem.pricing = pricing;
+            }
+          }
+          const pricedUnique = new Set(
+            this.lastFullInventory.items
+              .filter((i) => i.pricing || i.marketSummary)
+              .map((i) => `${i.appId}:${i.marketHashName}`)
+          );
+          this.lastFullInventory.summary.pricedUniqueCount = pricedUnique.size;
+        }
+
+        completed += 1;
+        this.emit('priceProgress', {
+          current: completed,
+          total: queue.length,
+          appId: Number(item.appId),
+          marketHashName: item.marketHashName,
+          marketSummary,
+          pricing,
+          done: false,
+        });
+      }
+
+      const stopped = this.stopPriceFetchRequested;
+      this.emit('priceProgress', {
+        current: completed,
+        total: queue.length,
+        done: true,
+        stopped,
+      });
+
+      logger.success(
+        'pricing',
+        `Price lookup ${stopped ? 'stopped' : 'finished'}: ${completed}/${queue.length} unique item(s).`
+      );
+      return { total: queue.length, completed, stopped };
+    } finally {
+      this.isFetchingPrices = false;
+      this.stopPriceFetchRequested = false;
+      this.emit('status', this.getStatus());
     }
   }
 

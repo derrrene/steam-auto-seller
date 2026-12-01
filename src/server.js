@@ -77,6 +77,7 @@ async function bootstrap() {
   logger.on('log', (entry) => broadcast('log', entry));
   steamClient.on('status', (st) => broadcast('steamStatus', st));
   autoSeller.on('status', (st) => broadcast('sellerStatus', st));
+  autoSeller.on('priceProgress', (ev) => broadcast('priceProgress', ev));
   confirmationManager.on('updated', (st) => broadcast('confirmations', st));
   updater.on('status', (st) => broadcast('updateStatus', st));
 
@@ -100,6 +101,7 @@ async function bootstrap() {
       confirmations: confirmationManager.getState(),
       plugins: pluginManager.getMetadataList(configStore),
       lastScan: autoSeller.lastScanResult,
+      lastFullInventory: autoSeller.lastFullInventory,
       history: configStore.getHistory(),
       update: updater.getState(),
       logs: logger.getRecent(120),
@@ -263,6 +265,74 @@ async function bootstrap() {
   app.post('/api/sell/stop', (_req, res) => {
     autoSeller.stopSelling();
     res.json({ ok: true });
+  });
+
+  // --- Full Inventory Explorer & Price History Graphs ---
+  app.post('/api/inventory/load', async (req, res) => {
+    try {
+      const pluginIds = Array.isArray(req.body?.pluginIds) ? req.body.pluginIds : null;
+      const inventory = await autoSeller.loadFullInventory(pluginIds);
+      res.json({ ok: true, inventory });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/inventory/fetch-prices', async (req, res) => {
+    try {
+      const items = Array.isArray(req.body?.items) ? req.body.items : null;
+      const summary = await autoSeller.fetchPricesForInventory(items);
+      res.json({ ok: true, summary, inventory: autoSeller.lastFullInventory });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/inventory/fetch-prices/stop', (_req, res) => {
+    autoSeller.stopPriceFetch();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/market/history', async (req, res) => {
+    try {
+      const appId = Number(req.body?.appId);
+      const marketHashName = String(req.body?.marketHashName || '').trim();
+      if (!appId || !marketHashName) {
+        return res.status(400).json({ ok: false, error: 'appId and marketHashName are required.' });
+      }
+
+      // Find plugin metadata & optional demo price hint from loaded inventory
+      const invMatch = (autoSeller.lastFullInventory?.items || []).find(
+        (i) => Number(i.appId) === appId && i.marketHashName === marketHashName
+      );
+      const plugin = invMatch
+        ? pluginManager.get(invMatch.pluginId)
+        : pluginManager.getAll().find((p) => Number(p.appId) === appId);
+      const pluginConfig = plugin ? configStore.getConfig().plugins[plugin.id] : null;
+      const lookbackDays = pluginConfig?.lookbackDays ?? configStore.getConfig().pricing.lookbackDays ?? 7;
+
+      const detailed = await pricingEngine.getDetailedHistory(appId, marketHashName, {
+        demoPriceHint: invMatch?.demoPriceHint || req.body?.demoPriceHint || null,
+        publisherFeeRate: plugin?.publisherFeeRate ?? 0.10,
+        lookbackDays,
+      });
+
+      // Keep loaded inventory cache in sync when user clicks an unpriced item
+      if (autoSeller.lastFullInventory?.items) {
+        const cached = pricingEngine.getCachedSummary(appId, marketHashName, lookbackDays);
+        if (cached) {
+          for (const item of autoSeller.lastFullInventory.items) {
+            if (Number(item.appId) === appId && item.marketHashName === marketHashName) {
+              item.marketSummary = cached;
+            }
+          }
+        }
+      }
+
+      res.json({ ok: true, chart: detailed });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
   });
 
   // --- Confirmations (Safety Cap Queue) ---

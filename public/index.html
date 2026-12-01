@@ -22,6 +22,10 @@
         <button class="nav-btn active" data-tab="overview">
           Overview &amp; Scanner
         </button>
+        <button class="nav-btn" data-tab="inventory">
+          Inventory &amp; Charts
+          <span class="pill hidden" id="navInventoryCount">0</span>
+        </button>
         <button class="nav-btn" data-tab="plugins">
           Game Plugins
           <span class="pill" id="navPluginCount">3</span>
@@ -225,7 +229,101 @@
         </div>
       </section>
 
-      <!-- TAB 2: GAME PLUGINS -->
+      <!-- TAB 2: INVENTORY & PRICE CHARTS -->
+      <section class="tab-panel" id="tab-inventory">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-label">Total Inventory Items</div>
+            <div class="stat-value" id="invStatTotal">0</div>
+            <div class="stat-sub" id="invStatUnique">0 unique items</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Prices Loaded</div>
+            <div class="stat-value accent" id="invStatPriced">0</div>
+            <div class="stat-sub" id="invStatMarketable">0 marketable</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Est. Inventory Value</div>
+            <div class="stat-value green" id="invStatValue">$0.00</div>
+            <div class="stat-sub">Based on loaded prices</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Matches Auto-Sell Rules</div>
+            <div class="stat-value amber" id="invStatMatched">0</div>
+            <div class="stat-sub">Rest are protected/skipped</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Full Inventory Explorer</h2>
+              <p class="muted" id="invSubtitle">
+                Preview all items across your games (both sellable and protected). Click any item to inspect its historical price graph.
+              </p>
+            </div>
+            <div class="card-actions">
+              <button class="btn primary" id="btnLoadInventory">Load Inventory</button>
+              <button class="btn secondary" id="btnFetchAllPrices" disabled>Fetch Prices for Filtered</button>
+              <button class="btn danger hidden" id="btnStopFetchPrices">Stop Fetching</button>
+            </div>
+          </div>
+
+          <div class="price-progress-bar hidden" id="priceProgressWrap">
+            <div class="progress-text" id="priceProgressText">Fetching prices...</div>
+            <div class="progress-track"><div class="progress-fill" id="priceProgressFill" style="width:0%"></div></div>
+          </div>
+
+          <div class="inv-filters">
+            <input type="text" id="invSearch" placeholder="Search item name, rarity, wear..." />
+            <select id="invGameFilter">
+              <option value="all">All Games</option>
+            </select>
+            <select id="invRuleFilter">
+              <option value="all">All Items</option>
+              <option value="matched">Matches Sell Rules</option>
+              <option value="skipped">Skipped / Protected</option>
+              <option value="marketable">Marketable Only</option>
+            </select>
+            <select id="invSort">
+              <option value="price_desc">Price: High to Low</option>
+              <option value="price_asc">Price: Low to High</option>
+              <option value="change_desc">7d Change: High to Low</option>
+              <option value="qty_desc">Quantity: High to Low</option>
+              <option value="name_asc">Name: A to Z</option>
+            </select>
+            <label class="inline-check" style="white-space:nowrap">
+              <input type="checkbox" id="invGroupDuplicates" checked />
+              <span>Group duplicates</span>
+            </label>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Item</th>
+                  <th>Rule Status</th>
+                  <th>Current / Lowest</th>
+                  <th>7d Max</th>
+                  <th>7d Change</th>
+                  <th>7d Trend</th>
+                  <th style="width: 110px">History</th>
+                </tr>
+              </thead>
+              <tbody id="inventoryTableBody">
+                <tr>
+                  <td colspan="7" class="empty-cell">
+                    Click <strong>Load Inventory</strong> to browse all your items. (Turn on <strong>Demo Inventory</strong> at the top to test right away.)
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: GAME PLUGINS -->
       <section class="tab-panel" id="tab-plugins">
         <div class="section-intro">
           <div>
@@ -402,6 +500,44 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Interactive Price History Graph Modal -->
+  <div id="chartModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="item-cell">
+          <div class="item-icon" id="chartModalIcon">APP</div>
+          <div>
+            <h2 id="chartModalTitle" style="margin:0; font-size:17px">Item Name</h2>
+            <div class="badges-row" id="chartModalBadges"></div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <a id="chartSteamLink" href="#" target="_blank" rel="noopener" class="btn secondary btn-sm">Open on Steam Market</a>
+          <button class="btn secondary btn-sm" id="btnCloseChartModal">Close</button>
+        </div>
+      </div>
+
+      <div class="chart-toolbar">
+        <div class="timeframe-tabs" id="chartTimeframeTabs">
+          <button class="tf-btn" data-tf="7d">7D</button>
+          <button class="tf-btn active" data-tf="30d">30D</button>
+          <button class="tf-btn" data-tf="90d">90D</button>
+          <button class="tf-btn" data-tf="365d">1Y</button>
+          <button class="tf-btn" data-tf="all">All</button>
+        </div>
+        <div class="muted" id="chartPointMeta"></div>
+      </div>
+
+      <div class="chart-stats-grid" id="chartStatsGrid"></div>
+
+      <div class="chart-stage" id="chartStage">
+        <div class="empty-cell">Loading Steam Market price history...</div>
+      </div>
+
+      <div class="chart-footer muted" id="chartFeeSummary"></div>
+    </div>
   </div>
 
   <script type="module" src="/app.js"></script>
