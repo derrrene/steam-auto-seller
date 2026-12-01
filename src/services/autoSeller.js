@@ -93,6 +93,10 @@ export class AutoSellerService extends EventEmitter {
    */
   async loadFullInventory(requestedPluginIds = null) {
     const config = this.configStore.getConfig();
+    if (!config.general.demoMode && !this.steamClient.isLoggedIn()) {
+      throw new Error('Not connected to Steam. Connect your Steam account first or turn on Demo Inventory.');
+    }
+
     const allPlugins = this.pluginManager.getAll();
     const targetPlugins = allPlugins.filter((p) => {
       if (Array.isArray(requestedPluginIds) && requestedPluginIds.length > 0) {
@@ -349,6 +353,9 @@ export class AutoSellerService extends EventEmitter {
 
     try {
       const config = this.configStore.getConfig();
+      if (!config.general.demoMode && !this.steamClient.isLoggedIn()) {
+        throw new Error('Not connected to Steam. Connect your Steam account first or turn on Demo Inventory.');
+      }
       const allPlugins = this.pluginManager.getAll();
       const targetPlugins = allPlugins.filter((p) => {
         if (Array.isArray(requestedPluginIds) && requestedPluginIds.length > 0) {

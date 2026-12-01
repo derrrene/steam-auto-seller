@@ -184,10 +184,15 @@ async function bootstrap() {
   app.post('/api/config', (req, res) => {
     try {
       const prevCurrency = configStore.getConfig().general.currency;
+      const prevDemo = configStore.getConfig().general.demoMode;
       const updated = configStore.updateConfig(req.body || {});
       autoSeller.syncSchedule();
-      if (prevCurrency !== updated.general.currency) {
+      if (prevCurrency !== updated.general.currency || prevDemo !== updated.general.demoMode) {
         pricingEngine.clearCache();
+      }
+      if (prevDemo !== updated.general.demoMode) {
+        autoSeller.lastScanResult = null;
+        autoSeller.lastFullInventory = null;
       }
       if (steamClient.isLoggedIn() && configStore.getSecrets().identitySecret) {
         confirmationManager.startPolling();
@@ -510,6 +515,18 @@ async function bootstrap() {
         configStore.getConfig().confirmation.autoConfirmMaxUsd
       ).toFixed(2)}`
     );
+
+    // Auto-reconnect on startup when a saved Steam session (refreshToken) or 2FA secrets exist
+    const saved = configStore.getSecrets();
+    const canAutoReconnect =
+      Boolean(saved.refreshToken) ||
+      Boolean(saved.username && saved.password && saved.sharedSecret);
+    if (canAutoReconnect && !configStore.getConfig().general.demoMode) {
+      logger.info('steam', 'Saved Steam session found — reconnecting automatically...');
+      steamClient.connect().catch((err) => {
+        logger.warn('steam', `Auto-reconnect did not complete: ${err.message}`);
+      });
+    }
   });
 }
 

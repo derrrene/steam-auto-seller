@@ -62,7 +62,7 @@ export function formatCurrencyAmount(amount, currencyInfo = STEAM_CURRENCIES[1])
  */
 export function parseSteamWalletInfoHtml(html) {
   if (typeof html !== 'string' || !html) return null;
-  const match = html.match(/var\s+g_rgWalletInfo\s*=\s*(\{[\s\S]*?\});/);
+  const match = html.match(/(?:var\s+|window\.)?g_rgWalletInfo\s*=\s*(\{[\s\S]*?\});/);
   if (!match) return null;
   try {
     const raw = JSON.parse(match[1]);

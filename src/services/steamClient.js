@@ -105,10 +105,10 @@ export class SteamClientService extends EventEmitter {
     });
 
     this.client.on('wallet', (hasWallet, currency, balance) => {
-      if (hasWallet) {
+      if (currency) {
         const info = getCurrencyInfo(currency);
         this.walletCurrency = info;
-        this.walletBalance = Number(balance);
+        this.walletBalance = hasWallet && Number.isFinite(Number(balance)) ? Number(balance) : 0;
         this.walletUpdatedAt = new Date().toISOString();
         const changed = this.configStore.applyDetectedCurrency(info.id);
         logger.info(
@@ -156,10 +156,25 @@ export class SteamClientService extends EventEmitter {
       this.status = 'connected';
       this.lastError = null;
       this._pendingGuardCallback = null;
+
+      // Sync wallet immediately if steam-user already populated client.wallet before webSession
+      if (this.client?.wallet?.currency) {
+        const info = getCurrencyInfo(this.client.wallet.currency);
+        this.walletCurrency = info;
+        this.walletBalance = Number.isFinite(Number(this.client.wallet.balance))
+          ? Number(this.client.wallet.balance)
+          : 0;
+        this.walletUpdatedAt = new Date().toISOString();
+        const changed = this.configStore.applyDetectedCurrency(info.id);
+        this.emit('walletUpdated', { currency: info, balance: this.walletBalance, currencyChanged: changed });
+      }
+
       logger.success('steam', 'Steam web session ready — inventory, pricing, and market listing enabled.');
       this.emit('status', this.getStatus());
       this.emit('webSessionReady');
-      this.refreshWalletInfo().catch(() => {});
+      this.refreshWalletInfo().catch((err) => {
+        logger.warn('steam', `Could not refresh wallet page: ${err.message}`);
+      });
     });
 
     this.client.on('disconnected', (eresult, msg) => {
@@ -171,6 +186,11 @@ export class SteamClientService extends EventEmitter {
     });
 
     this.client.on('error', (err) => {
+      // If saved refresh token was rejected/expired, clear it so the user can sign in cleanly
+      if (this._usedRefreshToken && /InvalidPassword|Expired|AccessDenied|LogonDenied|Revoked/i.test(err.message)) {
+        this.configStore.updateSecrets({ refreshToken: '' });
+        logger.warn('steam', 'Saved Steam session token expired — please reconnect in Steam & .maFile Setup.');
+      }
       this.status = 'error';
       this.lastError = err.message;
       logger.error('steam', `Steam client error: ${err.message}`);
@@ -178,8 +198,10 @@ export class SteamClientService extends EventEmitter {
     });
 
     const logOnOptions = {};
+    this._usedRefreshToken = false;
     if (secrets.refreshToken && !manualAuthCode) {
       logOnOptions.refreshToken = secrets.refreshToken;
+      this._usedRefreshToken = true;
     } else {
       if (!secrets.username || !secrets.password) {
         this.status = 'error';

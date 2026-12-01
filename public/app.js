@@ -122,12 +122,23 @@ function buildSparklineSvg(points) {
 }
 
 // --- Navigation ---
+let activeTab = 'overview';
 document.querySelectorAll('.nav-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
     document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add('active');
+
+    // Auto-load inventory when opening Inventory & Charts if ready and empty
+    if (
+      activeTab === 'inventory' &&
+      !state.inventory &&
+      (state.steam?.status === 'connected' || state.config?.general?.demoMode)
+    ) {
+      triggerLoadInventory(true);
+    }
   });
 });
 
@@ -223,6 +234,14 @@ function renderTopAndSidebar() {
       : cfg.general.demoMode
       ? 'Running in Demo Mode'
       : 'Not signed in';
+
+  const sideConnectBtn = document.getElementById('btnSidebarConnect');
+  if (sideConnectBtn) {
+    const showConnect = steam.status === 'disconnected' || steam.status === 'error';
+    sideConnectBtn.classList.toggle('hidden', !showConnect);
+    const hasSaved = Boolean(state.account?.hasRefreshToken || state.account?.hasPassword);
+    sideConnectBtn.textContent = hasSaved ? 'Reconnect to Steam' : 'Sign In to Steam';
+  }
 
   // Guard prompt in Setup tab
   const guardBox = document.getElementById('guardCodeBox');
@@ -808,7 +827,25 @@ document.getElementById('toggleDemoMode').addEventListener('change', async (e) =
   const demoMode = e.target.checked;
   await api('/api/config', { method: 'POST', body: JSON.stringify({ general: { demoMode } }) });
   await refreshFullState();
-  toast(demoMode ? 'Demo Inventory Mode ON — click Scan & Preview to test!' : 'Demo Mode OFF', 'info');
+  toast(demoMode ? 'Demo Inventory Mode ON' : 'Demo Mode OFF', 'info');
+  if (activeTab === 'inventory' && (demoMode || state.steam?.status === 'connected')) {
+    triggerLoadInventory(true);
+  }
+});
+
+document.getElementById('btnSidebarConnect').addEventListener('click', async () => {
+  const hasSaved = Boolean(state.account?.hasRefreshToken || state.account?.hasPassword);
+  if (!hasSaved) {
+    document.querySelector('.nav-btn[data-tab="setup"]')?.click();
+    return;
+  }
+  try {
+    await api('/api/steam/connect', { method: 'POST', body: JSON.stringify({}) });
+    toast('Connecting to Steam...', 'info');
+  } catch (err) {
+    toast(err.message, 'error');
+    document.querySelector('.nav-btn[data-tab="setup"]')?.click();
+  }
 });
 
 document.getElementById('btnRefreshWallet').addEventListener('click', async () => {
@@ -1197,6 +1234,16 @@ function renderInventoryExplorer() {
   if (!inv) {
     navPill.classList.add('hidden');
     fetchBtn.disabled = true;
+    document.getElementById('invStatTotal').textContent = '0';
+    document.getElementById('invStatUnique').textContent = '0 unique items';
+    document.getElementById('invStatPriced').textContent = '0';
+    document.getElementById('invStatMarketable').textContent = '0 marketable';
+    document.getElementById('invStatValue').textContent = formatUsd(0);
+    document.getElementById('invStatMatched').textContent = '0';
+    const ready = state.steam?.status === 'connected' || state.config?.general?.demoMode;
+    tbody.innerHTML = ready
+      ? '<tr><td colspan="7" class="empty-cell">Click <strong>Load Inventory</strong> to inspect your items and price graphs.</td></tr>'
+      : '<tr><td colspan="7" class="empty-cell">Not connected to Steam yet. Click <strong>Reconnect to Steam</strong> in the sidebar (or enable <strong>Demo Inventory</strong> at the top).</td></tr>';
     return;
   }
 
@@ -1221,9 +1268,13 @@ function renderInventoryExplorer() {
   document.getElementById('invStatMarketable').textContent = `${inv.summary?.marketableCount || 0} marketable`;
   document.getElementById('invStatValue').textContent = formatUsd(totalEstUsd);
   document.getElementById('invStatMatched').textContent = String(inv.summary?.matchedRuleCount || 0);
+  const errNote =
+    Array.isArray(inv.errors) && inv.errors.length > 0
+      ? ` <span style="color:#ffa198">(${esc(inv.errors.join(' | '))})</span>`
+      : '';
   document.getElementById('invSubtitle').innerHTML = `Loaded ${inv.items.length} item(s) at ${new Date(
     inv.loadedAt
-  ).toLocaleTimeString()} (${inv.demoMode ? 'Demo Inventory' : 'Steam Inventory'}). Click any row to inspect its full historical price graph.`;
+  ).toLocaleTimeString()} (${inv.demoMode ? 'Demo Inventory' : 'Steam Inventory'}). Click any row to inspect its full historical price graph.${errNote}`;
 
   const rows = getFilteredInventoryRows();
   if (rows.length === 0) {
@@ -1633,7 +1684,10 @@ function renderChartModalContent() {
 }
 
 // Inventory tab event listeners
-document.getElementById('btnLoadInventory').addEventListener('click', async () => {
+let isLoadingInventory = false;
+async function triggerLoadInventory(silent = false) {
+  if (isLoadingInventory) return;
+  isLoadingInventory = true;
   const btn = document.getElementById('btnLoadInventory');
   btn.disabled = true;
   btn.textContent = 'Loading...';
@@ -1641,14 +1695,22 @@ document.getElementById('btnLoadInventory').addEventListener('click', async () =
     const res = await api('/api/inventory/load', { method: 'POST', body: JSON.stringify({}) });
     state.inventory = res.inventory;
     renderInventoryExplorer();
-    toast(`Loaded ${res.inventory.items.length} inventory item(s)`, 'success');
+    if (!silent) {
+      toast(`Loaded ${res.inventory.items.length} inventory item(s)`, 'success');
+    }
+    if (Array.isArray(res.inventory.errors) && res.inventory.errors.length > 0) {
+      toast(`Partial load warning: ${res.inventory.errors[0]}`, 'error');
+    }
   } catch (err) {
-    toast(err.message, 'error');
+    if (!silent) toast(err.message, 'error');
   } finally {
+    isLoadingInventory = false;
     btn.disabled = false;
     btn.textContent = 'Load Inventory';
   }
-});
+}
+
+document.getElementById('btnLoadInventory').addEventListener('click', () => triggerLoadInventory(false));
 
 document.getElementById('btnFetchAllPrices').addEventListener('click', async () => {
   const rows = getFilteredInventoryRows().filter((r) => r.marketable);
@@ -1764,8 +1826,13 @@ function connectSse() {
   const es = new EventSource('/api/events');
   es.addEventListener('log', (e) => appendLogEntry(JSON.parse(e.data)));
   es.addEventListener('steamStatus', (e) => {
+    const prev = state.steam?.status;
     state.steam = JSON.parse(e.data);
     renderTopAndSidebar();
+    renderInventoryExplorer();
+    if (state.steam.status === 'connected' && prev !== 'connected' && !state.inventory) {
+      triggerLoadInventory(true);
+    }
   });
   es.addEventListener('configUpdated', (e) => {
     state.config = JSON.parse(e.data);
