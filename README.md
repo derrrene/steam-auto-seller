@@ -1,121 +1,71 @@
-# ⚡ Steam Community Market Auto-Seller
+# Steam Auto-Seller
 
-A local-first **Steam Community Market Auto-Seller** with a modular **Game Plugin system**, **7-day Market Price History strategies** (such as *Max Price of the Past Week*), **safety-capped Steam Guard mobile confirmations**, and a **local Web Dashboard UI**.
+A local Node.js tool with a web UI for automatically listing Steam inventory items on the Community Market and handling mobile confirmations under a price limit.
 
-Built for selling items you already own — safely, automatically, and strictly on your own PC (`127.0.0.1`).
+> **AI Disclaimer:** This project was built with AI assistance. Review the code yourself before signing in with your Steam account, and test your filters in Dry-Run mode first. Use at your own risk — automated market activity can be affected by Steam rate limits or policy changes.
 
----
+## What it does
 
-## ✨ Key Features
+- **Game plugins (`plugins/`)** — each game has its own plugin folder so new games can be added without touching the core code. Currently included:
+  - **CS2 (`plugins/cs2`)** — filter by rarity (e.g. Consumer Grade / gray), wear (e.g. Well-Worn, Battle-Scarred), category, and AND/OR rules. Knives, gloves, StatTrak, Souvenir, and stickered skins are excluded by default.
+  - **Steam Items (`plugins/steam-items`)** — trading cards, backgrounds, emoticons, and booster packs. Foil cards and gems are excluded by default, and you can set how many copies to keep.
+  - **Banana (`plugins/banana`)** — sells extra common/uncommon duplicates while keeping 1 copy of each banana and skipping rare names (`Golden`, `Diamond`, etc.).
+- **Pricing** — pulls Steam Market price history (USD) and defaults to the max price from the past 7 days (`week_max`). Also supports 7-day average, median, lowest listing, or undercutting by `$0.01`. Calculates Steam's 5% + 10% fees so you see both the listing price and what you actually receive.
+- **Mobile confirmations with a price cap** — if you import your `.maFile` (`shared_secret` and `identity_secret`), market listings at or below your cap (default `$1.00`) are confirmed automatically. Anything over the cap — and all trade offers — stay in the **Confirmations** tab for manual approval (or phone approval).
+- **Dry-Run and Demo modes** — Dry-Run is on by default so nothing gets listed until you turn it off. Demo mode loads fake inventory items so you can test the filters without logging into Steam.
 
-- **🧩 Modular Game Plugins (`plugins/`)** — Built-in plugins ready out of the box, plus a clean plugin interface to add more games anytime:
-  - **🎯 Counter-Strike 2 (`cs2`)** — Filter by rarity (e.g., *Consumer Grade / Gray*), exterior wear (e.g., *Well-Worn & Battle-Scarred*), AND/OR match logic, item categories, plus automatic protection for **Knives, Gloves, StatTrak™, Souvenir, and stickered skins**.
-  - **🃏 Steam Community Items (`steam-items`)** — Trading Cards, Profile Backgrounds, Emoticons, and Booster Packs, with Foil card & Gems protection and duplicate-keeping.
-  - **🍌 Banana (`banana`)** — Auto-sell common/uncommon duplicate Banana drops (AppID `2923300`) while keeping 1 of each unique banana and protecting rare keywords (`Golden`, `Diamond`, etc.).
-- **📈 Smart Pricing Engine (USD)**
-  - **Max price of the past 7 days** (`week_max`, default) from Steam Market price history, with an optional 95th-percentile spike trimmer.
-  - Volume-weighted average, 7-day median, lowest active listing match, or lowest-listing undercut (`-$0.01`).
-  - Exact Valve integer-cent fee math (5% Steam + 10% game fee, `$0.01` min each) showing both **Buyer Pays** and **You Receive** before listing.
-- **📱 Safety-Capped Mobile Confirmations**
-  - Uses your local Steam Guard `identity_secret` (`.maFile`) to automatically confirm Market Listings at or below your configurable USD cap (default **`$1.00`**).
-  - **Holds** any listing above your cap — and **all Trade Offer confirmations** — in the Dashboard's **Confirmations** queue for manual approval (or phone confirmation).
-- **🛡️ Safe By Default**
-  - Starts in **Dry-Run Mode** (simulates listings without touching Steam) and includes a **Demo Inventory Mode** so you can test every filter, price chart, and confirmation rule before signing in.
+## Install (Windows)
 
----
+### Quick install (PowerShell)
 
-## 🚀 Simple Installation (Windows)
-
-### Option 1: One-Line Installer (Recommended)
-Open **PowerShell** (Start Menu → type `PowerShell`) and paste:
+Open PowerShell and run:
 
 ```powershell
 irm https://raw.githubusercontent.com/derrrene/steam-auto-seller/main/install.ps1 | iex
 ```
 
-What this installer does automatically:
-1. Downloads Steam Auto-Seller to `C:\Users\<YourName>\Steam-Auto-Seller`
-2. Installs **Node.js LTS** automatically via `winget` if it isn't installed yet
-3. Runs `npm install` to set up dependencies
-4. Creates a **Steam Auto-Seller** shortcut on your Desktop
-5. Offers to launch the Web Dashboard right away (`http://127.0.0.1:3456`)
+This downloads the repo to `C:\Users\<YourName>\Steam-Auto-Seller`, installs Node.js LTS via `winget` if you don't have it, runs `npm install`, and drops a shortcut on your Desktop.
 
-### Option 2: Download ZIP & Double-Click
-1. Click the green **`<> Code`** button above → **Download ZIP**, and extract the folder.
-2. Double-click **`install.bat`** (auto-installs Node.js if needed, installs packages, and creates a Desktop shortcut).
-3. Anytime you want to open the bot later, double-click **`start.bat`** or your Desktop shortcut.
+### Manual install (ZIP or Git)
 
-### Option 3: Developer / Manual Setup
-```bash
-git clone https://github.com/derrrene/steam-auto-seller.git
-cd steam-auto-seller
-npm install
-npm start
-```
-Then open **http://127.0.0.1:3456** in your browser.
+1. Download the ZIP from GitHub (or run `git clone https://github.com/derrrene/steam-auto-seller.git`).
+2. Double-click `install.bat` to install Node.js (if needed) and dependencies.
+3. Run `start.bat` (or `npm start`) whenever you want to open the dashboard at `http://127.0.0.1:3456`.
 
----
+## Usage
 
-## 📖 How to Use
+### 1. Test your filters first
+Open `http://127.0.0.1:3456`. If you want to try the UI before logging in, turn on **Demo Inventory** at the top and click **Scan & Preview**. Dry-Run mode is enabled by default, so clicking sell only simulates the run.
 
-### Step 1: Test Safely in Demo Mode (No Steam Login Needed)
-1. Open the dashboard at **http://127.0.0.1:3456**.
-2. Toggle **🧪 Demo Inventory Mode** ON in the top bar (leave **🛡️ DRY-RUN MODE** ON).
-3. Click **🔍 Scan & Preview** to see sample CS2, Steam Items, and Banana inventories matched against your rules, complete with 7-day price sparklines, net payouts, and which items would be auto-confirmed vs. held above your safety cap.
+### 2. Edit rules per game
+Open the **Game Plugins** tab.
+- **CS2** defaults to `OR` matching with `Consumer Grade` + `Well-Worn` / `Battle-Scarred`, priced at the 7-day high. Switch match logic to `AND` if you only want items that meet both conditions.
+- **Banana** defaults to keeping 1 copy of each item and selling duplicates.
+- Click **Save Rules** after changing anything.
 
-### Step 2: Customize Your Game Rules
-1. Go to the **🧩 Game Plugins** tab.
-2. Pick a 1-click preset or customize each game's filters:
-   - **CS2 Example (Default):** `OR` match logic + `Consumer Grade (Gray)` + `Well-Worn` & `Battle-Scarred` + Pricing Strategy `Max Price of Past N Days (7)` — automatically sells gray drops and worn skins at their 7-day high while protecting knives, StatTrak™, and stickered skins.
-   - **Banana Example (Default):** `Keep At Least 1 Copy` + `Only Sell Duplicates` — keeps 1 of each banana and sells all extra common/uncommon duplicates.
-3. Click **💾 Save Rules** on any game card you edit.
+### 3. Connect your Steam account
+Open the **Steam & .maFile Setup** tab:
+- **Without `.maFile`:** Enter your Steam username and password, click **Save Locally**, then **Connect to Steam** and type the 5-character code from your phone. You can scan your real inventory and list items, then confirm them on your phone as usual.
+- **With `.maFile` (auto-confirm):** Import a `.maFile` from a desktop authenticator like Steam Desktop Authenticator (SDA) or ArchiSteamFarm. Once imported, the app generates login codes and auto-confirms market listings under your price cap.
+  - Note: switching Steam Guard to SDA triggers Steam's standard 7–15 day trade/market hold. Keep your Steam revocation code (`Rxxxxx`) written down somewhere safe.
 
-### Step 3: Connect Your Steam Account
-Go to the **🔐 Steam & .maFile Setup** tab. You have two choices:
+### 4. Go live
+1. Set your **Auto-Confirm Cap** (e.g. `$1.00`) in the Overview tab and click **Save Controls**.
+2. Turn **Demo Inventory** off and run **Scan & Preview** on your real inventory while still in Dry-Run mode.
+3. Uncheck anything you don't want listed.
+4. Turn **Dry-Run Mode** off and click **List Selected on Steam**.
+5. Listings above your cap show up in the **Confirmations** tab where you can confirm or cancel them.
 
-- **Mode A — Preview & Manual Phone Confirm (No Authenticator Switch / No Hold):**
-  1. Enter your **Steam Username** and **Password** (leave `shared_secret` and `identity_secret` blank).
-  2. Click **💾 Save Locally** → **🔌 Connect to Steam**.
-  3. Enter the 5-character Steam Guard code from your phone when prompted.
-  4. You can scan your real inventory, preview prices, and create listings (confirming them manually in your Steam Mobile app).
+## Adding more games
 
-- **Mode B — Full Auto-Confirmations (`.maFile`):**
-  1. Obtain your account's `.maFile` (containing `shared_secret` and `identity_secret`) using an open-source authenticator such as **Steam Desktop Authenticator (SDA)** or **ArchiSteamFarm**.
-     > **⚠️ Steam Hold Notice:** Moving Steam Guard from your phone to SDA triggers Steam's standard one-time **7–15 day trade/market hold**. Always write down your Steam **Revocation Code (`Rxxxxx`)** safely offline.
-  2. In the **🔐 Steam & .maFile Setup** tab, upload or paste your `.maFile` JSON and click **📥 Import .maFile JSON**.
-  3. Click **🔌 Connect to Steam** — the bot now logs in automatically, shows your live 5-character Steam Guard code in the sidebar, and auto-confirms market listings under your safety cap!
+Drop a new folder in `plugins/<game-id>/index.js` following [plugins/README.md](plugins/README.md) and restart the server. The dashboard picks up new plugins automatically.
 
-### Step 4: Set Your Safety Cap & Go Live
-1. In the **📊 Overview & Scanner** tab, set your **Auto-Confirm ≤ `$`** safety cap (e.g., `$1.00`) and click **Save Controls**.
-2. Turn **Demo Inventory Mode** OFF and click **🔍 Scan & Preview** to inspect your real Steam inventory while still in **Dry-Run Mode**.
-3. Uncheck any individual item you want to keep.
-4. When you're happy with the preview, toggle **🛡️ DRY-RUN MODE** OFF to unlock **🔥 LIVE SELLING MODE**, then click **🔥 LIVE List Selected on Steam**.
-5. Listings at or below your safety cap confirm automatically; anything above your cap appears in the **📱 Confirmations** tab for your 1-click approval or rejection.
-6. *(Optional)* Enable **Auto-Scan Schedule** (e.g., every 30 minutes) to automatically scan and list new drops in the background.
+## Privacy & safety notes
 
----
+- The server only binds to `127.0.0.1`. It talks directly to Steam and nothing else.
+- Credentials and `.maFile` secrets are stored locally in `data/secrets.json`, which is gitignored. Never share `data/secrets.json`, your `.maFile`, or your Steam revocation code.
+- Unit tests can be run with `npm test`.
 
-## 🧩 Adding Plugins for More Games
-
-Every folder inside `plugins/<game-id>/` with an `index.js` is automatically loaded on startup and rendered in the Dashboard UI. See [`plugins/README.md`](plugins/README.md) for the exact plugin template.
-
----
-
-## 🔒 Security & Privacy
-
-- **100% Local:** The Express server binds strictly to `127.0.0.1` (localhost only). Nothing is ever sent to any third-party server — only directly to Steam.
-- **Gitignored Secrets:** Your credentials, refresh token, and `.maFile` secrets are stored locally in `data/secrets.json`, which is excluded in `.gitignore`.
-- **Never share** your `.maFile`, `data/secrets.json`, or Steam Revocation Code (`Rxxxxx`) with anyone.
-- Use responsibly and keep reasonable delays (built-in by default) to respect Steam's rate limits and terms of service.
-
----
-
-## 🧪 Running Tests
-
-```bash
-npm test
-```
-
-## 📄 License
+## License
 
 [MIT](LICENSE)

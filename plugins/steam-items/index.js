@@ -35,7 +35,7 @@ const steamItemsPlugin = {
   shortName: 'Steam Items',
   appId: 753,
   contextId: 6,
-  icon: '🃏',
+  icon: 'STM',
   publisherFeeRate: 0.10,
   description:
     'Sell Steam Trading Cards, Profile Backgrounds, Emoticons, and Booster Packs with duplicate-keeping and Foil protection.',

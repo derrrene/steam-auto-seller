@@ -94,8 +94,8 @@ function renderTopAndSidebar() {
   toggleDryRun.checked = dryRun;
   dryRunChip.classList.toggle('live-danger', !dryRun);
   dryRunLabel.textContent = dryRun
-    ? '🛡️ DRY-RUN MODE (Safe Preview)'
-    : '🔥 LIVE SELLING MODE (Real Market Listings)';
+    ? 'DRY-RUN MODE (Preview Only)'
+    : 'LIVE SELLING MODE (Real Market Listings)';
 
   // Demo mode chip
   document.getElementById('toggleDemoMode').checked = Boolean(cfg.general.demoMode);
@@ -174,13 +174,13 @@ function updateSellButtonLabel() {
   const demoMode = Boolean(state.config?.general?.demoMode);
   btn.disabled = count === 0 || Boolean(state.seller?.isSelling);
   if (dryRun) {
-    btn.textContent = `🛡️ Simulate Sell Selected (${count})`;
+    btn.textContent = `Simulate Sell Selected (${count})`;
     btn.className = 'btn primary';
   } else if (demoMode) {
-    btn.textContent = `🧪 Demo-Sell Selected (${count})`;
+    btn.textContent = `Demo-Sell Selected (${count})`;
     btn.className = 'btn success';
   } else {
-    btn.textContent = `🔥 LIVE List Selected on Steam (${count})`;
+    btn.textContent = `List Selected on Steam (${count})`;
     btn.className = 'btn success';
   }
 }
@@ -296,7 +296,7 @@ function renderPlugins() {
           (pr) =>
             `<button type="button" class="preset-btn" data-plugin="${esc(p.id)}" data-preset="${esc(pr.id)}" title="${esc(
               pr.description || ''
-            )}">✨ ${esc(pr.label)}</button>`
+            )}">${esc(pr.label)}</button>`
         )
         .join('');
 
@@ -376,7 +376,7 @@ function renderPlugins() {
                 <input type="checkbox" data-top-key="enabled" ${cfg.enabled !== false ? 'checked' : ''} />
                 <strong>Enabled</strong>
               </label>
-              <button type="button" class="btn primary btn-sm btn-save-plugin" data-plugin="${esc(p.id)}">💾 Save ${esc(
+              <button type="button" class="btn primary btn-sm btn-save-plugin" data-plugin="${esc(p.id)}">Save ${esc(
         p.shortName
       )} Rules</button>
             </div>
@@ -506,15 +506,15 @@ function renderConfirmations() {
             <span class="plan-badge hold" style="margin-left:8px">${esc(c.typeName)}</span>
           </div>
           <div class="muted" style="margin-top:4px">${esc(c.title || (c.summary || []).join(' · '))}</div>
-          <div style="color:#f2cc60; font-size:12px; margin-top:4px">⚠️ ${esc(c.holdReason || 'Held for review')}</div>
+          <div style="color:#f2cc60; font-size:12px; margin-top:4px">${esc(c.holdReason || 'Held for review')}</div>
         </div>
         <div class="btn-row">
           <div style="text-align:right; margin-right:8px">
             <div class="price-main">${formatUsd(c.estimatedBuyerUsd)}</div>
             <div class="price-sub">Est. Value</div>
           </div>
-          <button class="btn success btn-sm btn-conf-action" data-id="${esc(c.id)}" data-accept="true">✅ Confirm</button>
-          <button class="btn danger btn-sm btn-conf-action" data-id="${esc(c.id)}" data-accept="false">✖ Reject</button>
+          <button class="btn success btn-sm btn-conf-action" data-id="${esc(c.id)}" data-accept="true">Confirm</button>
+          <button class="btn danger btn-sm btn-conf-action" data-id="${esc(c.id)}" data-accept="false">Reject</button>
         </div>
       </div>
     `
@@ -664,7 +664,7 @@ document.getElementById('btnSaveQuickSettings').addEventListener('click', async 
 document.getElementById('btnQuickScan').addEventListener('click', async () => {
   const btn = document.getElementById('btnQuickScan');
   btn.disabled = true;
-  btn.textContent = '⏳ Scanning...';
+  btn.textContent = 'Scanning...';
   try {
     const res = await api('/api/scan', { method: 'POST', body: JSON.stringify({}) });
     state.lastScan = res.scan;
@@ -672,12 +672,12 @@ document.getElementById('btnQuickScan').addEventListener('click', async () => {
     document.getElementById('chkSelectAll').checked = true;
     renderTopAndSidebar();
     renderScanResults();
-    toast(`Scan finished: ${res.scan.matched.length} item(s) matched!`, 'success');
+    toast(`Scan finished: ${res.scan.matched.length} item(s) matched`, 'success');
   } catch (err) {
     toast(err.message, 'error');
   } finally {
     btn.disabled = false;
-    btn.textContent = '🔍 Scan & Preview';
+    btn.textContent = 'Scan & Preview';
   }
 });
 

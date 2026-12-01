@@ -154,7 +154,7 @@ export class AutoSellerService extends EventEmitter {
             pluginId: plugin.id,
             gameName: plugin.name,
             gameShortName: plugin.shortName || plugin.name,
-            gameIcon: plugin.icon || '🎮',
+            gameIcon: plugin.icon || 'APP',
             copyIndex: idx + 1,
             totalCopies,
             reasons: evalResult.reasons || [],

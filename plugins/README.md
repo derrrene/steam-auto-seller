@@ -13,7 +13,7 @@ export default {
   shortName: 'TF2',
   appId: 440,               // Steam AppID
   contextId: 2,             // Steam Inventory ContextID (usually 2, or 6 for Steam items)
-  icon: '🎩',
+  icon: 'TF2',              // Short badge label shown in the dashboard
   publisherFeeRate: 0.10,   // Game fee rate (usually 0.10 = 10%, plus Steam's 5%)
   description: 'Short explanation shown in the dashboard.',
 

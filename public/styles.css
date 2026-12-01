@@ -456,7 +456,10 @@ input:focus, select:focus, textarea:focus {
   place-items: center;
   overflow: hidden;
   flex-shrink: 0;
-  font-size: 18px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: monospace;
+  color: var(--accent);
 }
 
 .item-icon img {
@@ -560,7 +563,14 @@ input:focus, select:focus, textarea:focus {
 }
 
 .plugin-icon {
-  font-size: 24px;
+  font-size: 12px;
+  font-weight: 800;
+  font-family: monospace;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  padding: 6px 8px;
+  border-radius: 7px;
 }
 
 .preset-row {

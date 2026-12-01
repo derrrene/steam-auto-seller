@@ -87,7 +87,7 @@ const cs2Plugin = {
   shortName: 'CS2',
   appId: 730,
   contextId: 2,
-  icon: '🎯',
+  icon: 'CS2',
   publisherFeeRate: 0.10,
   description:
     'Sell CS2 skins, cases, graffiti, and stickers filtered by rarity (e.g. Gray / Consumer Grade), exterior wear (e.g. Well-Worn & Battle-Scarred), and safety guards.',

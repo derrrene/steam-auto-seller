@@ -11,30 +11,30 @@
     <!-- Sidebar -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-logo">⚡</div>
+        <div class="brand-logo">SA</div>
         <div>
           <div class="brand-title">Steam Auto-Seller</div>
-          <div class="brand-sub">Plugin Market Bot</div>
+          <div class="brand-sub">Market Utility</div>
         </div>
       </div>
 
       <nav class="nav">
         <button class="nav-btn active" data-tab="overview">
-          <span>📊</span> Overview &amp; Scanner
+          Overview &amp; Scanner
         </button>
         <button class="nav-btn" data-tab="plugins">
-          <span>🧩</span> Game Plugins
+          Game Plugins
           <span class="pill" id="navPluginCount">3</span>
         </button>
         <button class="nav-btn" data-tab="confirmations">
-          <span>📱</span> Confirmations
+          Confirmations
           <span class="pill warn hidden" id="navPendingBadge">0</span>
         </button>
         <button class="nav-btn" data-tab="history">
-          <span>📜</span> History &amp; Logs
+          History &amp; Logs
         </button>
         <button class="nav-btn" data-tab="setup">
-          <span>🔐</span> Steam &amp; .maFile Setup
+          Steam &amp; .maFile Setup
         </button>
       </nav>
 
@@ -61,21 +61,21 @@
         <div class="mode-badges">
           <label class="toggle-chip" id="dryRunChip" title="When ON, no real Steam Market listings are created">
             <input type="checkbox" id="toggleDryRun" checked />
-            <span class="chip-label" id="dryRunLabel">🛡️ DRY-RUN MODE (Safe Preview)</span>
+            <span class="chip-label" id="dryRunLabel">DRY-RUN MODE (Preview Only)</span>
           </label>
 
-          <label class="toggle-chip demo-chip" id="demoModeChip" title="Use built-in sample CS2, Steam, and Banana inventories to test rules immediately">
+          <label class="toggle-chip demo-chip" id="demoModeChip" title="Use sample CS2, Steam, and Banana inventories to test rules without logging in">
             <input type="checkbox" id="toggleDemoMode" />
-            <span class="chip-label">🧪 Demo Inventory Mode</span>
+            <span class="chip-label">Demo Inventory</span>
           </label>
         </div>
 
         <div class="topbar-actions">
           <div class="cap-badge" title="Listings at or below this value auto-confirm; anything above is held for your approval">
-            🔒 Auto-Confirm Cap: <strong id="topCapValue">$1.00</strong>
+            Auto-Confirm Cap: <strong id="topCapValue">$1.00</strong>
           </div>
-          <button class="btn primary" id="btnQuickScan">🔍 Scan &amp; Preview</button>
-          <button class="btn danger hidden" id="btnStopSelling">⏹ Stop</button>
+          <button class="btn primary" id="btnQuickScan">Scan &amp; Preview</button>
+          <button class="btn danger hidden" id="btnStopSelling">Stop</button>
         </div>
       </header>
 
@@ -145,7 +145,7 @@
                 <span>Select All</span>
               </label>
               <button class="btn success" id="btnSellSelected" disabled>
-                ⚡ Simulate Sell Selected (0)
+                Simulate Sell Selected (0)
               </button>
             </div>
           </div>
@@ -225,7 +225,7 @@
               </p>
             </div>
             <div class="card-actions">
-              <button class="btn primary" id="btnRefreshConfirmations">🔄 Check Confirmations Now</button>
+              <button class="btn primary" id="btnRefreshConfirmations">Check Confirmations</button>
             </div>
           </div>
 
@@ -243,7 +243,7 @@
               <h2>Listing &amp; Confirmation History</h2>
               <p class="muted">Audit log of all simulated runs, live market listings, and auto/manual confirmations.</p>
             </div>
-            <button class="btn danger btn-sm" id="btnClearHistory">🗑 Clear History</button>
+            <button class="btn danger btn-sm" id="btnClearHistory">Clear History</button>
           </div>
 
           <h3 class="subhead">Market Listings</h3>
@@ -313,8 +313,8 @@
                 </label>
               </div>
               <div class="btn-row">
-                <button type="submit" class="btn primary">💾 Save Locally</button>
-                <button type="button" class="btn success" id="btnConnectSteam">🔌 Connect to Steam</button>
+                <button type="submit" class="btn primary">Save Locally</button>
+                <button type="button" class="btn success" id="btnConnectSteam">Connect to Steam</button>
                 <button type="button" class="btn secondary" id="btnDisconnectSteam">Disconnect</button>
                 <button type="button" class="btn danger btn-sm" id="btnClearSecrets">Wipe Secrets</button>
               </div>
@@ -336,15 +336,15 @@
               <p class="muted">Drop your <code>.maFile</code> JSON file here or paste its contents to automatically extract <code>shared_secret</code> and <code>identity_secret</code>.</p>
               <input type="file" id="maFileInput" accept=".maFile,.mafile,.json" />
               <textarea id="maFileTextarea" rows="4" placeholder='Or paste .maFile JSON here: { "shared_secret": "...", "identity_secret": "...", "account_name": "..." }'></textarea>
-              <button class="btn secondary" id="btnImportMaFile">📥 Import .maFile JSON</button>
+              <button class="btn secondary" id="btnImportMaFile">Import .maFile JSON</button>
             </div>
           </div>
 
           <!-- Step-by-Step Guide Card -->
           <div class="card guide-card">
-            <h2>2. How to Get Your Steam Guard Secrets (.maFile)</h2>
+            <h2>2. Getting Your Steam Guard Secrets (.maFile)</h2>
             <div class="alert-box warn">
-              <strong>⚠️ Important Steam Hold Notice:</strong> Steam's mobile app does not display <code>shared_secret</code> or <code>identity_secret</code> in its UI. Moving your authenticator to a desktop tool like <strong>Steam Desktop Authenticator (SDA)</strong> triggers a one-time <strong>7-to-15 day Steam trade/market hold</strong> while Steam verifies the new authenticator.
+              <strong>Steam Hold Notice:</strong> Steam's mobile app does not display <code>shared_secret</code> or <code>identity_secret</code>. Moving your authenticator to a desktop tool like <strong>Steam Desktop Authenticator (SDA)</strong> triggers a one-time <strong>7-to-15 day Steam trade/market hold</strong> while Steam verifies the new authenticator.
             </div>
 
             <ol class="guide-steps">

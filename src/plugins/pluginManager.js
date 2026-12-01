@@ -101,7 +101,7 @@ class PluginManager {
       shortName: p.shortName || p.name,
       appId: p.appId,
       contextId: p.contextId,
-      icon: p.icon || '🎮',
+      icon: p.icon || 'APP',
       description: p.description || '',
       publisherFeeRate: p.publisherFeeRate ?? 0.10,
       presets: p.presets || [],

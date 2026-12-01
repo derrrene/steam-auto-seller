@@ -34,7 +34,7 @@ const bananaPlugin = {
   shortName: 'Banana',
   appId: 2923300,
   contextId: 2,
-  icon: '🍌',
+  icon: 'BNA',
   publisherFeeRate: 0.10,
   description:
     'Auto-sell duplicate or common Banana drops (AppID 2923300) while keeping 1 of each unique banana and protecting rare drops.',
