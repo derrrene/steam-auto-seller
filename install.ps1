@@ -111,15 +111,54 @@ function Install-SteamAutoSeller {
         Pop-Location
     }
 
-    # 4. Create Desktop and Start Menu app shortcuts (no .bat console window)
+    # 4. Build native Windows Tray App (SteamAutoSeller.exe) using built-in .NET csc.exe
+    Write-Step "Building SteamAutoSeller.exe tray app..."
+    $exePath = Join-Path $targetDir 'SteamAutoSeller.exe'
+    $csPath = Join-Path $targetDir 'tray\SteamAutoSellerTray.cs'
+    $iconFile = Join-Path $targetDir 'assets\icon.ico'
+
+    # Stop any running tray instance so SteamAutoSeller.exe can be updated cleanly
+    Get-Process -Name 'SteamAutoSeller' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+
+    $cscCandidates = @(
+        'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe',
+        'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    )
+    $cscExe = $cscCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+    $builtExe = $false
+    if ($cscExe -and (Test-Path $csPath)) {
+        $cscArgs = @(
+            '/nologo',
+            '/target:winexe',
+            '/optimize+',
+            '/r:System.Windows.Forms.dll',
+            '/r:System.Drawing.dll',
+            '/r:System.dll',
+            "/out:$exePath"
+        )
+        if (Test-Path $iconFile) {
+            $cscArgs += "/win32icon:$iconFile"
+        }
+        $cscArgs += $csPath
+
+        & $cscExe @cscArgs
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $exePath)) {
+            $builtExe = $true
+            Write-Host "Built native tray launcher: $exePath" -ForegroundColor Green
+        } else {
+            Write-Host "WARNING: Failed to compile SteamAutoSeller.exe (exit $LASTEXITCODE)." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "WARNING: .NET Framework csc.exe not found; falling back to start.bat." -ForegroundColor Yellow
+    }
+
+    # 5. Create Desktop and Start Menu app shortcuts
     if (-not $NoShortcut) {
         Write-Step "Creating Desktop and Start Menu app icons..."
         try {
             $shell = New-Object -ComObject WScript.Shell
-            $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
-            $launcherVbs = Join-Path $targetDir 'launcher.vbs'
-            $iconFile = Join-Path $targetDir 'assets\icon.ico'
-
             $shortcutTargets = @(
                 (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Steam Auto-Seller.lnk'),
                 (Join-Path ([Environment]::GetFolderPath('Programs')) 'Steam Auto-Seller.lnk')
@@ -127,8 +166,13 @@ function Install-SteamAutoSeller {
 
             foreach ($scPath in $shortcutTargets) {
                 $shortcut = $shell.CreateShortcut($scPath)
-                $shortcut.TargetPath = $wscriptExe
-                $shortcut.Arguments = "`"$launcherVbs`""
+                if ($builtExe) {
+                    $shortcut.TargetPath = $exePath
+                    $shortcut.Arguments = ''
+                } else {
+                    $shortcut.TargetPath = Join-Path $targetDir 'start.bat'
+                    $shortcut.Arguments = ''
+                }
                 $shortcut.WorkingDirectory = $targetDir
                 $shortcut.Description = 'Steam Market Auto-Seller'
                 if (Test-Path $iconFile) {
@@ -147,16 +191,22 @@ function Install-SteamAutoSeller {
     Write-Host "   Installation Complete                            " -ForegroundColor Green
     Write-Host "====================================================" -ForegroundColor Green
     Write-Host "Location : $targetDir"
-    Write-Host "Desktop  : Steam Auto-Seller icon (no terminal window)"
+    if ($builtExe) {
+        Write-Host "Desktop  : Steam Auto-Seller app icon (runs in Windows system tray)"
+    } else {
+        Write-Host "Launcher : $targetDir\start.bat"
+    }
     Write-Host "Dashboard: http://127.0.0.1:3456"
     Write-Host ""
 
     if (-not $NoLaunch) {
         $answer = Read-Host "Launch Steam Auto-Seller now? (Y/n)"
         if ($answer -eq '' -or $answer -match '^[Yy]') {
-            $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
-            $launcherVbs = Join-Path $targetDir 'launcher.vbs'
-            Start-Process -FilePath $wscriptExe -ArgumentList "`"$launcherVbs`"" -WorkingDirectory $targetDir
+            if ($builtExe) {
+                Start-Process -FilePath $exePath -WorkingDirectory $targetDir
+            } else {
+                Start-Process -FilePath (Join-Path $targetDir 'start.bat') -WorkingDirectory $targetDir
+            }
         }
     }
 }

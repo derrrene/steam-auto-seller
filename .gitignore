@@ -8,6 +8,9 @@ data/
 .env
 .env.local
 
+# Compiled local Windows tray executable (built automatically by install.ps1)
+SteamAutoSeller.exe
+
 # Logs & OS files
 *.log
 .DS_Store
