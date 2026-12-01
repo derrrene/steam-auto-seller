@@ -27,13 +27,13 @@ Open PowerShell and run:
 irm https://raw.githubusercontent.com/derrrene/steam-auto-seller/main/install.ps1 | iex
 ```
 
-This downloads the repo to `C:\Users\<YourName>\Steam-Auto-Seller`, installs Node.js LTS via `winget` if you don't have it, runs `npm install`, and drops a shortcut on your Desktop.
+This downloads the repo to `C:\Users\<YourName>\Steam-Auto-Seller`, installs Node.js LTS via `winget` if you don't have it, runs `npm install`, and adds a **Steam Auto-Seller** icon to your Desktop and Start Menu (launches silently in the background with no command prompt window — use the **Quit** button in the dashboard sidebar to stop it).
 
 ### Manual install (ZIP or Git)
 
 1. Download the ZIP from GitHub (or run `git clone https://github.com/derrrene/steam-auto-seller.git`).
-2. Double-click `install.bat` to install Node.js (if needed) and dependencies.
-3. Run `start.bat` (or `npm start`) whenever you want to open the dashboard at `http://127.0.0.1:3456`.
+2. Double-click `install.bat` to install Node.js (if needed), install dependencies, and create the Desktop & Start Menu icon.
+3. Double-click the **Steam Auto-Seller** icon on your Desktop anytime to open the dashboard at `http://127.0.0.1:3456` (or run `npm start` if you want terminal logs).
 
 ## Usage
 

@@ -734,7 +734,7 @@ function renderUpdateStatus() {
     hintEl.textContent = 'Checking GitHub...';
   } else {
     checkBtn.disabled = false;
-    checkBtn.textContent = 'Check for Updates';
+    checkBtn.textContent = 'Check Updates';
     if (u.appliedNeedsRestart) {
       hintEl.textContent = 'Restart required';
     } else if (u.updateAvailable) {
@@ -1069,6 +1069,17 @@ document.getElementById('btnRestartAfterUpdate').addEventListener('click', async
 document.getElementById('btnDismissUpdate').addEventListener('click', () => {
   state.updateDismissed = true;
   renderUpdateStatus();
+});
+
+document.getElementById('btnQuitApp').addEventListener('click', async () => {
+  if (!window.confirm('Stop the Steam Auto-Seller background app?')) return;
+  try {
+    await api('/api/system/shutdown', { method: 'POST' });
+    document.body.innerHTML =
+      '<div style="display:grid;place-items:center;min-height:100vh;color:#e6edf3;font-family:sans-serif;text-align:center;padding:24px"><div><h2>Steam Auto-Seller Stopped</h2><p style="color:#8b949e">You can close this browser tab. Double-click the Desktop icon anytime to open it again.</p></div></div>';
+  } catch (err) {
+    toast(err.message, 'error');
+  }
 });
 
 // --- Full Inventory Explorer & Interactive Price History Charts ---

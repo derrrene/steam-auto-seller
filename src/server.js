@@ -485,6 +485,16 @@ async function bootstrap() {
     }, 350);
   });
 
+  app.post('/api/system/shutdown', (_req, res) => {
+    res.json({ ok: true, message: 'Shutting down Steam Auto-Seller...' });
+    logger.info('server', 'Shutdown requested from dashboard.');
+    setTimeout(() => {
+      confirmationManager.stopPolling();
+      steamClient.disconnect();
+      process.exit(0);
+    }, 300);
+  });
+
   // Fallback to Dashboard SPA
   app.get('*', (_req, res) => {
     res.sendFile(path.join(PUBLIC_DIR, 'index.html'));

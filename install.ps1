@@ -111,21 +111,34 @@ function Install-SteamAutoSeller {
         Pop-Location
     }
 
-    # 4. Create Desktop shortcut
+    # 4. Create Desktop and Start Menu app shortcuts (no .bat console window)
     if (-not $NoShortcut) {
-        Write-Step "Creating Desktop shortcut..."
+        Write-Step "Creating Desktop and Start Menu app icons..."
         try {
-            $desktop = [Environment]::GetFolderPath('Desktop')
-            $shortcutPath = Join-Path $desktop 'Steam Auto-Seller.lnk'
             $shell = New-Object -ComObject WScript.Shell
-            $shortcut = $shell.CreateShortcut($shortcutPath)
-            $shortcut.TargetPath = Join-Path $targetDir 'start.bat'
-            $shortcut.WorkingDirectory = $targetDir
-            $shortcut.Description = 'Steam Auto-Seller Dashboard'
-            $shortcut.Save()
-            Write-Host "Created shortcut: $shortcutPath" -ForegroundColor Green
+            $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+            $launcherVbs = Join-Path $targetDir 'launcher.vbs'
+            $iconFile = Join-Path $targetDir 'assets\icon.ico'
+
+            $shortcutTargets = @(
+                (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Steam Auto-Seller.lnk'),
+                (Join-Path ([Environment]::GetFolderPath('Programs')) 'Steam Auto-Seller.lnk')
+            )
+
+            foreach ($scPath in $shortcutTargets) {
+                $shortcut = $shell.CreateShortcut($scPath)
+                $shortcut.TargetPath = $wscriptExe
+                $shortcut.Arguments = "`"$launcherVbs`""
+                $shortcut.WorkingDirectory = $targetDir
+                $shortcut.Description = 'Steam Market Auto-Seller'
+                if (Test-Path $iconFile) {
+                    $shortcut.IconLocation = "$iconFile,0"
+                }
+                $shortcut.Save()
+                Write-Host "Created icon shortcut: $scPath" -ForegroundColor Green
+            }
         } catch {
-            Write-Host "Skipped Desktop shortcut: $($_.Exception.Message)" -ForegroundColor Yellow
+            Write-Host "Skipped app shortcut: $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
 
@@ -134,14 +147,16 @@ function Install-SteamAutoSeller {
     Write-Host "   Installation Complete                            " -ForegroundColor Green
     Write-Host "====================================================" -ForegroundColor Green
     Write-Host "Location : $targetDir"
-    Write-Host "Launcher : $targetDir\start.bat"
+    Write-Host "Desktop  : Steam Auto-Seller icon (no terminal window)"
     Write-Host "Dashboard: http://127.0.0.1:3456"
     Write-Host ""
 
     if (-not $NoLaunch) {
         $answer = Read-Host "Launch Steam Auto-Seller now? (Y/n)"
         if ($answer -eq '' -or $answer -match '^[Yy]') {
-            Start-Process -FilePath (Join-Path $targetDir 'start.bat') -WorkingDirectory $targetDir
+            $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+            $launcherVbs = Join-Path $targetDir 'launcher.vbs'
+            Start-Process -FilePath $wscriptExe -ArgumentList "`"$launcherVbs`"" -WorkingDirectory $targetDir
         }
     }
 }
