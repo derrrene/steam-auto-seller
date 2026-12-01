@@ -13,6 +13,7 @@ A local Node.js tool with a web UI for automatically listing Steam inventory ite
 - **Pricing** — pulls Steam Market price history (USD) and defaults to the max price from the past 7 days (`week_max`). Also supports 7-day average, median, lowest listing, or undercutting by `$0.01`. Calculates Steam's 5% + 10% fees so you see both the listing price and what you actually receive.
 - **Mobile confirmations with a price cap** — if you import your `.maFile` (`shared_secret` and `identity_secret`), market listings at or below your cap (default `$1.00`) are confirmed automatically. Anything over the cap — and all trade offers — stay in the **Confirmations** tab for manual approval (or phone approval).
 - **Dry-Run and Demo modes** — Dry-Run is on by default so nothing gets listed until you turn it off. Demo mode loads fake inventory items so you can test the filters without logging into Steam.
+- **Updates** — use the **Check for Updates** button in the sidebar to check GitHub manually. The app does not check for updates automatically unless a Steam interface/API error occurs (in case Steam changed an endpoint and a fix is available).
 
 ## Install (Windows)
 

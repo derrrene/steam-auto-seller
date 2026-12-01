@@ -8,6 +8,7 @@ import { SteamClientService } from './services/steamClient.js';
 import { PricingEngine } from './services/pricingEngine.js';
 import { ConfirmationManager } from './services/confirmationManager.js';
 import { AutoSellerService } from './services/autoSeller.js';
+import { UpdaterService } from './services/updater.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -20,12 +21,26 @@ async function bootstrap() {
   const steamClient = new SteamClientService(configStore);
   const pricingEngine = new PricingEngine(steamClient, configStore);
   const confirmationManager = new ConfirmationManager(steamClient, configStore);
+  const updater = new UpdaterService();
   const autoSeller = new AutoSellerService({
     steamClient,
     pricingEngine,
     confirmationManager,
     pluginManager,
     configStore,
+  });
+
+  // Only check for updates automatically when a Steam interface error occurs (not on startup/schedule)
+  const STEAM_INTERFACE_CATEGORIES = new Set(['steam', 'confirm', 'scanner', 'seller', 'pricing']);
+  logger.on('log', (entry) => {
+    if (configStore.getConfig().general.demoMode) return;
+    if (!STEAM_INTERFACE_CATEGORIES.has(entry.category)) return;
+    const isError =
+      entry.level === 'error' ||
+      (entry.category === 'pricing' && entry.level === 'warn' && /failed|http\s+\d{3}/i.test(entry.message));
+    if (isError) {
+      updater.notifySteamError(entry.category, entry.message);
+    }
   });
 
   steamClient.on('webSessionReady', () => {
@@ -63,6 +78,7 @@ async function bootstrap() {
   steamClient.on('status', (st) => broadcast('steamStatus', st));
   autoSeller.on('status', (st) => broadcast('sellerStatus', st));
   confirmationManager.on('updated', (st) => broadcast('confirmations', st));
+  updater.on('status', (st) => broadcast('updateStatus', st));
 
   app.get('/api/events', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -85,6 +101,7 @@ async function bootstrap() {
       plugins: pluginManager.getMetadataList(configStore),
       lastScan: autoSeller.lastScanResult,
       history: configStore.getHistory(),
+      update: updater.getState(),
       logs: logger.getRecent(120),
     });
   });
@@ -282,6 +299,38 @@ async function bootstrap() {
     const history = configStore.clearHistory();
     logger.info('history', 'Cleared listing and confirmation history.');
     res.json({ ok: true, history });
+  });
+
+  // --- Updates (manual button + automatic only on Steam interface errors) ---
+  app.get('/api/updates/status', (_req, res) => {
+    res.json({ ok: true, update: updater.getState() });
+  });
+
+  app.post('/api/updates/check', async (_req, res) => {
+    try {
+      const update = await updater.checkForUpdates({ triggerReason: 'manual' });
+      res.json({ ok: true, update });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message, update: updater.getState() });
+    }
+  });
+
+  app.post('/api/updates/apply', async (_req, res) => {
+    try {
+      const update = await updater.applyUpdate();
+      res.json({ ok: true, update });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message, update: updater.getState() });
+    }
+  });
+
+  app.post('/api/updates/restart', (_req, res) => {
+    res.json({ ok: true, message: 'Restarting server...' });
+    logger.info('updater', 'Restarting server to load updated files...');
+    setTimeout(() => {
+      steamClient.disconnect();
+      process.exit(42); // start.bat recognizes exit code 42 and restarts automatically
+    }, 350);
   });
 
   // Fallback to Dashboard SPA

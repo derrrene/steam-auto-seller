@@ -12,6 +12,7 @@ import {
   parseSteamHistoryDate,
 } from '../src/services/pricingEngine.js';
 import { extractPriceFromConfirmation } from '../src/services/confirmationManager.js';
+import { evaluateUpdateState, isSteamInterfaceError } from '../src/services/updater.js';
 import cs2Plugin from '../plugins/cs2/index.js';
 import steamItemsPlugin from '../plugins/steam-items/index.js';
 import bananaPlugin from '../plugins/banana/index.js';
@@ -121,4 +122,26 @@ test('Confirmation price parser extracts USD value from Steam text', () => {
     receiving: '$2.05',
   });
   assert.equal(usd, 2.35);
+});
+
+test('Updater comparison detects commit and version differences', () => {
+  assert.deepEqual(
+    evaluateUpdateState({ localCommit: 'abc1234', remoteCommit: 'abc1234', localVersion: '1.0.0', remoteVersion: '1.0.0' }),
+    { updateAvailable: false, upToDate: true }
+  );
+  assert.deepEqual(
+    evaluateUpdateState({ localCommit: 'abc1234', remoteCommit: 'def5678', localVersion: '1.0.0', remoteVersion: '1.0.0' }),
+    { updateAvailable: true, upToDate: false }
+  );
+  assert.deepEqual(
+    evaluateUpdateState({ localCommit: null, remoteCommit: 'def5678', localVersion: '1.0.0', remoteVersion: '1.1.0' }),
+    { updateAvailable: true, upToDate: false }
+  );
+});
+
+test('isSteamInterfaceError ignores local setup errors but flags Steam API errors', () => {
+  assert.equal(isSteamInterfaceError('Not logged into Steam.'), false);
+  assert.equal(isSteamInterfaceError('identity_secret is required to check mobile confirmations.'), false);
+  assert.equal(isSteamInterfaceError('HTTP 429 fetching price history'), true);
+  assert.equal(isSteamInterfaceError('Steam rejected listing (HTTP 502)'), true);
 });

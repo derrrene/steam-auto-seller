@@ -7,6 +7,8 @@ const state = {
   plugins: [],
   lastScan: null,
   history: null,
+  update: null,
+  updateDismissed: false,
   selectedAssetIds: new Set(),
 };
 
@@ -602,6 +604,68 @@ function renderAccountForm() {
     : 'Base64 identity_secret from .maFile';
 }
 
+function renderUpdateStatus() {
+  const u = state.update;
+  if (!u) return;
+
+  const verEl = document.getElementById('appVersionLabel');
+  const hintEl = document.getElementById('updateStatusHint');
+  const checkBtn = document.getElementById('btnCheckUpdates');
+  const banner = document.getElementById('updateBanner');
+  const titleEl = document.getElementById('updateBannerTitle');
+  const descEl = document.getElementById('updateBannerDesc');
+  const linkEl = document.getElementById('updateBannerLink');
+  const applyBtn = document.getElementById('btnApplyUpdate');
+  const restartBtn = document.getElementById('btnRestartAfterUpdate');
+
+  verEl.textContent = u.localCommit ? `v${u.localVersion} (${u.localCommit})` : `v${u.localVersion}`;
+
+  if (u.checking) {
+    checkBtn.disabled = true;
+    checkBtn.textContent = 'Checking...';
+    hintEl.textContent = 'Checking GitHub...';
+  } else {
+    checkBtn.disabled = false;
+    checkBtn.textContent = 'Check for Updates';
+    if (u.appliedNeedsRestart) {
+      hintEl.textContent = 'Restart required';
+    } else if (u.updateAvailable) {
+      hintEl.textContent = `Update: ${u.remoteCommit || u.remoteVersion}`;
+    } else if (u.checkedAt) {
+      hintEl.textContent = 'Up to date';
+    } else {
+      hintEl.textContent = 'Manual check';
+    }
+  }
+
+  const showBanner = (u.updateAvailable || u.appliedNeedsRestart) && !state.updateDismissed;
+  banner.classList.toggle('hidden', !showBanner);
+  banner.classList.toggle('error-triggered', u.triggerReason === 'steam_error' && !u.appliedNeedsRestart);
+
+  if (showBanner) {
+    linkEl.href = u.repoUrl || 'https://github.com/derrrene/steam-auto-seller';
+    if (u.appliedNeedsRestart) {
+      titleEl.textContent = `Update installed (${u.localCommit || `v${u.localVersion}`})`;
+      descEl.textContent = 'Restart the server to load the updated files.';
+      applyBtn.classList.add('hidden');
+      restartBtn.classList.remove('hidden');
+    } else {
+      const prefix =
+        u.triggerReason === 'steam_error'
+          ? 'Steam interface error detected — update available'
+          : 'Update available';
+      titleEl.textContent = `${prefix} (${u.remoteCommit || `v${u.remoteVersion}`})`;
+      const commitSummary = u.latestCommitMessage ? `Latest: "${u.latestCommitMessage}"` : '';
+      const errNote = u.steamErrorContext ? `Triggered by ${u.steamErrorContext}. ` : '';
+      descEl.textContent = `${errNote}${commitSummary}`.trim();
+      applyBtn.classList.toggle('hidden', !u.isGitRepo);
+      applyBtn.disabled = Boolean(u.applying);
+      applyBtn.textContent = u.applying ? 'Installing...' : 'Install Update';
+      restartBtn.classList.add('hidden');
+    }
+  }
+}
+
 function appendLogEntry(entry) {
   const consoleEl = document.getElementById('liveLogConsole');
   const line = document.createElement('div');
@@ -828,6 +892,48 @@ document.getElementById('btnImportMaFile').addEventListener('click', async () =>
   }
 });
 
+document.getElementById('btnCheckUpdates').addEventListener('click', async () => {
+  state.updateDismissed = false;
+  try {
+    const res = await api('/api/updates/check', { method: 'POST' });
+    state.update = res.update;
+    renderUpdateStatus();
+    if (res.update.updateAvailable) {
+      toast(`Update available (${res.update.remoteCommit || res.update.remoteVersion})`, 'info');
+    } else {
+      toast('You are already on the latest version.', 'success');
+    }
+  } catch (err) {
+    toast(`Update check failed: ${err.message}`, 'error');
+  }
+});
+
+document.getElementById('btnApplyUpdate').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/updates/apply', { method: 'POST' });
+    state.update = res.update;
+    renderUpdateStatus();
+    toast('Update installed. Click Restart Now to reload.', 'success');
+  } catch (err) {
+    toast(`Update failed: ${err.message}`, 'error');
+  }
+});
+
+document.getElementById('btnRestartAfterUpdate').addEventListener('click', async () => {
+  try {
+    await api('/api/updates/restart', { method: 'POST' });
+    toast('Restarting server... page will reload in a few seconds.', 'info');
+    setTimeout(() => window.location.reload(), 3500);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btnDismissUpdate').addEventListener('click', () => {
+  state.updateDismissed = true;
+  renderUpdateStatus();
+});
+
 // --- Live 2FA Guard Code Widget ---
 async function pollTotpCode() {
   const box = document.getElementById('sidebarTotpBox');
@@ -856,6 +962,7 @@ async function refreshFullState() {
   state.plugins = data.plugins;
   state.lastScan = data.lastScan;
   state.history = data.history;
+  state.update = data.update;
 
   renderTopAndSidebar();
   renderScanResults();
@@ -863,6 +970,7 @@ async function refreshFullState() {
   renderConfirmations();
   renderHistory();
   renderAccountForm();
+  renderUpdateStatus();
   pollTotpCode();
 
   const consoleEl = document.getElementById('liveLogConsole');
@@ -886,6 +994,14 @@ function connectSse() {
     state.confirmations = JSON.parse(e.data);
     renderTopAndSidebar();
     renderConfirmations();
+  });
+  es.addEventListener('updateStatus', (e) => {
+    const incoming = JSON.parse(e.data);
+    if (incoming.updateAvailable && !state.update?.updateAvailable) {
+      state.updateDismissed = false;
+    }
+    state.update = incoming;
+    renderUpdateStatus();
   });
 }
 

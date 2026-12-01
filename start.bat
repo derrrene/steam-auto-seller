@@ -25,5 +25,13 @@ if not exist "node_modules" (
 
 echo Starting Steam Market Auto-Seller Dashboard at http://127.0.0.1:3456 ...
 start "" http://127.0.0.1:3456
+
+:run_loop
 call npm start
+if %errorlevel% equ 42 (
+  echo.
+  echo Update installed. Restarting Steam Auto-Seller...
+  timeout /t 2 /nobreak >nul
+  goto run_loop
+)
 pause

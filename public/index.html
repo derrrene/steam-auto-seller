@@ -51,6 +51,16 @@
             <span class="totp-timer" id="sidebarTotpTimer">30s</span>
           </div>
         </div>
+
+        <div class="update-box">
+          <div class="update-meta">
+            <span id="appVersionLabel">v1.0.0</span>
+            <span id="updateStatusHint" class="muted">Manual check</span>
+          </div>
+          <button class="btn secondary btn-sm" id="btnCheckUpdates" style="width:100%">
+            Check for Updates
+          </button>
+        </div>
       </div>
     </aside>
 
@@ -78,6 +88,20 @@
           <button class="btn danger hidden" id="btnStopSelling">Stop</button>
         </div>
       </header>
+
+      <!-- Update Available Banner (shown when manual check or Steam error detects an update) -->
+      <div id="updateBanner" class="update-banner hidden">
+        <div class="update-banner-text">
+          <strong id="updateBannerTitle">Update available</strong>
+          <span id="updateBannerDesc" class="muted"></span>
+        </div>
+        <div class="btn-row">
+          <a id="updateBannerLink" href="https://github.com/derrrene/steam-auto-seller" target="_blank" rel="noopener" class="btn secondary btn-sm">View on GitHub</a>
+          <button id="btnApplyUpdate" class="btn primary btn-sm">Install Update</button>
+          <button id="btnRestartAfterUpdate" class="btn success btn-sm hidden">Restart Now</button>
+          <button id="btnDismissUpdate" class="btn secondary btn-sm">Dismiss</button>
+        </div>
+      </div>
 
       <!-- Toast container -->
       <div id="toastContainer" class="toast-container"></div>
