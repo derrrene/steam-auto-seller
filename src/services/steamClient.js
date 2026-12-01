@@ -1,0 +1,390 @@
+import { EventEmitter } from 'node:events';
+import SteamUser from 'steam-user';
+import SteamCommunity from 'steamcommunity';
+import SteamTotp from 'steam-totp';
+import { logger } from './logger.js';
+
+export class SteamClientService extends EventEmitter {
+  constructor(configStore) {
+    super();
+    this.configStore = configStore;
+    this.client = null;
+    this.community = new SteamCommunity();
+    this.status = 'disconnected'; // disconnected | connecting | awaiting_guard | connected | error
+    this.lastError = null;
+    this.steamId = null;
+    this.personaName = null;
+    this.walletBalance = null;
+    this.sessionId = null;
+    this.cookies = [];
+    this.timeOffset = 0;
+    this._pendingGuardCallback = null;
+    this._pendingGuardDomain = null;
+  }
+
+  isLoggedIn() {
+    return this.status === 'connected' && Boolean(this.steamId) && this.cookies.length > 0;
+  }
+
+  getStatus() {
+    const secrets = this.configStore.getSafeAccountInfo();
+    return {
+      status: this.status,
+      lastError: this.lastError,
+      steamId: this.steamId || secrets.steamId || null,
+      personaName: this.personaName,
+      walletBalance: this.walletBalance,
+      awaitingGuardCode: Boolean(this._pendingGuardCallback),
+      guardDomain: this._pendingGuardDomain,
+      hasSharedSecret: secrets.hasSharedSecret,
+      hasIdentitySecret: secrets.hasIdentitySecret,
+      username: secrets.username,
+    };
+  }
+
+  async syncSteamTimeOffset() {
+    return new Promise((resolve) => {
+      SteamTotp.getTimeOffset((err, offset) => {
+        if (!err && Number.isFinite(offset)) {
+          this.timeOffset = offset;
+          logger.info('steam', `Synced Steam server time offset: ${offset}s`);
+        }
+        resolve(this.timeOffset);
+      });
+    });
+  }
+
+  generateCurrentAuthCode() {
+    const { sharedSecret } = this.configStore.getSecrets();
+    if (!sharedSecret) return null;
+    return {
+      code: SteamTotp.generateAuthCode(sharedSecret, this.timeOffset),
+      secondsRemaining: 30 - (Math.floor(Date.now() / 1000 + this.timeOffset) % 30),
+    };
+  }
+
+  async connect({ manualAuthCode = null } = {}) {
+    const secrets = this.configStore.getSecrets();
+    if (!secrets.username && !secrets.refreshToken) {
+      throw new Error('Steam username/password or .maFile must be configured first.');
+    }
+
+    if (this.client) {
+      this.disconnect();
+    }
+
+    await this.syncSteamTimeOffset();
+
+    this.status = 'connecting';
+    this.lastError = null;
+    this._pendingGuardCallback = null;
+    this.emit('status', this.getStatus());
+
+    this.client = new SteamUser({ autoRelogin: true });
+
+    this.client.on('loggedOn', () => {
+      this.steamId = this.client.steamID?.getSteamID64() || null;
+      if (this.steamId) {
+        this.configStore.updateSecrets({ steamId: this.steamId });
+      }
+      logger.success('steam', `Logged into Steam as ${this.steamId}`);
+    });
+
+    this.client.on('accountInfo', (name) => {
+      this.personaName = name;
+      this.emit('status', this.getStatus());
+    });
+
+    this.client.on('wallet', (hasWallet, currency, balance) => {
+      if (hasWallet) {
+        this.walletBalance = Number(balance);
+        this.emit('status', this.getStatus());
+      }
+    });
+
+    this.client.on('refreshToken', (token) => {
+      this.configStore.updateSecrets({ refreshToken: token });
+      logger.info('steam', 'Saved Steam refresh token locally for automatic re-login.');
+    });
+
+    this.client.on('steamGuard', (domain, callback, lastCodeWrong) => {
+      const currentSecrets = this.configStore.getSecrets();
+      if (currentSecrets.sharedSecret && !lastCodeWrong) {
+        const code = SteamTotp.generateAuthCode(currentSecrets.sharedSecret, this.timeOffset);
+        logger.info('steam', 'Auto-generated Steam Guard 2FA login code from shared_secret.');
+        callback(code);
+        return;
+      }
+
+      if (manualAuthCode && !lastCodeWrong) {
+        const code = manualAuthCode;
+        manualAuthCode = null;
+        callback(code);
+        return;
+      }
+
+      this.status = 'awaiting_guard';
+      this._pendingGuardCallback = callback;
+      this._pendingGuardDomain = domain || 'Steam Mobile Authenticator';
+      this.lastError = lastCodeWrong ? 'Previous Steam Guard code was rejected. Please enter a fresh code.' : null;
+      logger.warn('steam', `Waiting for manual Steam Guard code (${this._pendingGuardDomain})...`);
+      this.emit('status', this.getStatus());
+    });
+
+    this.client.on('webSession', (sessionID, cookies) => {
+      this.sessionId = sessionID;
+      this.cookies = cookies;
+      this.community.setCookies(cookies);
+      this.status = 'connected';
+      this.lastError = null;
+      this._pendingGuardCallback = null;
+      logger.success('steam', 'Steam web session ready — inventory, pricing, and market listing enabled.');
+      this.emit('status', this.getStatus());
+      this.emit('webSessionReady');
+    });
+
+    this.client.on('disconnected', (eresult, msg) => {
+      logger.warn('steam', `Disconnected from Steam (${eresult}: ${msg || 'no reason'})`);
+      if (this.status !== 'disconnected') {
+        this.status = 'disconnected';
+        this.emit('status', this.getStatus());
+      }
+    });
+
+    this.client.on('error', (err) => {
+      this.status = 'error';
+      this.lastError = err.message;
+      logger.error('steam', `Steam client error: ${err.message}`);
+      this.emit('status', this.getStatus());
+    });
+
+    const logOnOptions = {};
+    if (secrets.refreshToken && !manualAuthCode) {
+      logOnOptions.refreshToken = secrets.refreshToken;
+    } else {
+      if (!secrets.username || !secrets.password) {
+        this.status = 'error';
+        this.lastError = 'Username and password are required to sign in.';
+        this.emit('status', this.getStatus());
+        throw new Error(this.lastError);
+      }
+      logOnOptions.accountName = secrets.username;
+      logOnOptions.password = secrets.password;
+      if (secrets.sharedSecret) {
+        logOnOptions.twoFactorCode = SteamTotp.generateAuthCode(secrets.sharedSecret, this.timeOffset);
+      } else if (manualAuthCode) {
+        logOnOptions.twoFactorCode = manualAuthCode;
+      }
+    }
+
+    logger.info('steam', `Connecting to Steam as "${secrets.username || 'saved token'}"...`);
+    this.client.logOn(logOnOptions);
+  }
+
+  submitGuardCode(code) {
+    if (!this._pendingGuardCallback) {
+      throw new Error('Steam is not currently waiting for a guard code.');
+    }
+    const cb = this._pendingGuardCallback;
+    this._pendingGuardCallback = null;
+    this.status = 'connecting';
+    this.lastError = null;
+    this.emit('status', this.getStatus());
+    cb(String(code).trim());
+  }
+
+  disconnect() {
+    if (this.client) {
+      try {
+        this.client.logOff();
+      } catch {
+        // Ignore shutdown errors
+      }
+      this.client.removeAllListeners();
+      this.client = null;
+    }
+    this.status = 'disconnected';
+    this.sessionId = null;
+    this.cookies = [];
+    this._pendingGuardCallback = null;
+    this.emit('status', this.getStatus());
+    logger.info('steam', 'Disconnected from Steam.');
+  }
+
+  /**
+   * Fetch user's inventory for a specific appId/contextId.
+   */
+  async getInventory(appId, contextId) {
+    if (!this.isLoggedIn()) {
+      throw new Error('Not logged into Steam. Connect your account or enable Demo Mode.');
+    }
+
+    return new Promise((resolve, reject) => {
+      this.community.getUserInventoryContents(
+        this.steamId,
+        appId,
+        contextId,
+        false, // include non-tradable/marketable so we can report accurate skip reasons
+        'english',
+        (err, inventory) => {
+          if (err) return reject(err);
+          resolve(inventory || []);
+        }
+      );
+    });
+  }
+
+  /**
+   * Fetch Steam Market price history (requires logged-in web session cookies).
+   */
+  async fetchPriceHistory(appId, marketHashName) {
+    const url = `https://steamcommunity.com/market/pricehistory/?appid=${encodeURIComponent(
+      appId
+    )}&market_hash_name=${encodeURIComponent(marketHashName)}`;
+
+    return new Promise((resolve, reject) => {
+      this.community.httpRequestGet(
+        {
+          uri: url,
+          json: true,
+        },
+        (err, response, body) => {
+          if (err) return reject(err);
+          if (response.statusCode === 429) {
+            return reject(new Error('Steam rate limited (HTTP 429). Try increasing lookup delay.'));
+          }
+          if (response.statusCode !== 200) {
+            return reject(new Error(`HTTP ${response.statusCode} fetching price history`));
+          }
+          resolve(body);
+        }
+      );
+    });
+  }
+
+  /**
+   * Fetch Steam Market price overview (lowest_price, median_price, volume).
+   */
+  async fetchPriceOverview(appId, marketHashName, currency = 1) {
+    const url = `https://steamcommunity.com/market/priceoverview/?appid=${encodeURIComponent(
+      appId
+    )}&currency=${encodeURIComponent(currency)}&market_hash_name=${encodeURIComponent(marketHashName)}`;
+
+    return new Promise((resolve, reject) => {
+      this.community.httpRequestGet(
+        {
+          uri: url,
+          json: true,
+        },
+        (err, response, body) => {
+          if (err) return reject(err);
+          if (response.statusCode === 429) {
+            return reject(new Error('Steam rate limited (HTTP 429).'));
+          }
+          if (response.statusCode !== 200) {
+            return reject(new Error(`HTTP ${response.statusCode} fetching price overview`));
+          }
+          resolve(body);
+        }
+      );
+    });
+  }
+
+  /**
+   * List a single item on the Steam Community Market.
+   * NOTE: `sellerReceivesCents` is what YOU receive (excluding Steam & game fees).
+   */
+  async sellMarketItem({ appId, contextId, assetId, amount = 1, sellerReceivesCents }) {
+    if (!this.isLoggedIn()) {
+      throw new Error('Not logged into Steam.');
+    }
+
+    const form = {
+      sessionid: this.sessionId,
+      appid: String(appId),
+      contextid: String(contextId),
+      assetid: String(assetId),
+      amount: String(amount),
+      price: String(Math.max(1, Math.round(sellerReceivesCents))),
+    };
+
+    return new Promise((resolve, reject) => {
+      this.community.httpRequestPost(
+        {
+          uri: 'https://steamcommunity.com/market/sellitem/',
+          headers: {
+            Referer: `https://steamcommunity.com/profiles/${this.steamId}/inventory/`,
+            Origin: 'https://steamcommunity.com',
+          },
+          form,
+          json: true,
+        },
+        (err, response, body) => {
+          if (err) return reject(err);
+          if (response.statusCode === 429) {
+            return reject(new Error('Steam rate limited listing request (HTTP 429).'));
+          }
+          if (!body || !body.success) {
+            const msg = body?.message || `Steam rejected listing (HTTP ${response.statusCode})`;
+            return reject(new Error(msg));
+          }
+          resolve({
+            success: true,
+            requiresConfirmation: Boolean(
+              body.requires_confirmation || body.needs_mobile_confirmation || body.needs_email_confirmation
+            ),
+            needsMobileConfirmation: Boolean(body.needs_mobile_confirmation),
+            raw: body,
+          });
+        }
+      );
+    });
+  }
+
+  /**
+   * Fetch pending Steam Mobile Authenticator confirmations using identity_secret.
+   */
+  async getConfirmations() {
+    const { identitySecret } = this.configStore.getSecrets();
+    if (!identitySecret) {
+      throw new Error('identity_secret is required to check mobile confirmations. Import your .maFile in Setup.');
+    }
+    if (!this.isLoggedIn()) {
+      throw new Error('Not logged into Steam.');
+    }
+
+    const time = Math.floor(Date.now() / 1000) + this.timeOffset;
+    const confKey = SteamTotp.getConfirmationKey(identitySecret, time, 'conf');
+
+    return new Promise((resolve, reject) => {
+      this.community.getConfirmations(time, confKey, (err, confirmations) => {
+        if (err) return reject(err);
+        resolve(confirmations || []);
+      });
+    });
+  }
+
+  /**
+   * Accept (confirm) or Cancel (reject) a Steam Mobile confirmation.
+   */
+  async respondToConfirmation(confId, confKey, accept = true) {
+    const { identitySecret } = this.configStore.getSecrets();
+    if (!identitySecret) {
+      throw new Error('identity_secret is required to respond to confirmations.');
+    }
+    if (!this.isLoggedIn()) {
+      throw new Error('Not logged into Steam.');
+    }
+
+    const time = Math.floor(Date.now() / 1000) + this.timeOffset;
+    const tag = accept ? 'allow' : 'cancel';
+    const key = SteamTotp.getConfirmationKey(identitySecret, time, tag);
+
+    return new Promise((resolve, reject) => {
+      this.community.respondToConfirmation(confId, confKey, time, key, accept, (err) => {
+        if (err) return reject(err);
+        resolve({ success: true, confId, accepted: accept });
+      });
+    });
+  }
+}

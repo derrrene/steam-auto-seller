@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Steam Market Auto-Seller</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">⚡</div>
+        <div>
+          <div class="brand-title">Steam Auto-Seller</div>
+          <div class="brand-sub">Plugin Market Bot</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="overview">
+          <span>📊</span> Overview &amp; Scanner
+        </button>
+        <button class="nav-btn" data-tab="plugins">
+          <span>🧩</span> Game Plugins
+          <span class="pill" id="navPluginCount">3</span>
+        </button>
+        <button class="nav-btn" data-tab="confirmations">
+          <span>📱</span> Confirmations
+          <span class="pill warn hidden" id="navPendingBadge">0</span>
+        </button>
+        <button class="nav-btn" data-tab="history">
+          <span>📜</span> History &amp; Logs
+        </button>
+        <button class="nav-btn" data-tab="setup">
+          <span>🔐</span> Steam &amp; .maFile Setup
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-card" id="sidebarSteamStatus">
+          <div class="status-row">
+            <span class="dot offline" id="steamDot"></span>
+            <strong id="steamStatusText">Disconnected</strong>
+          </div>
+          <div class="status-meta" id="steamAccountMeta">Not signed in</div>
+          <div class="totp-box hidden" id="sidebarTotpBox">
+            <span class="totp-label">Guard Code</span>
+            <span class="totp-code" id="sidebarTotpCode">-----</span>
+            <span class="totp-timer" id="sidebarTotpTimer">30s</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main">
+      <!-- Top Safety & Mode Bar -->
+      <header class="topbar">
+        <div class="mode-badges">
+          <label class="toggle-chip" id="dryRunChip" title="When ON, no real Steam Market listings are created">
+            <input type="checkbox" id="toggleDryRun" checked />
+            <span class="chip-label" id="dryRunLabel">🛡️ DRY-RUN MODE (Safe Preview)</span>
+          </label>
+
+          <label class="toggle-chip demo-chip" id="demoModeChip" title="Use built-in sample CS2, Steam, and Banana inventories to test rules immediately">
+            <input type="checkbox" id="toggleDemoMode" />
+            <span class="chip-label">🧪 Demo Inventory Mode</span>
+          </label>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="cap-badge" title="Listings at or below this value auto-confirm; anything above is held for your approval">
+            🔒 Auto-Confirm Cap: <strong id="topCapValue">$1.00</strong>
+          </div>
+          <button class="btn primary" id="btnQuickScan">🔍 Scan &amp; Preview</button>
+          <button class="btn danger hidden" id="btnStopSelling">⏹ Stop</button>
+        </div>
+      </header>
+
+      <!-- Toast container -->
+      <div id="toastContainer" class="toast-container"></div>
+
+      <!-- TAB 1: OVERVIEW & SCANNER -->
+      <section class="tab-panel active" id="tab-overview">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-label">Matched Ready to Sell</div>
+            <div class="stat-value" id="statMatched">0</div>
+            <div class="stat-sub" id="statMatchedVal">$0.00 est. net</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Auto-Confirm Eligible</div>
+            <div class="stat-value green" id="statAutoConf">0</div>
+            <div class="stat-sub">Within safety cap</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Held Above Safety Cap</div>
+            <div class="stat-value amber" id="statHeld">0</div>
+            <div class="stat-sub">Requires your approval</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Est. Total Net Listed</div>
+            <div class="stat-value accent" id="statTotalRev">$0.00</div>
+            <div class="stat-sub" id="statListedCount">0 live / 0 simulated</div>
+          </div>
+        </div>
+
+        <!-- Schedule & Global Controls -->
+        <div class="card compact-bar">
+          <div class="bar-group">
+            <label class="inline-check">
+              <input type="checkbox" id="toggleAutoSchedule" />
+              <span><strong>Auto-Scan Schedule</strong></span>
+            </label>
+            <span class="muted">Every</span>
+            <input type="number" id="inputScheduleMins" min="5" max="1440" value="30" class="input-sm" />
+            <span class="muted">mins</span>
+            <span class="muted" id="nextScheduleLabel"></span>
+          </div>
+
+          <div class="bar-group">
+            <label class="inline-check">
+              <input type="checkbox" id="toggleAutoConfirm" checked />
+              <span>Auto-Confirm ≤ $</span>
+            </label>
+            <input type="number" id="inputConfirmCap" min="0.01" max="500" step="0.05" value="1.00" class="input-sm" />
+            <button class="btn secondary btn-sm" id="btnSaveQuickSettings">Save Controls</button>
+          </div>
+        </div>
+
+        <!-- Dry-Run / Matched Inventory Preview Table -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Inventory Scan Preview</h2>
+              <p class="muted" id="scanSubtitle">
+                Click <strong>Scan &amp; Preview</strong> to inspect matched items across enabled game plugins. Turn on <strong>Demo Inventory Mode</strong> above to test without logging into Steam!
+              </p>
+            </div>
+            <div class="card-actions">
+              <label class="inline-check">
+                <input type="checkbox" id="chkSelectAll" checked />
+                <span>Select All</span>
+              </label>
+              <button class="btn success" id="btnSellSelected" disabled>
+                ⚡ Simulate Sell Selected (0)
+              </button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width: 36px"></th>
+                  <th>Game &amp; Item</th>
+                  <th>Match Reason</th>
+                  <th>7d Trend</th>
+                  <th>Buyer Pays</th>
+                  <th>You Receive</th>
+                  <th>Confirmation Plan</th>
+                </tr>
+              </thead>
+              <tbody id="matchedTableBody">
+                <tr>
+                  <td colspan="7" class="empty-cell">
+                    No scan results yet. Enable <strong>Demo Inventory Mode</strong> or connect your Steam account, then click <strong>Scan &amp; Preview</strong>.
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Collapsible Skipped Items -->
+          <details class="skipped-details" id="skippedDetails">
+            <summary id="skippedSummary">Skipped / Protected Items (0)</summary>
+            <div class="table-wrap" style="margin-top: 10px">
+              <table class="data-table small">
+                <thead>
+                  <tr>
+                    <th>Game &amp; Item</th>
+                    <th>Attributes</th>
+                    <th>Skip / Protection Reason</th>
+                  </tr>
+                </thead>
+                <tbody id="skippedTableBody"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
+
+        <!-- Live Activity Console -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Live Activity Feed</h2>
+            <span class="muted">Real-time bot events</span>
+          </div>
+          <div class="log-console" id="liveLogConsole"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: GAME PLUGINS -->
+      <section class="tab-panel" id="tab-plugins">
+        <div class="section-intro">
+          <div>
+            <h2>Game Plugins &amp; Selling Rules</h2>
+            <p class="muted">
+              Each game is a modular plugin inside <code>plugins/&lt;game&gt;/index.js</code>. Configure criteria, presets, pricing strategies (like <strong>Max Price of Past Week</strong>), and safety guards per game.
+            </p>
+          </div>
+        </div>
+        <div id="pluginsContainer" class="plugins-grid"></div>
+      </section>
+
+      <!-- TAB 3: PENDING CONFIRMATIONS -->
+      <section class="tab-panel" id="tab-confirmations">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Pending Mobile Confirmations</h2>
+              <p class="muted">
+                Market listings at or below your safety cap (<strong id="confCapDisplay">$1.00</strong>) are auto-confirmed automatically. Anything above the cap — or any Trade Offer — is held here for your manual approval (or you can approve it in the Steam Mobile app).
+              </p>
+            </div>
+            <div class="card-actions">
+              <button class="btn primary" id="btnRefreshConfirmations">🔄 Check Confirmations Now</button>
+            </div>
+          </div>
+
+          <div id="confirmationsList" class="conf-list">
+            <div class="empty-cell">No confirmations waiting for manual approval.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: HISTORY -->
+      <section class="tab-panel" id="tab-history">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Listing &amp; Confirmation History</h2>
+              <p class="muted">Audit log of all simulated runs, live market listings, and auto/manual confirmations.</p>
+            </div>
+            <button class="btn danger btn-sm" id="btnClearHistory">🗑 Clear History</button>
+          </div>
+
+          <h3 class="subhead">Market Listings</h3>
+          <div class="table-wrap">
+            <table class="data-table small">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Mode</th>
+                  <th>Game</th>
+                  <th>Item</th>
+                  <th>Strategy</th>
+                  <th>Buyer Pays</th>
+                  <th>You Receive</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="historyListingsBody"></tbody>
+            </table>
+          </div>
+
+          <h3 class="subhead" style="margin-top: 24px">Mobile Confirmations</h3>
+          <div class="table-wrap">
+            <table class="data-table small">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Item / Type</th>
+                  <th>Value</th>
+                  <th>Action</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody id="historyConfirmationsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: STEAM & .MAFILE SETUP -->
+      <section class="tab-panel" id="tab-setup">
+        <div class="setup-grid">
+          <!-- Credentials & Connection Card -->
+          <div class="card">
+            <h2>1. Steam Account &amp; Connection</h2>
+            <p class="muted">
+              Stored <strong>only locally</strong> on your PC in <code>data/secrets.json</code> (gitignored). The server binds strictly to <code>127.0.0.1</code>.
+            </p>
+
+            <form id="credentialsForm" class="form-stack">
+              <label class="field">
+                <span>Steam Username</span>
+                <input type="text" id="credUsername" autocomplete="off" placeholder="your_steam_login" />
+              </label>
+              <label class="field">
+                <span>Steam Password</span>
+                <input type="password" id="credPassword" autocomplete="off" placeholder="Leave blank to keep saved password" />
+              </label>
+              <div class="form-row-2">
+                <label class="field">
+                  <span>shared_secret (2FA login codes)</span>
+                  <input type="password" id="credSharedSecret" autocomplete="off" placeholder="Base64 secret from .maFile" />
+                </label>
+                <label class="field">
+                  <span>identity_secret (Mobile confirmations)</span>
+                  <input type="password" id="credIdentitySecret" autocomplete="off" placeholder="Base64 secret from .maFile" />
+                </label>
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn primary">💾 Save Locally</button>
+                <button type="button" class="btn success" id="btnConnectSteam">🔌 Connect to Steam</button>
+                <button type="button" class="btn secondary" id="btnDisconnectSteam">Disconnect</button>
+                <button type="button" class="btn danger btn-sm" id="btnClearSecrets">Wipe Secrets</button>
+              </div>
+            </form>
+
+            <!-- Interactive Steam Guard Prompt (shown when connecting without shared_secret) -->
+            <div class="guard-prompt hidden" id="guardCodeBox">
+              <h3>Enter Steam Guard Code</h3>
+              <p class="muted" id="guardCodeHint">Check your Steam Mobile app or email and enter the 5-character code:</p>
+              <div class="btn-row">
+                <input type="text" id="inputGuardCode" placeholder="e.g. X7K9P" maxlength="10" style="max-width: 180px" />
+                <button class="btn primary" id="btnSubmitGuardCode">Submit Code</button>
+              </div>
+            </div>
+
+            <!-- .maFile Dropzone -->
+            <div class="mafile-box">
+              <h3>Import .maFile (Auto-fills secrets)</h3>
+              <p class="muted">Drop your <code>.maFile</code> JSON file here or paste its contents to automatically extract <code>shared_secret</code> and <code>identity_secret</code>.</p>
+              <input type="file" id="maFileInput" accept=".maFile,.mafile,.json" />
+              <textarea id="maFileTextarea" rows="4" placeholder='Or paste .maFile JSON here: { "shared_secret": "...", "identity_secret": "...", "account_name": "..." }'></textarea>
+              <button class="btn secondary" id="btnImportMaFile">📥 Import .maFile JSON</button>
+            </div>
+          </div>
+
+          <!-- Step-by-Step Guide Card -->
+          <div class="card guide-card">
+            <h2>2. How to Get Your Steam Guard Secrets (.maFile)</h2>
+            <div class="alert-box warn">
+              <strong>⚠️ Important Steam Hold Notice:</strong> Steam's mobile app does not display <code>shared_secret</code> or <code>identity_secret</code> in its UI. Moving your authenticator to a desktop tool like <strong>Steam Desktop Authenticator (SDA)</strong> triggers a one-time <strong>7-to-15 day Steam trade/market hold</strong> while Steam verifies the new authenticator.
+            </div>
+
+            <ol class="guide-steps">
+              <li>
+                <strong>Option A — Preview First (No Hold Needed!):</strong>
+                Leave <code>shared_secret</code> &amp; <code>identity_secret</code> blank, enter your Steam username &amp; password, and sign in with a normal 5-character code from your phone. You can scan your real inventory, test all CS2 / Steam / Banana filters, and even list items (confirming them manually on your phone).
+              </li>
+              <li>
+                <strong>Option B — Enable Auto-Confirmations via SDA (<code>.maFile</code>):</strong>
+                <ul>
+                  <li>Download the open-source <strong>Steam Desktop Authenticator (SDA)</strong> (or <strong>ArchiSteamFarm / SteamAuth</strong>) from GitHub.</li>
+                  <li>Set up your Steam account in SDA (write down your <strong>Revocation Code <code>Rxxxxx</code></strong> on paper!).</li>
+                  <li>Export/unencrypt the generated <code>.maFile</code> in SDA's <code>maFiles</code> folder.</li>
+                  <li>Import that <code>.maFile</code> on the left — this app will immediately display your live 5-character Steam Guard login code in the sidebar AND auto-confirm market listings under your safety cap!</li>
+                </ul>
+              </li>
+              <li>
+                <strong>Option C — Extract From Rooted Android / Jailbroken iOS:</strong>
+                Advanced users who already have root access on Android can copy <code>Steamguard-&lt;steamid&gt;</code> from <code>/data/data/com.valvesoftware.android.steam.community/files/</code> (avoiding the authenticator-switch cooldown).
+              </li>
+              <li>
+                <strong>Recommended Safety Workflow:</strong>
+                <ul>
+                  <li>Keep <strong>Dry-Run Mode ON</strong> while tweaking your CS2 / Steam / Banana rules.</li>
+                  <li>Keep the <strong>Auto-Confirm Safety Cap</strong> low (e.g. <code>$1.00</code>) so expensive items are always held for manual approval.</li>
+                  <li>Never share your <code>.maFile</code> or <code>data/secrets.json</code> with anyone!</li>
+                </ul>
+              </li>
+            </ol>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

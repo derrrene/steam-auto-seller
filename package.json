@@ -1,0 +1,21 @@
+{
+  "name": "steam-auto-seller",
+  "version": "1.0.0",
+  "description": "Modular Steam Community Market Auto-Seller with game plugins, 7-day price history strategies, safety-capped Steam Guard confirmations, and a local Web Dashboard.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "steam-totp": "^2.1.2",
+    "steam-user": "^5.0.10",
+    "steamcommunity": "^3.48.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

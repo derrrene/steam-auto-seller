@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Local secrets, auth tokens, and user data (NEVER commit!)
+data/
+*.maFile
+*.mafile
+.env
+.env.local
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
