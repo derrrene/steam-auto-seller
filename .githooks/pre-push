@@ -1,0 +1,13 @@
+#!/bin/sh
+echo "Running pre-push privacy scan and unit tests..."
+node scripts/privacy-check.mjs
+if [ $? -ne 0 ]; then
+  echo "Push aborted: privacy check detected sensitive or personal data."
+  exit 1
+fi
+
+node --test test/core.test.js
+if [ $? -ne 0 ]; then
+  echo "Push aborted: unit tests failed."
+  exit 1
+fi

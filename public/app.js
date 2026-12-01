@@ -1,5 +1,7 @@
 const state = {
+  csrfToken: null,
   config: null,
+  currencies: [],
   account: null,
   steam: null,
   seller: null,
@@ -17,10 +19,27 @@ const state = {
 };
 
 // --- Helpers ---
+function getCsrfToken() {
+  if (state.csrfToken) return state.csrfToken;
+  const match = document.cookie.match(/(?:^|;\s*)sas_csrf=([a-f0-9]+)/i);
+  return match ? match[1] : '';
+}
+
 async function api(url, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(options.headers || {}),
+  };
+  if (method !== 'GET' && method !== 'HEAD') {
+    const token = getCsrfToken();
+    if (token) headers['X-CSRF-Token'] = token;
+  }
+
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
     ...options,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.ok === false) {
@@ -43,12 +62,39 @@ function esc(str) {
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function safeColor(color, fallback = '#94a3b8') {
+  if (typeof color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(color.trim())) {
+    return color.trim();
+  }
+  return fallback;
+}
+
+function safeHttpsUrl(url) {
+  if (typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(trimmed) ? trimmed : '';
+}
+
+function getActiveCurrency() {
+  const g = state.config?.general || {};
+  return {
+    id: g.currency || 1,
+    code: g.currencyCode || 'USD',
+    symbol: g.currencySymbol || '$',
+    decimals: g.currencyDecimals ?? 2,
+    suffix: Boolean(g.currencySuffix),
+  };
 }
 
 function formatUsd(n) {
   if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
-  return `$${Number(n).toFixed(2)}`;
+  const cur = getActiveCurrency();
+  const val = Number(n).toFixed(cur.decimals);
+  return cur.suffix ? `${val}${cur.symbol}` : `${cur.symbol}${val}`;
 }
 
 function buildSparklineSvg(points) {
@@ -105,6 +151,42 @@ function renderTopAndSidebar() {
 
   // Demo mode chip
   document.getElementById('toggleDemoMode').checked = Boolean(cfg.general.demoMode);
+
+  // Wallet balance & auto-detected currency pill
+  const cur = getActiveCurrency();
+  const walletBalEl = document.getElementById('topWalletBalance');
+  const curCodeEl = document.getElementById('topCurrencyCode');
+  const refreshWalletBtn = document.getElementById('btnRefreshWallet');
+
+  curCodeEl.textContent = cfg.general.currencyAutoDetected && steam.status === 'connected'
+    ? `${cur.code} (Auto)`
+    : cur.code;
+
+  if (steam.walletBalance !== null && steam.walletBalance !== undefined) {
+    walletBalEl.textContent = formatUsd(steam.walletBalance);
+  } else if (cfg.general.demoMode) {
+    walletBalEl.textContent = `${formatUsd(24.5)} (Demo)`;
+  } else {
+    walletBalEl.textContent = '—';
+  }
+  refreshWalletBtn.classList.toggle('hidden', steam.status !== 'connected');
+
+  // Currency dropdown in Quick Controls
+  const curSelect = document.getElementById('selectCurrency');
+  if (curSelect && state.currencies.length > 0) {
+    if (curSelect.options.length === 0) {
+      curSelect.innerHTML = state.currencies
+        .map((c) => `<option value="${c.id}">${esc(c.code)} (${esc(c.symbol.trim())})</option>`)
+        .join('');
+    }
+    curSelect.value = String(cur.id);
+    curSelect.disabled = steam.status === 'connected' && Boolean(cfg.general.currencyAutoDetected);
+    curSelect.title = curSelect.disabled
+      ? `Auto-detected from your Steam Wallet (${cur.code})`
+      : 'Select display currency (auto-updated when you connect to Steam)';
+  }
+  const quickSym = document.getElementById('quickCurrencySym');
+  if (quickSym) quickSym.textContent = cur.symbol.trim() || cur.code;
 
   // Cap displays
   const capStr = formatUsd(cfg.confirmation.autoConfirmMaxUsd);
@@ -219,8 +301,9 @@ function renderScanResults() {
       .map((item) => {
         const checked = state.selectedAssetIds.has(String(item.assetId)) ? 'checked' : '';
         const isAuto = item.confirmationPlan?.mode === 'auto_confirm';
-        const iconHtml = item.iconUrl
-          ? `<img src="${esc(item.iconUrl)}" alt="" />`
+        const safeIcon = safeHttpsUrl(item.iconUrl);
+        const iconHtml = safeIcon
+          ? `<img src="${esc(safeIcon)}" alt="" />`
           : `<span>${esc(item.gameIcon)}</span>`;
         const badges = (item.badges || [])
           .map((b) => `<span class="tag-badge">${esc(b)}</span>`)
@@ -229,15 +312,17 @@ function renderScanResults() {
           item.totalCopies > 1
             ? `<span class="tag-badge">Copy #${item.copyIndex}/${item.totalCopies}</span>`
             : '';
+        const borderCol = safeColor(item.rarityColor, '#2a3444');
+        const textCol = safeColor(item.rarityColor, '#e6edf3');
 
         return `
           <tr class="inv-row" data-chart-appid="${esc(item.appId)}" data-chart-name="${esc(item.marketHashName)}">
             <td><input type="checkbox" class="row-chk" data-asset-id="${esc(item.assetId)}" ${checked} /></td>
             <td>
               <div class="item-cell">
-                <div class="item-icon" style="border-color:${esc(item.rarityColor || '#2a3444')}">${iconHtml}</div>
+                <div class="item-icon" style="border-color:${borderCol}">${iconHtml}</div>
                 <div>
-                  <div class="item-name" style="color:${esc(item.rarityColor || 'var(--text)')}">${esc(item.marketHashName)}</div>
+                  <div class="item-name" style="color:${textCol}">${esc(item.marketHashName)}</div>
                   <div class="badges-row">
                     <span class="tag-badge">${esc(item.gameIcon)} ${esc(item.gameShortName)}</span>
                     ${badges}
@@ -432,14 +517,14 @@ function renderPlugins() {
             </label>
 
             <label class="field">
-              <span>Min Sell Price (USD)</span>
+              <span>Min Sell Price (${esc(getActiveCurrency().code)})</span>
               <input type="number" min="0.03" step="0.01" data-top-num="minBuyerPriceUsd" value="${esc(
                 cfg.minBuyerPriceUsd ?? 0.03
               )}" />
             </label>
 
             <label class="field">
-              <span>Max Auto-Sell Guard (USD)</span>
+              <span>Max Auto-Sell Guard (${esc(getActiveCurrency().code)})</span>
               <input type="number" min="0.05" step="0.25" data-top-num="maxAutoSellPriceUsd" value="${esc(
                 cfg.maxAutoSellPriceUsd ?? 5.0
               )}" />
@@ -666,7 +751,7 @@ function renderUpdateStatus() {
   banner.classList.toggle('error-triggered', u.triggerReason === 'steam_error' && !u.appliedNeedsRestart);
 
   if (showBanner) {
-    linkEl.href = u.repoUrl || 'https://github.com/derrrene/steam-auto-seller';
+    linkEl.href = safeHttpsUrl(u.repoUrl) || 'https://github.com/derrrene/steam-auto-seller';
     if (u.appliedNeedsRestart) {
       titleEl.textContent = `Update installed (${u.localCommit || `v${u.localVersion}`})`;
       descEl.textContent = 'Restart the server to load the updated files.';
@@ -726,15 +811,44 @@ document.getElementById('toggleDemoMode').addEventListener('change', async (e) =
   toast(demoMode ? 'Demo Inventory Mode ON — click Scan & Preview to test!' : 'Demo Mode OFF', 'info');
 });
 
+document.getElementById('btnRefreshWallet').addEventListener('click', async () => {
+  const btn = document.getElementById('btnRefreshWallet');
+  btn.disabled = true;
+  btn.textContent = '...';
+  try {
+    const res = await api('/api/steam/refresh-wallet', { method: 'POST' });
+    state.steam = res.steam;
+    if (res.config) state.config = res.config;
+    renderTopAndSidebar();
+    renderScanResults();
+    renderInventoryExplorer();
+    renderPlugins();
+    toast(
+      `Synced wallet: ${res.steam.walletFormatted || '—'} (${state.config.general.currencyCode})`,
+      'success'
+    );
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Sync';
+  }
+});
+
 document.getElementById('btnSaveQuickSettings').addEventListener('click', async () => {
   try {
+    const curSel = document.getElementById('selectCurrency');
+    const generalPatch = {
+      autoScheduleEnabled: document.getElementById('toggleAutoSchedule').checked,
+      scheduleIntervalMinutes: Number(document.getElementById('inputScheduleMins').value || 30),
+    };
+    if (curSel && !curSel.disabled && curSel.value) {
+      generalPatch.currency = Number(curSel.value);
+    }
     await api('/api/config', {
       method: 'POST',
       body: JSON.stringify({
-        general: {
-          autoScheduleEnabled: document.getElementById('toggleAutoSchedule').checked,
-          scheduleIntervalMinutes: Number(document.getElementById('inputScheduleMins').value || 30),
-        },
+        general: generalPatch,
         confirmation: {
           autoConfirmEnabled: document.getElementById('toggleAutoConfirm').checked,
           autoConfirmMaxUsd: Number(document.getElementById('inputConfirmCap').value || 1.0),
@@ -742,7 +856,7 @@ document.getElementById('btnSaveQuickSettings').addEventListener('click', async 
       }),
     });
     await refreshFullState();
-    toast('Saved schedule & safety cap controls!', 'success');
+    toast('Saved schedule, currency & safety cap controls!', 'success');
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -1112,9 +1226,12 @@ function renderInventoryExplorer() {
       const max7d = getItem7dMax(item);
       const changePct = getItem7dChangePct(item);
       const spark = getItemSparkline(item);
-      const iconHtml = item.iconUrl
-        ? `<img src="${esc(item.iconUrl)}" alt="" />`
+      const safeIcon = safeHttpsUrl(item.iconUrl);
+      const iconHtml = safeIcon
+        ? `<img src="${esc(safeIcon)}" alt="" />`
         : `<span>${esc(item.gameIcon)}</span>`;
+      const borderCol = safeColor(item.rarityColor, '#2a3444');
+      const textCol = safeColor(item.rarityColor, '#e6edf3');
       const qtyBadge = item.qty > 1 ? `<span class="tag-badge" style="color:var(--text)">x${item.qty}</span>` : '';
       const badges = (item.badges || []).map((b) => `<span class="tag-badge">${esc(b)}</span>`).join('');
 
@@ -1149,9 +1266,9 @@ function renderInventoryExplorer() {
         <tr class="inv-row" data-row-idx="${idx}">
           <td>
             <div class="item-cell">
-              <div class="item-icon" style="border-color:${esc(item.rarityColor || '#2a3444')}">${iconHtml}</div>
+              <div class="item-icon" style="border-color:${borderCol}">${iconHtml}</div>
               <div>
-                <div class="item-name" style="color:${esc(item.rarityColor || 'var(--text)')}">${esc(item.marketHashName)}</div>
+                <div class="item-name" style="color:${textCol}">${esc(item.marketHashName)}</div>
                 <div class="badges-row">
                   <span class="tag-badge">${esc(item.gameShortName)}</span>
                   ${qtyBadge}
@@ -1207,13 +1324,14 @@ async function openPriceChartModal(item) {
   modal.classList.remove('hidden');
 
   const iconEl = document.getElementById('chartModalIcon');
-  iconEl.style.borderColor = item.rarityColor || '#2a3444';
-  iconEl.innerHTML = item.iconUrl
-    ? `<img src="${esc(item.iconUrl)}" alt="" />`
+  iconEl.style.borderColor = safeColor(item.rarityColor, '#2a3444');
+  const safeIcon = safeHttpsUrl(item.iconUrl);
+  iconEl.innerHTML = safeIcon
+    ? `<img src="${esc(safeIcon)}" alt="" />`
     : `<span>${esc(item.gameIcon || 'APP')}</span>`;
 
   document.getElementById('chartModalTitle').textContent = item.marketHashName;
-  document.getElementById('chartModalTitle').style.color = item.rarityColor || 'var(--text)';
+  document.getElementById('chartModalTitle').style.color = safeColor(item.rarityColor, '#e6edf3');
   document.getElementById('chartModalBadges').innerHTML = [
     item.gameShortName || item.gameName,
     item.qty > 1 ? `Owned: x${item.qty}` : null,
@@ -1377,8 +1495,8 @@ function renderChartModalContent() {
     const y = yOf(val);
     yTicks.push(`
       <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#1f2937" stroke-width="1" />
-      <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#8b949e" font-size="11" font-family="monospace">$${val.toFixed(
-      2
+      <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#8b949e" font-size="11" font-family="monospace">${esc(
+      formatUsd(val)
     )}</text>
     `);
   }
@@ -1422,7 +1540,9 @@ function renderChartModalContent() {
         )}" stroke="#3fb950" stroke-width="1.2" stroke-dasharray="5,4" />
          <text x="${W - padR - 4}" y="${(yOf(max7d) - 5).toFixed(
           1
-        )}" text-anchor="end" fill="#3fb950" font-size="10.5" font-family="monospace">7d max $${max7d.toFixed(2)}</text>`
+        )}" text-anchor="end" fill="#3fb950" font-size="10.5" font-family="monospace">7d max ${esc(
+          formatUsd(max7d)
+        )}</text>`
       : '';
 
   stage.innerHTML = `
@@ -1600,7 +1720,9 @@ async function pollTotpCode() {
 // --- Bootstrap & SSE ---
 async function refreshFullState() {
   const data = await api('/api/state');
+  state.csrfToken = data.csrfToken || state.csrfToken;
   state.config = data.config;
+  state.currencies = Array.isArray(data.currencies) ? data.currencies : state.currencies;
   state.account = data.account;
   state.steam = data.steam;
   state.seller = data.seller;
@@ -1633,6 +1755,16 @@ function connectSse() {
   es.addEventListener('steamStatus', (e) => {
     state.steam = JSON.parse(e.data);
     renderTopAndSidebar();
+  });
+  es.addEventListener('configUpdated', (e) => {
+    state.config = JSON.parse(e.data);
+    renderTopAndSidebar();
+    renderScanResults();
+    renderInventoryExplorer();
+    renderPlugins();
+    renderConfirmations();
+    renderHistory();
+    if (state.chartData) renderChartModalContent();
   });
   es.addEventListener('sellerStatus', (e) => {
     state.seller = JSON.parse(e.data);

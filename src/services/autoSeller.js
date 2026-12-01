@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { computeTargetListingPrice } from './pricingEngine.js';
+import { formatCurrencyAmount, getCurrencyInfo } from '../utils/currencies.js';
 import { logger } from './logger.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -469,14 +470,16 @@ export class AutoSellerService extends EventEmitter {
             continue;
           }
 
+          const curInfo = getCurrencyInfo(config.general.currency || 1);
           if (pricing.buyerPaysUsd > maxAutoSellUsd) {
             skipped.push({
               ...candidate,
               pricing,
               reasons: [
-                `Price guard: $${pricing.buyerPaysUsd.toFixed(2)} exceeds plugin max auto-sell cap ($${maxAutoSellUsd.toFixed(
-                  2
-                )})`,
+                `Price guard: ${formatCurrencyAmount(
+                  pricing.buyerPaysUsd,
+                  curInfo
+                )} exceeds plugin max auto-sell cap (${formatCurrencyAmount(maxAutoSellUsd, curInfo)})`,
               ],
             });
             continue;
@@ -489,12 +492,12 @@ export class AutoSellerService extends EventEmitter {
             confirmationPlan: willAutoConfirm
               ? {
                   mode: 'auto_confirm',
-                  label: `Auto-Confirm (≤ $${confirmCap.toFixed(2)})`,
+                  label: `Auto-Confirm (<= ${formatCurrencyAmount(confirmCap, curInfo)})`,
                 }
               : {
                   mode: 'hold_for_review',
                   label: autoConfirmEnabled
-                    ? `Hold for Review (> $${confirmCap.toFixed(2)} cap)`
+                    ? `Hold for Review (> ${formatCurrencyAmount(confirmCap, curInfo)} cap)`
                     : 'Manual Confirm (Auto-confirm OFF)',
                 },
           });

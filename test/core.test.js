@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -7,6 +8,11 @@ import {
   parseSteamPriceString,
 } from '../src/utils/steamFees.js';
 import {
+  formatCurrencyAmount,
+  getCurrencyInfo,
+  parseSteamWalletInfoHtml,
+} from '../src/utils/currencies.js';
+import {
   analyzePriceHistory,
   buildChartSeries,
   computeTargetListingPrice,
@@ -14,6 +20,9 @@ import {
   parseSteamHistoryDate,
 } from '../src/services/pricingEngine.js';
 import { extractPriceFromConfirmation } from '../src/services/confirmationManager.js';
+import { encryptSecretsPayload, decryptSecretsPayload } from '../src/services/configStore.js';
+import { logger } from '../src/services/logger.js';
+import { isAllowedLocalHost, isAllowedLocalOrigin, verifyCsrfToken } from '../src/utils/security.js';
 import { evaluateUpdateState, isSteamInterfaceError } from '../src/services/updater.js';
 import cs2Plugin from '../plugins/cs2/index.js';
 import steamItemsPlugin from '../plugins/steam-items/index.js';
@@ -171,4 +180,59 @@ test('buildChartSeries filters timeframes, computes change %, and downsamples lo
   assert.ok(sAll.points.length <= 40);
   assert.ok(s30.stats.changeUsd > 0);
   assert.ok(s30.stats.changePct > 0);
+});
+
+test('Currency mapper formats currencies and parses Steam wallet HTML', () => {
+  const cad = getCurrencyInfo(20);
+  assert.equal(cad.code, 'CAD');
+  assert.equal(formatCurrencyAmount(14.5, cad), 'C$14.50');
+
+  const pln = getCurrencyInfo(6);
+  assert.equal(formatCurrencyAmount(12.3, pln), '12.30 zł');
+
+  const html = '<script>var g_rgWalletInfo = {"wallet_currency":20,"wallet_country":"CA","wallet_balance":"1925"};</script>';
+  const parsed = parseSteamWalletInfoHtml(html);
+  assert.equal(parsed.currencyCode, 'CAD');
+  assert.equal(parsed.balance, 19.25);
+});
+
+test('Confirmation price parser supports multiple Steam currencies', () => {
+  assert.equal(extractPriceFromConfirmation({ title: 'Sell - 2,35€ (2,05€)' }), 2.35);
+  assert.equal(extractPriceFromConfirmation({ title: 'Sell - C$ 4.20 (C$ 3.65)' }), 4.2);
+  assert.equal(extractPriceFromConfirmation({ title: 'Sell - £1.80 (£1.56)' }), 1.8);
+  assert.equal(extractPriceFromConfirmation({ title: 'Sell - 15,00 zł (13,05 zł)' }), 15);
+});
+
+test('Secrets encryption round-trips via AES-256-GCM without storing plaintext', () => {
+  const key = crypto.randomBytes(32);
+  const sample = { username: 'demo_user', password: 'super-secret-password-123' };
+  const envelope = encryptSecretsPayload(sample, key);
+  assert.equal(envelope.encrypted, true);
+  assert.equal(JSON.stringify(envelope).includes('super-secret-password-123'), false);
+  const restored = decryptSecretsPayload(envelope, key);
+  assert.deepEqual(restored, sample);
+});
+
+test('Localhost security guards block DNS rebinding, cross-origin requests, and bad CSRF tokens', () => {
+  assert.equal(isAllowedLocalHost('127.0.0.1:3456', 3456), true);
+  assert.equal(isAllowedLocalHost('localhost:3456', 3456), true);
+  assert.equal(isAllowedLocalHost('evil.example:3456', 3456), false);
+
+  assert.equal(isAllowedLocalOrigin('http://127.0.0.1:3456', 3456), true);
+  assert.equal(isAllowedLocalOrigin('https://evil.example', 3456), false);
+
+  const tok = 'a'.repeat(64);
+  assert.equal(verifyCsrfToken(tok, tok), true);
+  assert.equal(verifyCsrfToken(tok, 'b'.repeat(64)), false);
+  assert.equal(verifyCsrfToken(tok, ''), false);
+});
+
+test('Logger redacts registered secrets and JWT tokens', () => {
+  logger.setRedactedValues(['mySuperSecretVal']);
+  const syntheticJwt = [`eyJ${'a'.repeat(20)}`, 'b'.repeat(20), 'c'.repeat(14)].join('.');
+  const out = logger.redactText(`Error with mySuperSecretVal and token ${syntheticJwt}`);
+  assert.equal(out.includes('mySuperSecretVal'), false);
+  assert.equal(out.includes('[REDACTED]'), true);
+  assert.equal(out.includes('[REDACTED_JWT]'), true);
+  logger.setRedactedValues([]);
 });

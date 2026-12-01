@@ -1,0 +1,7 @@
+#!/bin/sh
+echo "Running pre-commit privacy & secret scan..."
+node scripts/privacy-check.mjs
+if [ $? -ne 0 ]; then
+  echo "Commit aborted by privacy check."
+  exit 1
+fi

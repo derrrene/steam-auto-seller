@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { parseSteamPriceString } from '../utils/steamFees.js';
+import { formatCurrencyAmount, getCurrencyInfo } from '../utils/currencies.js';
 import { logger } from './logger.js';
 
 // Steam Confirmation Type IDs (from steamcommunity CConfirmation)
@@ -13,16 +14,22 @@ function describeConfirmationType(type) {
 }
 
 /**
- * Extract a dollar price from Steam confirmation text such as
- * "Sell - $0.14 ($0.12)" or "List item for $2.35".
+ * Extract the highest monetary price from Steam confirmation text in any Steam currency,
+ * e.g. "Sell - $2.35 ($2.05)", "Sell - 2,35€ (2,05€)", "Sell - C$ 3.10", "Sell - £1.80".
  */
 export function extractPriceFromConfirmation(conf) {
   const fields = [conf.title, conf.receiving, ...(Array.isArray(conf.summary) ? conf.summary : [])];
   let maxFound = null;
+  // Matches either prefix-symbol prices ($2.35, C$ 3.10, £1.80, €2,35, ¥500, R$ 12,50)
+  // or suffix-symbol prices (2,35€, 15,00 zł, 120 ₽, 45 kr, 80 ₴)
+  const pricePattern =
+    /(?:(?:C\$|A\$|NZ\$|HK\$|S\$|R\$|NT\$|Mex\$|ARS\$|CLP\$|COL\$|\$U|CHF|RM|Rp|S\/|[$£€¥₹₺₴₱₩₪₫฿])\s*([0-9][0-9.,]*)|([0-9][0-9.,]*)\s*(?:€|₽|zł|kr|₴|₸|₫|SR|AED|KD|QR))/gi;
+
   for (const field of fields) {
     if (typeof field !== 'string') continue;
-    for (const match of field.matchAll(/\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/g)) {
-      const val = parseSteamPriceString(match[1]);
+    for (const match of field.matchAll(pricePattern)) {
+      const rawNum = match[1] || match[2];
+      const val = parseSteamPriceString(rawNum);
       if (val !== null && (maxFound === null || val > maxFound)) {
         maxFound = val;
       }

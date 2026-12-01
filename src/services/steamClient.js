@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import SteamUser from 'steam-user';
 import SteamCommunity from 'steamcommunity';
 import SteamTotp from 'steam-totp';
+import { formatCurrencyAmount, getCurrencyInfo, parseSteamWalletInfoHtml } from '../utils/currencies.js';
 import { logger } from './logger.js';
 
 export class SteamClientService extends EventEmitter {
@@ -15,6 +16,8 @@ export class SteamClientService extends EventEmitter {
     this.steamId = null;
     this.personaName = null;
     this.walletBalance = null;
+    this.walletCurrency = null;
+    this.walletUpdatedAt = null;
     this.sessionId = null;
     this.cookies = [];
     this.timeOffset = 0;
@@ -28,12 +31,18 @@ export class SteamClientService extends EventEmitter {
 
   getStatus() {
     const secrets = this.configStore.getSafeAccountInfo();
+    const cfg = this.configStore.getConfig().general;
+    const activeCurrency = this.walletCurrency || getCurrencyInfo(cfg.currency || 1);
     return {
       status: this.status,
       lastError: this.lastError,
       steamId: this.steamId || secrets.steamId || null,
       personaName: this.personaName,
       walletBalance: this.walletBalance,
+      walletCurrency: activeCurrency,
+      walletFormatted:
+        this.walletBalance !== null ? formatCurrencyAmount(this.walletBalance, activeCurrency) : null,
+      walletUpdatedAt: this.walletUpdatedAt,
       awaitingGuardCode: Boolean(this._pendingGuardCallback),
       guardDomain: this._pendingGuardDomain,
       hasSharedSecret: secrets.hasSharedSecret,
@@ -97,7 +106,16 @@ export class SteamClientService extends EventEmitter {
 
     this.client.on('wallet', (hasWallet, currency, balance) => {
       if (hasWallet) {
+        const info = getCurrencyInfo(currency);
+        this.walletCurrency = info;
         this.walletBalance = Number(balance);
+        this.walletUpdatedAt = new Date().toISOString();
+        const changed = this.configStore.applyDetectedCurrency(info.id);
+        logger.info(
+          'steam',
+          `Detected Steam Wallet: ${formatCurrencyAmount(this.walletBalance, info)} (${info.code})`
+        );
+        this.emit('walletUpdated', { currency: info, balance: this.walletBalance, currencyChanged: changed });
         this.emit('status', this.getStatus());
       }
     });
@@ -141,6 +159,7 @@ export class SteamClientService extends EventEmitter {
       logger.success('steam', 'Steam web session ready — inventory, pricing, and market listing enabled.');
       this.emit('status', this.getStatus());
       this.emit('webSessionReady');
+      this.refreshWalletInfo().catch(() => {});
     });
 
     this.client.on('disconnected', (eresult, msg) => {
@@ -206,9 +225,56 @@ export class SteamClientService extends EventEmitter {
     this.status = 'disconnected';
     this.sessionId = null;
     this.cookies = [];
+    this.walletBalance = null;
     this._pendingGuardCallback = null;
     this.emit('status', this.getStatus());
     logger.info('steam', 'Disconnected from Steam.');
+  }
+
+  /**
+   * Fetch current Steam Wallet currency & balance directly from the Steam Market page.
+   * Works as both an on-demand refresh and a fallback if the CM wallet packet hasn't arrived.
+   */
+  async refreshWalletInfo() {
+    if (!this.isLoggedIn()) {
+      throw new Error('Not logged into Steam.');
+    }
+
+    return new Promise((resolve, reject) => {
+      this.community.httpRequestGet(
+        {
+          uri: 'https://steamcommunity.com/market/',
+        },
+        (err, response, body) => {
+          if (err) return reject(err);
+          if (response.statusCode !== 200) {
+            return reject(new Error(`HTTP ${response.statusCode} checking Steam wallet currency`));
+          }
+          const parsed = parseSteamWalletInfoHtml(body);
+          if (!parsed) {
+            return resolve(this.getStatus());
+          }
+          const info = getCurrencyInfo(parsed.currencyId);
+          this.walletCurrency = info;
+          if (parsed.balance !== null) {
+            this.walletBalance = parsed.balance;
+          }
+          this.walletUpdatedAt = new Date().toISOString();
+          const changed = this.configStore.applyDetectedCurrency(info.id);
+          logger.info(
+            'steam',
+            `Wallet synced: ${formatCurrencyAmount(this.walletBalance, info)} (${info.code})`
+          );
+          this.emit('walletUpdated', {
+            currency: info,
+            balance: this.walletBalance,
+            currencyChanged: changed,
+          });
+          this.emit('status', this.getStatus());
+          resolve(this.getStatus());
+        }
+      );
+    });
   }
 
   /**

@@ -1,21 +1,28 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getCurrencyInfo } from '../utils/currencies.js';
+import { logger } from './logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.resolve(__dirname, '../../data');
 
 const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const SECRETS_PATH = path.join(DATA_DIR, 'secrets.json');
+const KEY_PATH = path.join(DATA_DIR, '.key');
 const HISTORY_PATH = path.join(DATA_DIR, 'history.json');
 
 export const DEFAULT_CONFIG = {
   general: {
     dryRun: true, // Always start in safe Dry-Run mode!
     demoMode: false,
-    currency: 1, // 1 = USD
+    currency: 1, // 1 = USD (auto-updated from Steam wallet upon login)
     currencySymbol: '$',
     currencyCode: 'USD',
+    currencyDecimals: 2,
+    currencySuffix: false,
+    currencyAutoDetected: false,
     autoScheduleEnabled: false,
     scheduleIntervalMinutes: 30,
     maxListingsPerRun: 25,
@@ -25,24 +32,34 @@ export const DEFAULT_CONFIG = {
   },
   confirmation: {
     autoConfirmEnabled: true,
-    autoConfirmMaxUsd: 1.0, // Auto-confirm market listings <= $1.00; hold anything above!
+    autoConfirmMaxUsd: 1.0, // Auto-confirm market listings <= cap in account currency; hold anything above!
     confirmPollIntervalSeconds: 20,
     allowAutoConfirmTrades: false, // Market listings only by default; trades always held
   },
   pricing: {
     defaultStrategy: 'week_max', // week_max | week_avg | week_median | lowest_undercut | lowest_match
     lookbackDays: 7,
-    trimOutliers: false, // Optional: ignore top 5% single-sale spikes when using week_max
+    trimOutliers: false,
     undercutCents: 1,
     minBuyerPriceUsd: 0.03,
-    maxAutoSellPriceUsd: 15.0, // Safety guard: skip auto-selling items priced above this
+    maxAutoSellPriceUsd: 15.0,
   },
-  plugins: {}, // Populated dynamically from registered plugins' defaults
+  plugins: {},
+};
+
+const EMPTY_SECRETS = {
+  username: '',
+  password: '',
+  sharedSecret: '',
+  identitySecret: '',
+  deviceId: '',
+  steamId: '',
+  refreshToken: '',
 };
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
   }
 }
 
@@ -50,6 +67,7 @@ function deepMerge(target, source) {
   const output = { ...target };
   if (!source || typeof source !== 'object') return output;
   for (const key of Object.keys(source)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     if (
       source[key] &&
       typeof source[key] === 'object' &&
@@ -66,20 +84,59 @@ function deepMerge(target, source) {
   return output;
 }
 
+function clampNum(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function getOrCreateEncryptionKey() {
+  ensureDataDir();
+  if (fs.existsSync(KEY_PATH)) {
+    const raw = fs.readFileSync(KEY_PATH, 'utf8').trim();
+    const buf = Buffer.from(raw, 'hex');
+    if (buf.length === 32) return buf;
+  }
+  const key = crypto.randomBytes(32);
+  fs.writeFileSync(KEY_PATH, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+  return key;
+}
+
+export function encryptSecretsPayload(obj, keyBuf) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', keyBuf, iv);
+  const plaintext = Buffer.from(JSON.stringify(obj), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    encrypted: true,
+    alg: 'aes-256-gcm',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: encrypted.toString('base64'),
+  };
+}
+
+export function decryptSecretsPayload(envelope, keyBuf) {
+  const iv = Buffer.from(envelope.iv, 'base64');
+  const tag = Buffer.from(envelope.tag, 'base64');
+  const ciphertext = Buffer.from(envelope.data, 'base64');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', keyBuf, iv);
+  decipher.setAuthTag(tag);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return JSON.parse(decrypted.toString('utf8'));
+}
+
 class ConfigStore {
   constructor() {
     ensureDataDir();
     this.config = this._loadJson(CONFIG_PATH, DEFAULT_CONFIG);
     this.config = deepMerge(DEFAULT_CONFIG, this.config);
-    this.secrets = this._loadJson(SECRETS_PATH, {
-      username: '',
-      password: '',
-      sharedSecret: '',
-      identitySecret: '',
-      deviceId: '',
-      steamId: '',
-      refreshToken: '',
-    });
+    this._sanitizeConfigInPlace();
+
+    this.secrets = this._loadSecrets();
+    this._syncLoggerRedaction();
+
     this.history = this._loadJson(HISTORY_PATH, {
       listings: [],
       confirmations: [],
@@ -94,22 +151,90 @@ class ConfigStore {
     });
   }
 
+  _syncLoggerRedaction() {
+    logger.setRedactedValues([
+      this.secrets.password,
+      this.secrets.sharedSecret,
+      this.secrets.identitySecret,
+      this.secrets.refreshToken,
+    ]);
+  }
+
   _loadJson(filePath, fallback) {
     try {
       if (fs.existsSync(filePath)) {
         return JSON.parse(fs.readFileSync(filePath, 'utf8'));
       }
     } catch (err) {
-      console.error(`Failed to parse ${filePath}, using defaults:`, err.message);
+      console.error(`Failed to parse ${path.basename(filePath)}, using defaults:`, err.message);
     }
     return structuredClone(fallback);
   }
 
-  _saveJson(filePath, data) {
+  _saveJson(filePath, data, restricted = false) {
     ensureDataDir();
     const tmp = `${filePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), {
+      encoding: 'utf8',
+      mode: restricted ? 0o600 : 0o644,
+    });
     fs.renameSync(tmp, filePath);
+  }
+
+  _loadSecrets() {
+    if (!fs.existsSync(SECRETS_PATH)) {
+      return structuredClone(EMPTY_SECRETS);
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8'));
+      if (raw && raw.encrypted && raw.alg === 'aes-256-gcm') {
+        const key = getOrCreateEncryptionKey();
+        return { ...EMPTY_SECRETS, ...decryptSecretsPayload(raw, key) };
+      }
+      // Transparently upgrade any legacy plaintext secrets.json to encrypted-at-rest
+      const migrated = { ...EMPTY_SECRETS, ...raw };
+      this._saveSecrets(migrated);
+      return migrated;
+    } catch (err) {
+      console.error('Could not read secrets.json, starting with empty credentials:', err.message);
+      return structuredClone(EMPTY_SECRETS);
+    }
+  }
+
+  _saveSecrets(secretsObj) {
+    const key = getOrCreateEncryptionKey();
+    const envelope = encryptSecretsPayload(secretsObj, key);
+    this._saveJson(SECRETS_PATH, envelope, true);
+  }
+
+  _sanitizeConfigInPlace() {
+    const g = this.config.general;
+    const info = getCurrencyInfo(g.currency || 1);
+    g.currency = info.id;
+    g.currencyCode = info.code;
+    g.currencySymbol = info.symbol;
+    g.currencyDecimals = info.decimals;
+    g.currencySuffix = info.suffix;
+    g.dryRun = Boolean(g.dryRun);
+    g.demoMode = Boolean(g.demoMode);
+    g.autoScheduleEnabled = Boolean(g.autoScheduleEnabled);
+    g.scheduleIntervalMinutes = clampNum(g.scheduleIntervalMinutes, 5, 1440, 30);
+    g.maxListingsPerRun = Math.round(clampNum(g.maxListingsPerRun, 1, 200, 25));
+    g.listingDelayMs = Math.round(clampNum(g.listingDelayMs, 500, 60000, 2500));
+    g.priceLookupDelayMs = Math.round(clampNum(g.priceLookupDelayMs, 1000, 60000, 3200));
+    g.priceCacheTtlMinutes = clampNum(g.priceCacheTtlMinutes, 1, 1440, 30);
+
+    const c = this.config.confirmation;
+    c.autoConfirmEnabled = Boolean(c.autoConfirmEnabled);
+    c.autoConfirmMaxUsd = clampNum(c.autoConfirmMaxUsd, 0.01, 100000, 1.0);
+    c.confirmPollIntervalSeconds = Math.round(clampNum(c.confirmPollIntervalSeconds, 10, 600, 20));
+    c.allowAutoConfirmTrades = false; // Always hold non-market trades for safety
+
+    const p = this.config.pricing;
+    p.lookbackDays = Math.round(clampNum(p.lookbackDays, 1, 90, 7));
+    p.minBuyerPriceUsd = clampNum(p.minBuyerPriceUsd, 0.01, 10000, 0.03);
+    p.maxAutoSellPriceUsd = clampNum(p.maxAutoSellPriceUsd, 0.05, 100000, 15.0);
+    p.undercutCents = Math.round(clampNum(p.undercutCents, 1, 500, 1));
   }
 
   ensurePluginDefaults(plugins) {
@@ -136,8 +261,31 @@ class ConfigStore {
 
   updateConfig(patch) {
     this.config = deepMerge(this.config, patch);
+    this._sanitizeConfigInPlace();
     this._saveJson(CONFIG_PATH, this.config);
     return this.config;
+  }
+
+  /**
+   * Apply automatically detected Steam wallet currency to config.
+   * Returns true if the currency actually changed.
+   */
+  applyDetectedCurrency(currencyId) {
+    const info = getCurrencyInfo(currencyId);
+    const prevId = this.config.general.currency;
+    const changed = prevId !== info.id || !this.config.general.currencyAutoDetected;
+
+    this.config.general.currency = info.id;
+    this.config.general.currencyCode = info.code;
+    this.config.general.currencySymbol = info.symbol;
+    this.config.general.currencyDecimals = info.decimals;
+    this.config.general.currencySuffix = info.suffix;
+    this.config.general.currencyAutoDetected = true;
+
+    if (changed) {
+      this._saveJson(CONFIG_PATH, this.config);
+    }
+    return prevId !== info.id;
   }
 
   updatePluginConfig(pluginId, pluginConfig) {
@@ -162,6 +310,7 @@ class ConfigStore {
       hasRefreshToken: Boolean(this.secrets.refreshToken),
       deviceId: this.secrets.deviceId || '',
       steamId: this.secrets.steamId || '',
+      encryptedAtRest: true,
     };
   }
 
@@ -177,12 +326,12 @@ class ConfigStore {
     ];
     for (const key of allowed) {
       if (patch[key] !== undefined && patch[key] !== null) {
-        // Ignore placeholder mask strings if UI sends them
         if (typeof patch[key] === 'string' && patch[key] === '••••••••') continue;
-        this.secrets[key] = patch[key];
+        this.secrets[key] = String(patch[key]);
       }
     }
-    this._saveJson(SECRETS_PATH, this.secrets);
+    this._saveSecrets(this.secrets);
+    this._syncLoggerRedaction();
     return this.getSafeAccountInfo();
   }
 
@@ -203,16 +352,9 @@ class ConfigStore {
   }
 
   clearSecrets() {
-    this.secrets = {
-      username: '',
-      password: '',
-      sharedSecret: '',
-      identitySecret: '',
-      deviceId: '',
-      steamId: '',
-      refreshToken: '',
-    };
-    this._saveJson(SECRETS_PATH, this.secrets);
+    this.secrets = structuredClone(EMPTY_SECRETS);
+    this._saveSecrets(this.secrets);
+    this._syncLoggerRedaction();
     return this.getSafeAccountInfo();
   }
 

@@ -10,7 +10,8 @@ A local Node.js tool with a web UI for automatically listing Steam inventory ite
   - **CS2 (`plugins/cs2`)** — filter by rarity (e.g. Consumer Grade / gray), wear (e.g. Well-Worn, Battle-Scarred), category, and AND/OR rules. Knives, gloves, StatTrak, Souvenir, and stickered skins are excluded by default.
   - **Steam Items (`plugins/steam-items`)** — trading cards, backgrounds, emoticons, and booster packs. Foil cards and gems are excluded by default, and you can set how many copies to keep.
   - **Banana (`plugins/banana`)** — sells extra common/uncommon duplicates while keeping 1 copy of each banana and skipping rare names (`Golden`, `Diamond`, etc.).
-- **Pricing** — pulls Steam Market price history (USD) and defaults to the max price from the past 7 days (`week_max`). Also supports 7-day average, median, lowest listing, or undercutting by `$0.01`. Calculates Steam's 5% + 10% fees so you see both the listing price and what you actually receive.
+- **Automatic wallet currency & balance** — automatically detects your Steam Wallet currency (USD, CAD, EUR, GBP, PLN, BRL, JPY, etc.) and live balance when signed in, and displays all prices, charts, and caps across the dashboard in your account's currency.
+- **Pricing** — pulls Steam Market price history and defaults to the max price from the past 7 days (`week_max`). Also supports 7-day average, median, lowest listing, or undercutting by `0.01`. Calculates Steam's 5% + 10% fees so you see both the listing price and what you actually receive.
 - **Inventory & price charts** — browse all items across your games (both matched and protected), filter/sort by game, price, or 7-day change, batch-fetch prices with live progress, and click any item to open an interactive historical price and volume chart (`7D`, `30D`, `90D`, `1Y`, `All`).
 - **Mobile confirmations with a price cap** — if you import your `.maFile` (`shared_secret` and `identity_secret`), market listings at or below your cap (default `$1.00`) are confirmed automatically. Anything over the cap — and all trade offers — stay in the **Confirmations** tab for manual approval (or phone approval).
 - **Dry-Run and Demo modes** — Dry-Run is on by default so nothing gets listed until you turn it off. Demo mode loads fake inventory items so you can test the filters without logging into Steam.
@@ -62,10 +63,12 @@ Open the **Steam & .maFile Setup** tab:
 
 Drop a new folder in `plugins/<game-id>/index.js` following [plugins/README.md](plugins/README.md) and restart the server. The dashboard picks up new plugins automatically.
 
-## Privacy & safety notes
+## Privacy & security
 
-- The server only binds to `127.0.0.1`. It talks directly to Steam and nothing else.
-- Credentials and `.maFile` secrets are stored locally in `data/secrets.json`, which is gitignored. Never share `data/secrets.json`, your `.maFile`, or your Steam revocation code.
+- **Local-only server:** Binds strictly to `127.0.0.1` and talks only to Steam (plus GitHub when you check for updates).
+- **Web security protections:** Enforces strict `Host` header validation (blocks DNS rebinding), `Origin` / `Sec-Fetch-Site` checks, per-session `X-CSRF-Token` validation on all state-changing API routes, `Content-Security-Policy`, `X-Frame-Options: DENY`, `no-store` API caching, and sanitized HTML/CSS rendering.
+- **Encrypted local credentials:** Saved Steam credentials and `.maFile` secrets are encrypted on disk (`AES-256-GCM`) inside the gitignored `data/` folder and redacted from logs. Never share `data/`, your `.maFile`, or your Steam revocation code.
+- **Pre-push privacy scanner:** A Git `pre-commit` / `pre-push` hook (`npm run check:privacy`) automatically scans tracked files before every commit and push to block accidental leaks of API keys, `.maFile` secrets, emails, or local PC paths/usernames.
 - Unit tests can be run with `npm test`.
 
 ## License

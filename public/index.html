@@ -85,6 +85,12 @@
         </div>
 
         <div class="topbar-actions">
+          <div class="wallet-badge" id="topWalletBadge" title="Current Steam Wallet balance and auto-detected account currency">
+            <span class="muted">Wallet:</span>
+            <strong id="topWalletBalance">—</strong>
+            <span class="tag-badge" id="topCurrencyCode">USD</span>
+            <button type="button" class="icon-mini-btn hidden" id="btnRefreshWallet" title="Refresh wallet balance &amp; currency from Steam">Sync</button>
+          </div>
           <div class="cap-badge" title="Listings at or below this value auto-confirm; anything above is held for your approval">
             Auto-Confirm Cap: <strong id="topCapValue">$1.00</strong>
           </div>
@@ -151,9 +157,10 @@
           <div class="bar-group">
             <label class="inline-check">
               <input type="checkbox" id="toggleAutoConfirm" checked />
-              <span>Auto-Confirm ≤ $</span>
+              <span>Auto-Confirm &le; <span id="quickCurrencySym">$</span></span>
             </label>
-            <input type="number" id="inputConfirmCap" min="0.01" max="500" step="0.05" value="1.00" class="input-sm" />
+            <input type="number" id="inputConfirmCap" min="0.01" max="100000" step="0.05" value="1.00" class="input-sm" />
+            <select id="selectCurrency" title="Auto-detected from Steam when logged in" style="width:auto; padding:5px 8px"></select>
             <button class="btn secondary btn-sm" id="btnSaveQuickSettings">Save Controls</button>
           </div>
         </div>
