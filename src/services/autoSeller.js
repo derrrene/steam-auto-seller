@@ -103,11 +103,12 @@ export class AutoSellerService extends EventEmitter {
     }
 
     const allPlugins = this.pluginManager.getAll();
+    const enabledPlugins = allPlugins.filter((p) => config.plugins[p.id]?.enabled !== false);
     const targetPlugins = allPlugins.filter((p) => {
       if (Array.isArray(requestedPluginIds) && requestedPluginIds.length > 0) {
         return requestedPluginIds.includes(p.id);
       }
-      return true;
+      return enabledPlugins.length > 0 ? config.plugins[p.id]?.enabled !== false : true;
     });
 
     const items = [];

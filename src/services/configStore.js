@@ -45,6 +45,7 @@ export const DEFAULT_CONFIG = {
     maxAutoSellPriceUsd: 15.0,
   },
   plugins: {},
+  disabledPlugins: [],
   timedSells: [],
 };
 
@@ -340,6 +341,14 @@ class ConfigStore {
     p.maxAutoSellPriceUsd = clampNum(p.maxAutoSellPriceUsd, 0.05, 100000, 15.0);
     p.undercutCents = Math.round(clampNum(p.undercutCents, 1, 500, 1));
 
+    if (!Array.isArray(this.config.disabledPlugins)) {
+      this.config.disabledPlugins = [];
+    } else {
+      this.config.disabledPlugins = Array.from(
+        new Set(this.config.disabledPlugins.map((id) => String(id).trim()).filter(Boolean))
+      );
+    }
+
     if (!Array.isArray(this.config.timedSells)) {
       this.config.timedSells = [];
     } else {
@@ -349,17 +358,32 @@ class ConfigStore {
 
   ensurePluginDefaults(plugins) {
     let changed = false;
+    const disabledSet = new Set(this.config.disabledPlugins || []);
+
     for (const plugin of plugins) {
-      if (!this.config.plugins[plugin.id]) {
+      const existing = this.config.plugins[plugin.id];
+      const wasExplicitlyDisabled = existing?.enabled === false || disabledSet.has(plugin.id);
+
+      if (!existing) {
         this.config.plugins[plugin.id] = structuredClone(plugin.defaultConfig);
         changed = true;
       } else {
-        this.config.plugins[plugin.id] = deepMerge(
-          plugin.defaultConfig,
-          this.config.plugins[plugin.id]
-        );
+        this.config.plugins[plugin.id] = deepMerge(plugin.defaultConfig, existing);
+      }
+
+      // Guarantee disabled plugins NEVER get re-enabled by defaults or updates
+      if (wasExplicitlyDisabled) {
+        this.config.plugins[plugin.id].enabled = false;
+        disabledSet.add(plugin.id);
       }
     }
+
+    const nextDisabled = Array.from(disabledSet);
+    if (JSON.stringify(nextDisabled) !== JSON.stringify(this.config.disabledPlugins)) {
+      this.config.disabledPlugins = nextDisabled;
+      changed = true;
+    }
+
     if (changed || !fs.existsSync(CONFIG_PATH)) {
       this._saveJson(CONFIG_PATH, this.config);
     }
@@ -395,10 +419,20 @@ class ConfigStore {
   }
 
   updatePluginConfig(pluginId, pluginConfig) {
-    this.config.plugins[pluginId] = {
+    const merged = {
       ...(this.config.plugins[pluginId] || {}),
       ...pluginConfig,
     };
+    this.config.plugins[pluginId] = merged;
+
+    const disabledSet = new Set(this.config.disabledPlugins || []);
+    if (merged.enabled === false) {
+      disabledSet.add(pluginId);
+    } else if (merged.enabled === true) {
+      disabledSet.delete(pluginId);
+    }
+    this.config.disabledPlugins = Array.from(disabledSet);
+
     this._saveJson(CONFIG_PATH, this.config);
     return this.config.plugins[pluginId];
   }

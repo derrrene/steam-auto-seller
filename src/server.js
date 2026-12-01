@@ -260,6 +260,25 @@ async function bootstrap() {
     res.json({ ok: true, pluginId: plugin.id, config: saved });
   });
 
+  app.post('/api/plugins/:id/toggle', (req, res) => {
+    const plugin = pluginManager.get(req.params.id);
+    if (!plugin) return res.status(404).json({ ok: false, error: 'Plugin not found' });
+
+    const existing = configStore.getConfig().plugins[plugin.id] || plugin.defaultConfig;
+    const nextEnabled =
+      typeof req.body?.enabled === 'boolean' ? req.body.enabled : existing.enabled === false;
+    const saved = configStore.updatePluginConfig(plugin.id, { enabled: nextEnabled });
+    broadcast('configUpdated', configStore.getConfig());
+    logger.info('plugins', `${nextEnabled ? 'Enabled' : 'Disabled'} ${plugin.name} plugin.`);
+    res.json({
+      ok: true,
+      pluginId: plugin.id,
+      enabled: nextEnabled,
+      config: saved,
+      plugins: pluginManager.getMetadataList(configStore),
+    });
+  });
+
   app.post('/api/plugins/:id/preset/:presetId', (req, res) => {
     const plugin = pluginManager.get(req.params.id);
     if (!plugin) return res.status(404).json({ ok: false, error: 'Plugin not found' });

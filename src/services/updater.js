@@ -46,6 +46,8 @@ export function isSteamInterfaceError(errorMessage = '') {
     'not currently waiting for a guard code',
     'already running',
     'already in progress',
+    'logonsessionreplaced',
+    'already occurred in the past',
   ];
   if (ignorePatterns.some((p) => msg.includes(p))) {
     return false;

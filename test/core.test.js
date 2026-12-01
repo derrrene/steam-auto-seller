@@ -12,6 +12,7 @@ import {
   getCurrencyByCountry,
   getCurrencyInfo,
   parseSteamWalletInfoHtml,
+  parseStoreAccountWalletHtml,
 } from '../src/utils/currencies.js';
 import {
   analyzePriceHistory,
@@ -197,10 +198,18 @@ test('Currency mapper formats currencies and parses Steam wallet HTML', () => {
   const pln = getCurrencyInfo(6);
   assert.equal(formatCurrencyAmount(12.3, pln), '12.30 zł');
 
-  const html = '<script>var g_rgWalletInfo = {"wallet_currency":20,"wallet_country":"CA","wallet_balance":"1925"};</script>';
+  const html = '<script>var g_rgWalletInfo = {"wallet_currency":20,"wallet_country":"CA","wallet_balance":"1925","wallet_delayed_balance":"17"};</script>';
   const parsed = parseSteamWalletInfoHtml(html);
   assert.equal(parsed.currencyCode, 'CAD');
   assert.equal(parsed.balance, 19.25);
+  assert.equal(parsed.pendingBalance, 0.17);
+
+  assert.equal(parseSteamWalletInfoHtml('var g_rgWalletInfo = {"success":false};'), null);
+
+  const storeHtml = '<div class="accountData price">$0.17</div>';
+  const parsedStore = parseStoreAccountWalletHtml(storeHtml);
+  assert.equal(parsedStore.balance, 0.17);
+  assert.equal(parsedStore.currencyId, 1);
 
   assert.equal(getCurrencyByCountry('US').code, 'USD');
   assert.equal(getCurrencyByCountry('CA').code, 'CAD');

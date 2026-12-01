@@ -632,15 +632,53 @@ input:focus, select:focus, textarea:focus {
   gap: 10px;
 }
 
-.plugin-icon {
+.plugin-icon-btn {
   font-size: 12px;
   font-weight: 800;
   font-family: monospace;
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 1px solid rgba(102, 192, 244, 0.55);
   color: var(--accent);
-  padding: 6px 8px;
-  border-radius: 7px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  min-width: 48px;
+  text-align: center;
+  transition: 0.15s ease;
+}
+
+.plugin-icon-btn:hover {
+  border-color: var(--accent);
+  background: rgba(102, 192, 244, 0.14);
+  transform: translateY(-1px);
+}
+
+.plugin-card.plugin-disabled {
+  opacity: 0.72;
+  padding: 13px 18px;
+}
+
+.plugin-card.plugin-disabled .plugin-header {
+  border-bottom: none;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.plugin-card.plugin-disabled .plugin-body {
+  display: none;
+}
+
+.plugin-card.plugin-disabled .plugin-icon-btn {
+  border-color: var(--border);
+  color: var(--muted);
+  background: var(--bg);
+  text-decoration: line-through;
+}
+
+.plugin-card.plugin-disabled .plugin-icon-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  text-decoration: none;
 }
 
 .preset-row {

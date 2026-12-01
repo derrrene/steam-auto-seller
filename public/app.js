@@ -177,7 +177,12 @@ function renderTopAndSidebar() {
     : cur.code;
 
   if (steam.walletBalance !== null && steam.walletBalance !== undefined) {
-    walletBalEl.textContent = formatUsd(steam.walletBalance);
+    const pendText =
+      steam.walletPendingBalance > 0 ? ` (+${formatUsd(steam.walletPendingBalance)} pending)` : '';
+    walletBalEl.textContent = `${formatUsd(steam.walletBalance)}${pendText}`;
+    document.getElementById('topWalletBadge').title = `Steam Wallet for ${
+      steam.accountLabel || steam.personaName || steam.username || 'Active Account'
+    }${pendText}`;
   } else if (cfg.general.demoMode) {
     walletBalEl.textContent = `${formatUsd(24.5)} (Demo)`;
   } else {
@@ -286,8 +291,9 @@ function renderTopAndSidebar() {
   badge.textContent = String(pendingCount);
   badge.classList.toggle('hidden', pendingCount === 0);
 
-  // Plugin count
-  document.getElementById('navPluginCount').textContent = String(state.plugins.length);
+  // Plugin count (active / total)
+  const activePluginCount = state.plugins.filter((p) => (p.config || p.defaultConfig)?.enabled !== false).length;
+  document.getElementById('navPluginCount').textContent = `${activePluginCount}/${state.plugins.length}`;
 
   // Stats cards
   const scanSummary = state.lastScan?.summary;
@@ -519,27 +525,49 @@ function renderPlugins() {
         })
         .join('');
 
+      const isEnabled = cfg.enabled !== false;
+
       return `
-        <div class="plugin-card" data-plugin-card="${esc(p.id)}">
+        <div class="plugin-card ${isEnabled ? '' : 'plugin-disabled'}" data-plugin-card="${esc(p.id)}">
           <div class="plugin-header">
             <div class="plugin-title-row">
-              <span class="plugin-icon">${esc(p.icon)}</span>
+              <button
+                type="button"
+                class="plugin-icon-btn btn-toggle-plugin"
+                data-plugin="${esc(p.id)}"
+                title="${isEnabled ? `Click to disable & collapse ${esc(p.name)}` : `Click to enable & expand ${esc(p.name)}`}"
+              >${esc(p.icon)}</button>
               <div>
-                <h2 style="margin:0">${esc(p.name)} <span class="tag-badge">AppID ${p.appId}</span></h2>
-                <p class="muted">${esc(p.description)}</p>
+                <h2 style="margin:0">
+                  ${esc(p.name)}
+                  <span class="tag-badge">AppID ${p.appId}</span>
+                  ${isEnabled ? '' : '<span class="tag-badge" style="color:var(--amber)">Disabled</span>'}
+                </h2>
+                <p class="muted">${
+                  isEnabled
+                    ? esc(p.description)
+                    : `Disabled — click the ${esc(p.icon)} box or Enabled toggle to re-enable.`
+                }</p>
               </div>
             </div>
             <div class="btn-row">
               <label class="inline-check">
-                <input type="checkbox" data-top-key="enabled" ${cfg.enabled !== false ? 'checked' : ''} />
+                <input type="checkbox" class="chk-toggle-plugin" data-plugin="${esc(p.id)}" data-top-key="enabled" ${
+        isEnabled ? 'checked' : ''
+      } />
                 <strong>Enabled</strong>
               </label>
-              <button type="button" class="btn primary btn-sm btn-save-plugin" data-plugin="${esc(p.id)}">Save ${esc(
-        p.shortName
-      )} Rules</button>
+              ${
+                isEnabled
+                  ? `<button type="button" class="btn primary btn-sm btn-save-plugin" data-plugin="${esc(p.id)}">Save ${esc(
+                      p.shortName
+                    )} Rules</button>`
+                  : ''
+              }
             </div>
           </div>
 
+          <div class="plugin-body">
           ${presetsHtml ? `<div class="preset-row">${presetsHtml}</div>` : ''}
 
           <div class="plugin-fields-grid">
@@ -549,7 +577,7 @@ function renderPlugins() {
                 <option value="week_max" ${cfg.pricingStrategy === 'week_max' ? 'selected' : ''}>Max Price of Past N Days (Default)</option>
                 <option value="week_avg" ${cfg.pricingStrategy === 'week_avg' ? 'selected' : ''}>Volume-Weighted Avg (Past N Days)</option>
                 <option value="week_median" ${cfg.pricingStrategy === 'week_median' ? 'selected' : ''}>Median Price (Past N Days)</option>
-                <option value="lowest_undercut" ${cfg.pricingStrategy === 'lowest_undercut' ? 'selected' : ''}>Undercut Lowest Listing (-$0.01)</option>
+                <option value="lowest_undercut" ${cfg.pricingStrategy === 'lowest_undercut' ? 'selected' : ''}>Undercut Lowest Listing (-0.01)</option>
                 <option value="lowest_match" ${cfg.pricingStrategy === 'lowest_match' ? 'selected' : ''}>Match Lowest Listing</option>
               </select>
             </label>
@@ -587,10 +615,42 @@ function renderPlugins() {
           <div class="plugin-fields-grid">
             ${schemaFieldsHtml}
           </div>
+          </div>
         </div>
       `;
     })
     .join('');
+
+  async function togglePluginEnabled(pluginId, explicitState = null) {
+    try {
+      const body = typeof explicitState === 'boolean' ? { enabled: explicitState } : {};
+      const res = await api(`/api/plugins/${encodeURIComponent(pluginId)}/toggle`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      if (Array.isArray(res.plugins)) {
+        state.plugins = res.plugins;
+      }
+      if (state.config?.plugins && res.config) {
+        state.config.plugins[pluginId] = res.config;
+      }
+      renderTopAndSidebar();
+      renderPlugins();
+      toast(`${pluginId} ${res.enabled ? 'enabled' : 'disabled'} (saved).`, 'info');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  // Click on plugin icon box (CS2 / BNA / STM) to disable & collapse or enable & expand immediately
+  container.querySelectorAll('.btn-toggle-plugin').forEach((btn) => {
+    btn.addEventListener('click', () => togglePluginEnabled(btn.dataset.plugin));
+  });
+
+  // Enabled checkbox also saves & collapses immediately
+  container.querySelectorAll('.chk-toggle-plugin').forEach((chk) => {
+    chk.addEventListener('change', () => togglePluginEnabled(chk.dataset.plugin, chk.checked));
+  });
 
   // Bind preset buttons
   container.querySelectorAll('.preset-btn').forEach((btn) => {
@@ -2305,6 +2365,13 @@ function connectSse() {
   });
   es.addEventListener('configUpdated', (e) => {
     state.config = JSON.parse(e.data);
+    if (state.config?.plugins && Array.isArray(state.plugins)) {
+      for (const p of state.plugins) {
+        if (state.config.plugins[p.id]) {
+          p.config = state.config.plugins[p.id];
+        }
+      }
+    }
     renderTopAndSidebar();
     renderScanResults();
     renderInventoryExplorer();
