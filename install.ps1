@@ -24,6 +24,19 @@ function Install-SteamAutoSeller {
     Write-Host "   Steam Community Market Auto-Seller Installer     " -ForegroundColor White
     Write-Host "====================================================" -ForegroundColor Blue
 
+    # 0. Detect Windows version & capabilities (handles Windows 11, Windows 10, and legacy Windows)
+    $osVer = [System.Environment]::OSVersion.Version
+    $winLabel = if ($osVer.Major -gt 10 -or ($osVer.Major -eq 10 -and $osVer.Build -ge 22000)) {
+        "Windows 11 (Build $($osVer.Build))"
+    } elseif ($osVer.Major -eq 10) {
+        "Windows 10 (Build $($osVer.Build))"
+    } else {
+        "Legacy Windows ($($osVer.Major).$($osVer.Minor) Build $($osVer.Build))"
+    }
+    $isLegacyWin = ($osVer.Major -lt 10)
+    Write-Host "Detected OS : $winLabel" -ForegroundColor Gray
+    Write-Host "Scheduler   : Windows Task Scheduler (schtasks.exe)" -ForegroundColor Gray
+
     # 1. Use current folder if already inside the repo, otherwise download to $InstallDir
     $targetDir = $null
     $localPkg = Join-Path (Get-Location).Path 'package.json'
@@ -73,6 +86,16 @@ function Install-SteamAutoSeller {
 
             Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
             Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+
+            # Record installed commit SHA so the in-app updater works on non-Git ZIP installs too
+            try {
+                $commitInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$repoSlug/commits/main" -Headers @{ 'User-Agent' = 'steam-auto-seller' } -TimeoutSec 10
+                if ($commitInfo.sha) {
+                    $dataDirInit = Join-Path $targetDir 'data'
+                    if (-not (Test-Path $dataDirInit)) { New-Item -ItemType Directory -Path $dataDirInit -Force | Out-Null }
+                    Set-Content -LiteralPath (Join-Path $dataDirInit '.installed-commit') -Value ($commitInfo.sha.Substring(0, 7)) -NoNewline
+                }
+            } catch {}
         }
     }
 
@@ -106,11 +129,12 @@ function Install-SteamAutoSeller {
     Refresh-SessionPath
 
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-        Write-Host "Node.js not found. Installing Node.js LTS via winget..." -ForegroundColor Yellow
-        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            Write-Host "ERROR: winget is not available. Install Node.js LTS from https://nodejs.org/ and run this again." -ForegroundColor Red
+        if ($isLegacyWin -or (-not (Get-Command winget -ErrorAction SilentlyContinue))) {
+            Write-Host "ERROR: Node.js 18+ is required (winget is unavailable on this Windows version)." -ForegroundColor Red
+            Write-Host "Download and install Node.js LTS from https://nodejs.org/ and run this installer again." -ForegroundColor Yellow
             return
         }
+        Write-Host "Node.js not found. Installing Node.js LTS via winget..." -ForegroundColor Yellow
         winget install --id OpenJS.NodeJS.LTS -e --accept-package-agreements --accept-source-agreements
         Refresh-SessionPath
 

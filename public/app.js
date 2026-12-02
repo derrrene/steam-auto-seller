@@ -1213,12 +1213,17 @@ function updateTimedSellPreviewText() {
 }
 
 function renderTimedSells() {
-  // Update OS auto-start checkbox label for Windows vs Linux
+  // Update OS auto-start checkbox label for Windows vs Linux (showing exact detected scheduler)
   const osLabel = document.getElementById('timedJobOsTaskLabel');
   if (osLabel) {
-    osLabel.textContent = state.timedSells?.isLinux
-      ? 'Register Linux systemd/cron auto-start task (turns server on even when app is closed)'
-      : 'Register Windows Task Scheduler job (turns server on even when app is closed)';
+    const pInfo = state.timedSells?.platformInfo || state.update?.platform || null;
+    if (pInfo?.schedulerLabel) {
+      osLabel.textContent = `Register ${pInfo.schedulerLabel} job (${pInfo.osName} — turns server on even when app is closed)`;
+    } else {
+      osLabel.textContent = state.timedSells?.isLinux
+        ? 'Register Linux systemd/cron auto-start task (turns server on even when app is closed)'
+        : 'Register Windows Task Scheduler job (turns server on even when app is closed)';
+    }
   }
 
   // Sync Account & Plugin dropdowns in the Timed Sell form
@@ -1430,6 +1435,11 @@ function renderUpdateStatus() {
   const restartBtn = document.getElementById('btnRestartAfterUpdate');
 
   verEl.textContent = u.localCommit ? `v${u.localVersion} (${u.localCommit})` : `v${u.localVersion}`;
+  if (u.platform?.osName) {
+    verEl.title = `${u.platform.osName} · ${u.platform.schedulerLabel || ''}${
+      u.updateMethod === 'archive' ? ' (ZIP/Archive updater)' : ''
+    }`;
+  }
 
   if (u.checking) {
     checkBtn.disabled = true;
@@ -1468,8 +1478,9 @@ function renderUpdateStatus() {
       titleEl.textContent = `${prefix} (${u.remoteCommit || `v${u.remoteVersion}`})`;
       const commitSummary = u.latestCommitMessage ? `Latest: "${u.latestCommitMessage}"` : '';
       const errNote = u.steamErrorContext ? `Triggered by ${u.steamErrorContext}. ` : '';
-      descEl.textContent = `${errNote}${commitSummary}`.trim();
-      applyBtn.classList.toggle('hidden', !u.isGitRepo);
+      const osTag = u.platform?.osName ? ` (${u.platform.osName})` : '';
+      descEl.textContent = `${errNote}${commitSummary}${osTag}`.trim();
+      applyBtn.classList.remove('hidden');
       applyBtn.disabled = Boolean(u.applying);
       applyBtn.textContent = u.applying ? 'Installing...' : 'Install Update';
       restartBtn.classList.add('hidden');

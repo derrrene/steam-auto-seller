@@ -38,6 +38,12 @@ import {
 } from '../src/services/timedSellManager.js';
 import { logger } from '../src/services/logger.js';
 import { isAllowedLocalHost, isAllowedLocalOrigin, verifyCsrfToken } from '../src/utils/security.js';
+import {
+  classifyWindowsRelease,
+  isProtectedUserPath,
+  parseOsRelease,
+  selectTaskSchedulerBackend,
+} from '../src/utils/platform.js';
 import { evaluateUpdateState, isSteamInterfaceError } from '../src/services/updater.js';
 import cs2Plugin from '../plugins/cs2/index.js';
 import steamItemsPlugin from '../plugins/steam-items/index.js';
@@ -204,6 +210,43 @@ test('Updater comparison detects commit and version differences', () => {
     evaluateUpdateState({ localCommit: null, remoteCommit: 'def5678', localVersion: '1.0.0', remoteVersion: '1.1.0' }),
     { updateAvailable: true, upToDate: false }
   );
+  // Legacy non-Git ZIP install with same version string still detects newer GitHub commits
+  assert.deepEqual(
+    evaluateUpdateState({
+      localCommit: null,
+      remoteCommit: 'def5678',
+      localVersion: '1.0.0',
+      remoteVersion: '1.0.0',
+      isLegacyNoCommit: true,
+    }),
+    { updateAvailable: true, upToDate: false }
+  );
+});
+
+test('Platform detector parses Linux os-release, classifies Windows versions, and selects scheduler/protected paths', () => {
+  const ubuntu = parseOsRelease('NAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\n');
+  assert.equal(ubuntu.ID, 'ubuntu');
+  assert.equal(ubuntu.VERSION_ID, '24.04');
+  assert.equal(ubuntu.PRETTY_NAME, 'Ubuntu 24.04.1 LTS');
+
+  assert.equal(classifyWindowsRelease('10.0.26100').osName, 'Windows 11');
+  assert.equal(classifyWindowsRelease('10.0.26100').isLegacy, false);
+  assert.equal(classifyWindowsRelease('10.0.19045').osName, 'Windows 10');
+  assert.equal(classifyWindowsRelease('6.3.9600').osName, 'Windows 8.1');
+  assert.equal(classifyWindowsRelease('6.3.9600').isLegacy, true);
+  assert.equal(classifyWindowsRelease('6.1.7601').osName, 'Windows 7');
+
+  assert.equal(selectTaskSchedulerBackend({ platform: 'win32', hasSchtasks: true }), 'windows_schtasks');
+  assert.equal(selectTaskSchedulerBackend({ platform: 'linux', hasSystemdUser: true, hasCrontab: true }), 'linux_systemd');
+  assert.equal(selectTaskSchedulerBackend({ platform: 'linux', hasSystemdUser: false, hasCrontab: true }), 'linux_cron');
+  assert.equal(selectTaskSchedulerBackend({ platform: 'linux', hasSystemdUser: false, hasCrontab: false }), 'in_app_only');
+
+  assert.equal(isProtectedUserPath('data/secrets.json'), true);
+  assert.equal(isProtectedUserPath('data/config.json'), true);
+  assert.equal(isProtectedUserPath('logs/server.log'), true);
+  assert.equal(isProtectedUserPath('node_modules/express/index.js'), true);
+  assert.equal(isProtectedUserPath('src/server.js'), false);
+  assert.equal(isProtectedUserPath('public/app.js'), false);
 });
 
 test('isSteamInterfaceError ignores local setup errors but flags Steam API errors', () => {

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { detectPlatformInfo } from '../utils/platform.js';
 import { logger } from './logger.js';
 
 const execFileAsync = promisify(execFile);
@@ -199,6 +200,12 @@ export class TimedSellManager extends EventEmitter {
     this.ticker = null;
     this.lastTriggeredMinuteByJob = new Map();
     this.taskSyncStatus = new Map(); // jobId -> { synced, taskName, warmupTime, error }
+    this.platformInfo = null;
+    detectPlatformInfo()
+      .then((info) => {
+        this.platformInfo = info;
+      })
+      .catch(() => {});
   }
 
   getState() {
@@ -217,6 +224,7 @@ export class TimedSellManager extends EventEmitter {
       platform: process.platform,
       isWindows: process.platform === 'win32',
       isLinux: process.platform === 'linux',
+      platformInfo: this.platformInfo,
       jobs,
       activeRun: this.activeRun ? { ...this.activeRun } : null,
     };

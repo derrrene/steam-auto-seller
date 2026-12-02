@@ -35,7 +35,6 @@ async function bootstrap() {
   const steamClient = new SteamClientService(configStore);
   const pricingEngine = new PricingEngine(steamClient, configStore);
   const confirmationManager = new ConfirmationManager(steamClient, configStore);
-  const updater = new UpdaterService();
   const autoSeller = new AutoSellerService({
     steamClient,
     pricingEngine,
@@ -59,6 +58,12 @@ async function bootstrap() {
     autoSeller,
     confirmationManager,
     onAutoShutdown: (job) => performCleanShutdown(`Timed sell job "${job.name}" completed`),
+  });
+
+  const updater = new UpdaterService({
+    onPostUpdate: async () => {
+      await timedSellManager.syncAllWindowsTasks();
+    },
   });
 
   // Only check for updates automatically when a Steam interface error occurs (not on startup/schedule)
