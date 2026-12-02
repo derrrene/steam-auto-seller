@@ -127,6 +127,18 @@
         </div>
       </div>
 
+      <!-- Global Steam Guard Code Prompt Banner (visible from any tab when Steam requests a 2FA code) -->
+      <div id="globalGuardBanner" class="update-banner error-triggered hidden">
+        <div class="update-banner-text">
+          <strong>Steam Guard Code Required</strong>
+          <span id="globalGuardHint" class="muted">Enter the 5-character code from your Steam Mobile Authenticator:</span>
+        </div>
+        <div class="btn-row">
+          <input type="text" id="globalGuardInput" placeholder="e.g. X7K9P" maxlength="10" style="width:130px; padding:5px 8px" />
+          <button id="btnGlobalGuardSubmit" class="btn primary btn-sm">Submit Code</button>
+        </div>
+      </div>
+
       <!-- Toast container -->
       <div id="toastContainer" class="toast-container"></div>
 

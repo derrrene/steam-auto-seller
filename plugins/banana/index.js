@@ -12,7 +12,7 @@ const RARITY_COLOR_MAP = Object.fromEntries(RARITY_OPTIONS.map((r) => [r.value, 
 
 function detectBananaRarity(rawItem) {
   const tagRarity = getSteamTag(rawItem, 'Rarity') || getSteamTag(rawItem, 'rarity');
-  if (tagRarity) return tagRarity;
+  if (tagRarity && tagRarity.toLowerCase() !== 'banana') return tagRarity;
 
   const text = [
     rawItem.type || '',
@@ -126,6 +126,7 @@ const bananaPlugin = {
     const name = rawItem.name || rawItem.market_hash_name || 'Banana';
     const marketHashName = rawItem.market_hash_name || name;
     const rarity = detectBananaRarity(rawItem);
+    const amount = Math.max(1, Number.parseInt(rawItem.amount, 10) || 1);
 
     return {
       assetId: String(rawItem.assetid || rawItem.id),
@@ -133,17 +134,18 @@ const bananaPlugin = {
       instanceId: String(rawItem.instanceid || '0'),
       appId: 2923300,
       contextId: 2,
+      amount,
       name,
       marketHashName,
       marketable: rawItem.marketable !== 0 && rawItem.marketable !== false,
       iconUrl: rawItem.icon_url
         ? rawItem.icon_url.startsWith('http')
           ? rawItem.icon_url
-          : `https://community.cloudflare.steamstatic.com/economy/image/${rawItem.icon_url}/128fx128f`
+          : `https://community.steamstatic.com/economy/image/${rawItem.icon_url}/128fx128f`
         : '',
       rarity,
       rarityColor: RARITY_COLOR_MAP[rarity] || '#facc15',
-      badges: ['Banana', rarity],
+      badges: [rarity],
       demoPriceHint: rawItem._demoPriceHint || null,
     };
   },
@@ -151,43 +153,56 @@ const bananaPlugin = {
   matchesCriteria(item, pluginConfig, context = {}) {
     const c = pluginConfig.criteria || {};
     if (!item.marketable) {
-      return { matched: false, reasons: ['Not marketable on Steam'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Not marketable on Steam'] };
     }
 
     const lowerName = item.marketHashName.toLowerCase();
     const excludes = parseKeywordList(c.nameExcludes);
     const hitExclude = excludes.find((kw) => lowerName.includes(kw));
     if (hitExclude) {
-      return { matched: false, reasons: [`Protected by keyword "${hitExclude}"`] };
+      return { matched: false, sellableAmount: 0, reasons: [`Protected by keyword "${hitExclude}"`] };
     }
 
     const includes = parseKeywordList(c.nameIncludes);
     if (includes.length > 0 && !includes.some((kw) => lowerName.includes(kw))) {
-      return { matched: false, reasons: ['Name did not match required keywords'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Name did not match required keywords'] };
     }
 
     const targetRarities = Array.isArray(c.rarities) ? c.rarities : [];
     if (targetRarities.length > 0 && !targetRarities.includes(item.rarity)) {
-      return { matched: false, reasons: [`Rarity "${item.rarity}" not selected`] };
+      return { matched: false, sellableAmount: 0, reasons: [`Rarity "${item.rarity}" not selected`] };
     }
 
-    const totalCopies = context.totalCopies ?? 1;
-    const copyIndex = context.copyIndexFromZero ?? 0;
+    const stackAmount = Math.max(1, Number(context.stackAmount ?? item.amount ?? 1));
+    const totalCopies = Math.max(stackAmount, Number(context.totalCopies ?? stackAmount));
+    const seenBefore = Number(context.seenUnitsBefore ?? context.copyIndexFromZero ?? 0);
     const keepAtLeast = Math.max(Number(pluginConfig.keepAtLeast || 0), c.onlyDuplicates ? 1 : 0);
 
     if (c.onlyDuplicates && totalCopies < 2) {
-      return { matched: false, reasons: ['Only 1 copy owned (duplicates-only enabled)'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Only 1 copy owned (duplicates-only enabled)'] };
     }
 
-    if (keepAtLeast > 0 && copyIndex < keepAtLeast) {
-      return { matched: false, reasons: [`Keeping copy #${copyIndex + 1} of ${totalCopies} (keep ${keepAtLeast})`] };
+    const keepInThisStack = Math.max(0, keepAtLeast - seenBefore);
+    const sellableAmount = Math.max(0, stackAmount - keepInThisStack);
+
+    if (sellableAmount <= 0) {
+      return {
+        matched: false,
+        sellableAmount: 0,
+        reasons: [`Keeping copy #${seenBefore + 1} of ${totalCopies.toLocaleString()} (keep ${keepAtLeast})`],
+      };
     }
 
     return {
       matched: true,
+      sellableAmount,
       reasons: [
         `Rarity: ${item.rarity}`,
-        totalCopies > 1 ? `Duplicate #${copyIndex + 1} of ${totalCopies}` : 'Matched rules',
+        stackAmount > 1
+          ? `Sell ${sellableAmount.toLocaleString()} of ${stackAmount.toLocaleString()} in stack (total owned: ${totalCopies.toLocaleString()})`
+          : totalCopies > 1
+          ? `Duplicate #${seenBefore + 1} of ${totalCopies.toLocaleString()}`
+          : 'Matched rules',
       ],
     };
   },

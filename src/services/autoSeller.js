@@ -21,6 +21,7 @@ export class AutoSellerService extends EventEmitter {
     this.stopPriceFetchRequested = false;
     this.lastScanResult = null;
     this.lastFullInventory = null;
+    this._inventoryLoadPromise = null;
     this.scheduleTimer = null;
     this.nextScheduledRunAt = null;
   }
@@ -102,6 +103,25 @@ export class AutoSellerService extends EventEmitter {
       throw new Error('Not connected to Steam. Connect your Steam account first or turn on Demo Inventory.');
     }
 
+    // Share in-flight default inventory load so simultaneous UI/boot triggers don't hit Steam duplicate-request errors
+    if (!requestedPluginIds && this._inventoryLoadPromise) {
+      return this._inventoryLoadPromise;
+    }
+
+    const promise = this._doLoadFullInventory(requestedPluginIds);
+    if (!requestedPluginIds) {
+      this._inventoryLoadPromise = promise;
+      promise.finally(() => {
+        if (this._inventoryLoadPromise === promise) {
+          this._inventoryLoadPromise = null;
+        }
+      });
+    }
+    return promise;
+  }
+
+  async _doLoadFullInventory(requestedPluginIds = null) {
+    const config = this.configStore.getConfig();
     const allPlugins = this.pluginManager.getAll();
     const enabledPlugins = allPlugins.filter((p) => config.plugins[p.id]?.enabled !== false);
     const targetPlugins = allPlugins.filter((p) => {
@@ -140,21 +160,29 @@ export class AutoSellerService extends EventEmitter {
       const parsedItems = rawItems.map((raw) => plugin.parseItem(raw));
       const copyTotals = new Map();
       for (const item of parsedItems) {
-        copyTotals.set(item.marketHashName, (copyTotals.get(item.marketHashName) || 0) + 1);
+        const amt = Math.max(1, Number(item.amount || 1));
+        copyTotals.set(item.marketHashName, (copyTotals.get(item.marketHashName) || 0) + amt);
       }
-      const copySeen = new Map();
+      const unitsSeen = new Map();
       const lookbackDays = pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7;
       const strategy = pluginConfig.pricingStrategy || config.pricing.defaultStrategy || 'week_max';
 
       for (const item of parsedItems) {
-        const idx = copySeen.get(item.marketHashName) || 0;
-        copySeen.set(item.marketHashName, idx + 1);
-        const totalCopies = copyTotals.get(item.marketHashName) || 1;
+        const amt = Math.max(1, Number(item.amount || 1));
+        const seenBefore = unitsSeen.get(item.marketHashName) || 0;
+        unitsSeen.set(item.marketHashName, seenBefore + amt);
+        const totalCopies = copyTotals.get(item.marketHashName) || amt;
 
         const evalResult = plugin.matchesCriteria(item, pluginConfig, {
-          copyIndexFromZero: idx,
+          copyIndexFromZero: seenBefore,
+          seenUnitsBefore: seenBefore,
+          stackAmount: amt,
           totalCopies,
         });
+
+        const sellableAmount = evalResult.matched
+          ? Math.min(amt, Math.max(1, Number(evalResult.sellableAmount ?? amt)))
+          : 0;
 
         const cached = this.pricingEngine.getCachedSummary(plugin.appId, item.marketHashName, lookbackDays);
 
@@ -174,12 +202,14 @@ export class AutoSellerService extends EventEmitter {
 
         items.push({
           ...item,
+          amount: amt,
+          sellableAmount,
           pluginId: plugin.id,
           gameName: plugin.name,
           gameShortName: plugin.shortName || plugin.name,
           gameIcon: plugin.icon || 'APP',
           publisherFeeRate: plugin.publisherFeeRate ?? 0.10,
-          copyIndex: idx + 1,
+          copyIndex: seenBefore + 1,
           totalCopies,
           ruleMatched: Boolean(evalResult.matched),
           ruleReasons: evalResult.reasons || [],
@@ -189,10 +219,28 @@ export class AutoSellerService extends EventEmitter {
       }
     }
 
+    // If Steam transiently failed for every plugin, keep the previously loaded items instead of wiping the view to 0
+    if (
+      items.length === 0 &&
+      errors.length > 0 &&
+      this.lastFullInventory &&
+      this.lastFullInventory.demoMode === config.general.demoMode &&
+      this.lastFullInventory.items.length > 0
+    ) {
+      this.lastFullInventory = {
+        ...this.lastFullInventory,
+        errors,
+      };
+      return this.lastFullInventory;
+    }
+
     const uniqueKeys = new Set(items.map((i) => `${i.appId}:${i.marketHashName}`));
     const pricedUnique = new Set(
       items.filter((i) => i.pricing || i.marketSummary).map((i) => `${i.appId}:${i.marketHashName}`)
     );
+    const totalUnits = items.reduce((sum, i) => sum + (i.amount || 1), 0);
+    const marketableUnits = items.filter((i) => i.marketable).reduce((sum, i) => sum + (i.amount || 1), 0);
+    const matchedUnits = items.reduce((sum, i) => sum + (i.sellableAmount || 0), 0);
 
     this.lastFullInventory = {
       loadedAt: new Date().toISOString(),
@@ -200,17 +248,18 @@ export class AutoSellerService extends EventEmitter {
       items,
       errors,
       summary: {
-        totalItems: items.length,
+        totalItems: totalUnits,
+        totalSlots: items.length,
         uniqueItems: uniqueKeys.size,
-        marketableCount: items.filter((i) => i.marketable).length,
+        marketableCount: marketableUnits,
         pricedUniqueCount: pricedUnique.size,
-        matchedRuleCount: items.filter((i) => i.ruleMatched).length,
+        matchedRuleCount: matchedUnits,
       },
     };
 
     logger.success(
       'scanner',
-      `Loaded ${items.length} inventory item(s) (${uniqueKeys.size} unique) across ${targetPlugins.length} game(s).`
+      `Loaded ${totalUnits.toLocaleString()} item(s) across ${items.length} stack(s) (${uniqueKeys.size} unique) in ${targetPlugins.length} game(s).`
     );
     return this.lastFullInventory;
   }
@@ -402,32 +451,42 @@ export class AutoSellerService extends EventEmitter {
           continue;
         }
 
-        // Parse items & compute duplicate counts per marketHashName
+        // Parse items & compute total stack-aware duplicate counts per marketHashName
         const parsedItems = rawItems.map((raw) => plugin.parseItem(raw));
         const copyTotals = new Map();
         for (const item of parsedItems) {
-          copyTotals.set(item.marketHashName, (copyTotals.get(item.marketHashName) || 0) + 1);
+          const amt = Math.max(1, Number(item.amount || 1));
+          copyTotals.set(item.marketHashName, (copyTotals.get(item.marketHashName) || 0) + amt);
         }
-        const copySeen = new Map();
+        const unitsSeen = new Map();
 
         const candidates = [];
         for (const item of parsedItems) {
-          const idx = copySeen.get(item.marketHashName) || 0;
-          copySeen.set(item.marketHashName, idx + 1);
-          const totalCopies = copyTotals.get(item.marketHashName) || 1;
+          const amt = Math.max(1, Number(item.amount || 1));
+          const seenBefore = unitsSeen.get(item.marketHashName) || 0;
+          unitsSeen.set(item.marketHashName, seenBefore + amt);
+          const totalCopies = copyTotals.get(item.marketHashName) || amt;
 
           const evalResult = plugin.matchesCriteria(item, pluginConfig, {
-            copyIndexFromZero: idx,
+            copyIndexFromZero: seenBefore,
+            seenUnitsBefore: seenBefore,
+            stackAmount: amt,
             totalCopies,
           });
 
+          const sellableAmount = evalResult.matched
+            ? Math.min(amt, Math.max(1, Number(evalResult.sellableAmount ?? amt)))
+            : 0;
+
           const baseRecord = {
             ...item,
+            amount: amt,
+            sellableAmount,
             pluginId: plugin.id,
             gameName: plugin.name,
             gameShortName: plugin.shortName || plugin.name,
             gameIcon: plugin.icon || 'APP',
-            copyIndex: idx + 1,
+            copyIndex: seenBefore + 1,
             totalCopies,
             reasons: evalResult.reasons || [],
           };
@@ -515,12 +574,42 @@ export class AutoSellerService extends EventEmitter {
         }
       }
 
+      const curInfo = getCurrencyInfo(config.general.currency || 1);
+      const matchedUnits = matched.reduce(
+        (sum, item) => sum + Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)),
+        0
+      );
+      const skippedUnits = skipped.reduce(
+        (sum, item) => sum + Math.max(1, Number(item.amount ?? 1)),
+        0
+      );
       const totalBuyerUsd = Number(
-        matched.reduce((sum, item) => sum + (item.pricing?.buyerPaysUsd || 0), 0).toFixed(2)
+        matched
+          .reduce(
+            (sum, item) =>
+              sum +
+              (item.pricing?.buyerPaysUsd || 0) * Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)),
+            0
+          )
+          .toFixed(2)
       );
       const totalSellerUsd = Number(
-        matched.reduce((sum, item) => sum + (item.pricing?.sellerReceivesUsd || 0), 0).toFixed(2)
+        matched
+          .reduce(
+            (sum, item) =>
+              sum +
+              (item.pricing?.sellerReceivesUsd || 0) *
+                Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)),
+            0
+          )
+          .toFixed(2)
       );
+      const autoConfirmUnits = matched
+        .filter((m) => m.confirmationPlan.mode === 'auto_confirm')
+        .reduce((sum, item) => sum + Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)), 0);
+      const heldUnits = matched
+        .filter((m) => m.confirmationPlan.mode === 'hold_for_review')
+        .reduce((sum, item) => sum + Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)), 0);
 
       this.lastScanResult = {
         scannedAt: new Date().toISOString(),
@@ -530,10 +619,12 @@ export class AutoSellerService extends EventEmitter {
         skipped,
         errors,
         summary: {
-          matchedCount: matched.length,
-          skippedCount: skipped.length,
-          autoConfirmCount: matched.filter((m) => m.confirmationPlan.mode === 'auto_confirm').length,
-          heldCount: matched.filter((m) => m.confirmationPlan.mode === 'hold_for_review').length,
+          matchedCount: matchedUnits,
+          matchedStacks: matched.length,
+          skippedCount: skippedUnits,
+          skippedStacks: skipped.length,
+          autoConfirmCount: autoConfirmUnits,
+          heldCount: heldUnits,
           totalBuyerUsd,
           totalSellerUsd,
         },
@@ -541,9 +632,10 @@ export class AutoSellerService extends EventEmitter {
 
       logger.success(
         'scanner',
-        `Scan complete: ${matched.length} matched ($${totalSellerUsd.toFixed(
-          2
-        )} net), ${skipped.length} skipped.`
+        `Scan complete: ${matchedUnits.toLocaleString()} item(s) across ${matched.length} stack(s) matched (${formatCurrencyAmount(
+          totalSellerUsd,
+          curInfo
+        )} net), ${skippedUnits.toLocaleString()} skipped.`
       );
 
       this.emit('scanComplete', this.lastScanResult);
@@ -578,32 +670,43 @@ export class AutoSellerService extends EventEmitter {
       throw new Error('Cannot run Live Selling while disconnected from Steam.');
     }
 
-    const batch = items.slice(0, maxPerRun);
     this.isSelling = true;
     this.stopRequested = false;
     this.emit('status', this.getStatus());
 
     const results = [];
+    let remainingUnits = maxPerRun;
+    let totalUnitsProcessed = 0;
+
     logger.info(
       'seller',
-      `Starting ${dryRun ? 'DRY-RUN simulation' : demoMode ? 'DEMO sell' : 'LIVE Steam Market sell'} for ${
-        batch.length
-      } item(s)...`
+      `Starting ${dryRun ? 'DRY-RUN simulation' : demoMode ? 'DEMO sell' : 'LIVE Steam Market sell'} (up to ${maxPerRun.toLocaleString()} unit(s) across ${
+        items.length
+      } stack(s))...`
     );
 
     try {
-      for (let i = 0; i < batch.length; i++) {
+      for (let i = 0; i < items.length && remainingUnits > 0; i++) {
         if (this.stopRequested) {
-          logger.warn('seller', `Stopped batch early after ${i} item(s).`);
+          logger.warn('seller', `Stopped batch early after ${totalUnitsProcessed} unit(s).`);
           break;
         }
 
-        const item = batch[i];
+        const item = items[i];
         const pricing = item.pricing;
         if (!pricing || !pricing.sellerReceivesCents) {
           results.push({ assetId: item.assetId, name: item.marketHashName, status: 'error', error: 'Missing pricing' });
           continue;
         }
+
+        const sellQty = Math.min(
+          Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)),
+          remainingUnits
+        );
+        const totalBuyerUsd = Number((pricing.buyerPaysUsd * sellQty).toFixed(2));
+        const totalSellerUsd = Number((pricing.sellerReceivesUsd * sellQty).toFixed(2));
+        const totalSellerCents = pricing.sellerReceivesCents * sellQty;
+        const qtySuffix = sellQty > 1 ? ` (x${sellQty.toLocaleString()})` : '';
 
         if (dryRun) {
           const rec = this.configStore.recordListing({
@@ -612,29 +715,32 @@ export class AutoSellerService extends EventEmitter {
             pluginId: item.pluginId,
             gameName: item.gameName,
             assetId: item.assetId,
-            marketHashName: item.marketHashName,
+            amount: sellQty,
+            marketHashName: `${item.marketHashName}${qtySuffix}`,
             strategy: pricing.strategy,
             basisLabel: pricing.basisLabel,
-            buyerPaysUsd: pricing.buyerPaysUsd,
-            sellerReceivesUsd: pricing.sellerReceivesUsd,
+            buyerPaysUsd: totalBuyerUsd,
+            sellerReceivesUsd: totalSellerUsd,
             confirmationPlan: item.confirmationPlan?.mode,
             status: 'simulated',
           });
           results.push(rec);
+          remainingUnits -= sellQty;
+          totalUnitsProcessed += sellQty;
           logger.info(
             'seller',
-            `[DRY-RUN] Would list "${item.marketHashName}" for $${pricing.buyerPaysUsd.toFixed(
+            `[DRY-RUN] Would list "${item.marketHashName}"${qtySuffix} for ${totalBuyerUsd.toFixed(
               2
-            )} (you receive $${pricing.sellerReceivesUsd.toFixed(2)}) — ${item.confirmationPlan?.label}`
+            )} (you receive ${totalSellerUsd.toFixed(2)}) — ${item.confirmationPlan?.label}`
           );
           continue;
         }
 
         if (demoMode) {
           const confOutcome = this.confirmationManager.addDemoConfirmation({
-            itemName: item.marketHashName,
-            buyerPaysUsd: pricing.buyerPaysUsd,
-            sellerReceivesUsd: pricing.sellerReceivesUsd,
+            itemName: `${item.marketHashName}${qtySuffix}`,
+            buyerPaysUsd: totalBuyerUsd,
+            sellerReceivesUsd: totalSellerUsd,
             gameName: item.gameName,
           });
           const rec = this.configStore.recordListing({
@@ -643,33 +749,36 @@ export class AutoSellerService extends EventEmitter {
             pluginId: item.pluginId,
             gameName: item.gameName,
             assetId: item.assetId,
-            marketHashName: item.marketHashName,
+            amount: sellQty,
+            marketHashName: `${item.marketHashName}${qtySuffix}`,
             strategy: pricing.strategy,
             basisLabel: pricing.basisLabel,
-            buyerPaysUsd: pricing.buyerPaysUsd,
-            sellerReceivesUsd: pricing.sellerReceivesUsd,
+            buyerPaysUsd: totalBuyerUsd,
+            sellerReceivesUsd: totalSellerUsd,
             status: confOutcome.action === 'auto_confirmed' ? 'listed' : 'pending_confirmation',
           });
           results.push(rec);
+          remainingUnits -= sellQty;
+          totalUnitsProcessed += sellQty;
           await sleep(250);
           continue;
         }
 
-        // LIVE Steam Market listing
+        // LIVE Steam Market listing (passes stack amount & total seller cents for commodities)
         try {
           const sellRes = await this.steamClient.sellMarketItem({
             appId: item.appId,
             contextId: item.contextId,
             assetId: item.assetId,
-            amount: 1,
-            sellerReceivesCents: pricing.sellerReceivesCents,
+            amount: sellQty,
+            sellerReceivesCents: totalSellerCents,
           });
 
           this.confirmationManager.registerExpectedListing({
             marketHashName: item.marketHashName,
             assetId: item.assetId,
-            buyerPaysUsd: pricing.buyerPaysUsd,
-            sellerReceivesUsd: pricing.sellerReceivesUsd,
+            buyerPaysUsd: totalBuyerUsd,
+            sellerReceivesUsd: totalSellerUsd,
             gameName: item.gameName,
           });
 
@@ -680,20 +789,23 @@ export class AutoSellerService extends EventEmitter {
             pluginId: item.pluginId,
             gameName: item.gameName,
             assetId: item.assetId,
-            marketHashName: item.marketHashName,
+            amount: sellQty,
+            marketHashName: `${item.marketHashName}${qtySuffix}`,
             strategy: pricing.strategy,
             basisLabel: pricing.basisLabel,
-            buyerPaysUsd: pricing.buyerPaysUsd,
-            sellerReceivesUsd: pricing.sellerReceivesUsd,
+            buyerPaysUsd: totalBuyerUsd,
+            sellerReceivesUsd: totalSellerUsd,
             requiresConfirmation: sellRes.requiresConfirmation,
             status,
           });
           results.push(rec);
+          remainingUnits -= sellQty;
+          totalUnitsProcessed += sellQty;
           logger.success(
             'seller',
-            `Listed "${item.marketHashName}" for $${pricing.buyerPaysUsd.toFixed(
+            `Listed "${item.marketHashName}"${qtySuffix} for ${totalBuyerUsd.toFixed(
               2
-            )} (net $${pricing.sellerReceivesUsd.toFixed(2)})${
+            )} (net ${totalSellerUsd.toFixed(2)})${
               sellRes.requiresConfirmation ? ' — awaiting mobile confirmation' : ''
             }`
           );
@@ -704,22 +816,22 @@ export class AutoSellerService extends EventEmitter {
             pluginId: item.pluginId,
             gameName: item.gameName,
             assetId: item.assetId,
-            marketHashName: item.marketHashName,
-            buyerPaysUsd: pricing.buyerPaysUsd,
-            sellerReceivesUsd: pricing.sellerReceivesUsd,
+            amount: sellQty,
+            marketHashName: `${item.marketHashName}${qtySuffix}`,
+            buyerPaysUsd: totalBuyerUsd,
+            sellerReceivesUsd: totalSellerUsd,
             status: 'error',
             error: err.message,
           });
           results.push(rec);
-          logger.error('seller', `Failed to list "${item.marketHashName}": ${err.message}`);
+          logger.error('seller', `Failed to list "${item.marketHashName}"${qtySuffix}: ${err.message}`);
         }
 
-        if (i < batch.length - 1 && !this.stopRequested) {
+        if (i < items.length - 1 && remainingUnits > 0 && !this.stopRequested) {
           await sleep(delayMs);
         }
       }
 
-      // Immediately trigger a confirmation check pass if we listed live items
       if (!dryRun && !demoMode && results.some((r) => r.status === 'pending_confirmation')) {
         logger.info('confirm', 'Triggering confirmation check for newly submitted listings...');
         await sleep(1500);
@@ -729,7 +841,8 @@ export class AutoSellerService extends EventEmitter {
       return {
         dryRun,
         demoMode,
-        processedCount: results.length,
+        processedCount: totalUnitsProcessed,
+        listingsSubmitted: results.length,
         results,
       };
     } finally {

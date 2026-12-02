@@ -586,6 +586,10 @@ class ConfigStore {
     if (!acc) {
       throw new Error(`Account "${accountId}" not found.`);
     }
+
+    const prevUsername = String(acc.username || '').trim().toLowerCase();
+    const prevPassword = String(acc.password || '');
+
     const allowed = [
       'label',
       'username',
@@ -602,6 +606,28 @@ class ConfigStore {
         acc[key] = String(patch[key]);
       }
     }
+
+    const nextUsername = String(acc.username || '').trim().toLowerCase();
+    const nextPassword = String(acc.password || '');
+    const usernameChanged = patch.username !== undefined && nextUsername !== prevUsername;
+    const passwordChanged =
+      patch.password !== undefined &&
+      patch.password !== '••••••••' &&
+      nextPassword !== '' &&
+      nextPassword !== prevPassword;
+
+    // Never reuse an old account's refreshToken / steamId after changing username or password!
+    if ((usernameChanged || passwordChanged) && patch.refreshToken === undefined) {
+      acc.refreshToken = '';
+      if (usernameChanged && patch.steamId === undefined) {
+        acc.steamId = '';
+      }
+      logger.info(
+        'account',
+        `Cleared cached Steam session token for "${acc.label || acc.username}" because login credentials changed.`
+      );
+    }
+
     if (!acc.label && acc.username) {
       acc.label = acc.username;
     }

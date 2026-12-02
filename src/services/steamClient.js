@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import SteamUser from 'steam-user';
 import SteamCommunity from 'steamcommunity';
 import SteamTotp from 'steam-totp';
+import { EAuthSessionGuardType, EAuthTokenPlatformType, LoginSession } from 'steam-session';
 import {
   formatCurrencyAmount,
   getCurrencyByCountry,
@@ -33,6 +34,10 @@ export class SteamClientService extends EventEmitter {
     this.timeOffset = 0;
     this._pendingGuardCallback = null;
     this._pendingGuardDomain = null;
+    this._awaitingDeviceConfirm = false;
+    this._activeLoginSession = null;
+    this._inventoryCache = new Map();
+    this._inventoryInFlight = new Map();
   }
 
   isLoggedIn() {
@@ -62,7 +67,8 @@ export class SteamClientService extends EventEmitter {
           ? formatCurrencyAmount(this.walletPendingBalance, activeCurrency)
           : null,
       walletUpdatedAt: this.walletUpdatedAt,
-      awaitingGuardCode: Boolean(this._pendingGuardCallback),
+      awaitingGuardCode: Boolean(this._pendingGuardCallback || this._awaitingDeviceConfirm),
+      awaitingDeviceConfirm: Boolean(this._awaitingDeviceConfirm),
       guardDomain: this._pendingGuardDomain,
       hasSharedSecret: secrets.hasSharedSecret,
       hasIdentitySecret: secrets.hasIdentitySecret,
@@ -272,24 +278,135 @@ export class SteamClientService extends EventEmitter {
     if (secrets.refreshToken && !manualAuthCode) {
       logOnOptions.refreshToken = secrets.refreshToken;
       this._usedRefreshToken = true;
-    } else {
-      if (!secrets.username || !secrets.password) {
-        this.status = 'error';
-        this.lastError = 'Username and password are required to sign in.';
-        this.emit('status', this.getStatus());
-        throw new Error(this.lastError);
-      }
-      logOnOptions.accountName = secrets.username;
-      logOnOptions.password = secrets.password;
-      if (secrets.sharedSecret) {
-        logOnOptions.twoFactorCode = SteamTotp.generateAuthCode(secrets.sharedSecret, this.timeOffset);
-      } else if (manualAuthCode) {
-        logOnOptions.twoFactorCode = manualAuthCode;
-      }
+      logger.info('steam', `Connecting to Steam as "${secrets.username || 'saved token'}"...`);
+      this.client.logOn(logOnOptions);
+      return;
     }
 
-    logger.info('steam', `Connecting to Steam as "${secrets.username || 'saved token'}"...`);
-    this.client.logOn(logOnOptions);
+    if (!secrets.username || !secrets.password) {
+      this.status = 'error';
+      this.lastError = 'Username and password are required to sign in.';
+      this.emit('status', this.getStatus());
+      throw new Error(this.lastError);
+    }
+
+    // If shared_secret is available, sign in directly using auto-generated TOTP code
+    if (secrets.sharedSecret) {
+      logOnOptions.accountName = secrets.username;
+      logOnOptions.password = secrets.password;
+      logOnOptions.twoFactorCode = SteamTotp.generateAuthCode(secrets.sharedSecret, this.timeOffset);
+      logger.info('steam', `Connecting to Steam as "${secrets.username}" with 2FA secret...`);
+      this.client.logOn(logOnOptions);
+      return;
+    }
+
+    // Modern interactive Steam Mobile App approval + optional 5-char Guard code via steam-session!
+    // (steam-user cancels LoginSession immediately on actionRequired, breaking 1-tap phone Approve.)
+    logger.info('steam', `Starting interactive Steam sign-in for "${secrets.username}"...`);
+    const session = new LoginSession(EAuthTokenPlatformType.SteamClient);
+    session.loginTimeout = 120000;
+    this._activeLoginSession = session;
+
+    session.on('remoteInteraction', () => {
+      if (this._activeLoginSession !== session) return;
+      logger.info('steam', 'Sign-in prompt opened on your Steam Mobile app — tap Approve to finish signing in.');
+    });
+
+    session.on('authenticated', () => {
+      if (this._activeLoginSession !== session) return;
+      const token = session.refreshToken;
+      this._activeLoginSession = null;
+      this._pendingGuardCallback = null;
+      this._awaitingDeviceConfirm = false;
+      this._pendingGuardDomain = null;
+      this.status = 'connecting';
+      this.lastError = null;
+      this.configStore.updateSecrets({ refreshToken: token }, targetAccountId);
+      logger.success('steam', 'Steam sign-in approved! Connecting session...');
+      this.emit('status', this.getStatus());
+      this._usedRefreshToken = true;
+      this.client?.logOn({ refreshToken: token });
+    });
+
+    session.on('timeout', () => {
+      if (this._activeLoginSession !== session) return;
+      this._activeLoginSession = null;
+      this._pendingGuardCallback = null;
+      this._awaitingDeviceConfirm = false;
+      this.status = 'error';
+      this.lastError = 'Steam sign-in approval timed out. Click Connect to try again.';
+      logger.warn('steam', this.lastError);
+      this.emit('status', this.getStatus());
+    });
+
+    session.on('error', (err) => {
+      if (this._activeLoginSession !== session) return;
+      this._activeLoginSession = null;
+      this._pendingGuardCallback = null;
+      this._awaitingDeviceConfirm = false;
+      this.status = 'error';
+      this.lastError = err.message;
+      logger.error('steam', `Steam sign-in error: ${err.message}`);
+      this.emit('status', this.getStatus());
+    });
+
+    try {
+      const startRes = await session.startWithCredentials({
+        accountName: secrets.username,
+        password: secrets.password,
+        steamGuardCode: manualAuthCode || undefined,
+      });
+
+      if (startRes.actionRequired) {
+        const actions = Array.isArray(startRes.validActions) ? startRes.validActions : [];
+        const hasDeviceConfirm = actions.some((a) => a.type === EAuthSessionGuardType.DeviceConfirmation);
+        const hasDeviceCode = actions.some((a) => a.type === EAuthSessionGuardType.DeviceCode);
+        const emailAction = actions.find((a) => a.type === EAuthSessionGuardType.EmailCode);
+
+        this.status = 'awaiting_guard';
+        this._awaitingDeviceConfirm = hasDeviceConfirm;
+        this._pendingGuardDomain = emailAction?.detail
+          ? `email (${emailAction.detail})`
+          : hasDeviceConfirm
+          ? 'Steam Mobile App (tap Approve on your phone, or enter code)'
+          : 'Steam Mobile Authenticator';
+
+        if (hasDeviceCode || emailAction) {
+          this._pendingGuardCallback = async (code) => {
+            try {
+              await session.submitSteamGuardCode(code);
+            } catch (err) {
+              this.status = 'awaiting_guard';
+              this.lastError = `Steam Guard code rejected (${err.message}). Try again or tap Approve on your phone.`;
+              logger.warn('steam', this.lastError);
+              this.emit('status', this.getStatus());
+            }
+          };
+        }
+
+        logger.warn(
+          'steam',
+          hasDeviceConfirm
+            ? 'Steam sent a sign-in approval notification to your phone — tap Approve (or enter a 5-character Guard code).'
+            : `Waiting for Steam Guard code (${this._pendingGuardDomain})...`
+        );
+        this.emit('status', this.getStatus());
+      }
+    } catch (err) {
+      if (this._activeLoginSession === session) {
+        this._activeLoginSession = null;
+      }
+      try {
+        session.cancelLoginAttempt();
+      } catch {
+        // Ignore cancel errors
+      }
+      this.status = 'error';
+      this.lastError = err.message;
+      logger.error('steam', `Steam login failed: ${err.message}`);
+      this.emit('status', this.getStatus());
+      throw err;
+    }
   }
 
   submitGuardCode(code) {
@@ -297,11 +414,14 @@ export class SteamClientService extends EventEmitter {
       throw new Error('Steam is not currently waiting for a guard code.');
     }
     const cb = this._pendingGuardCallback;
-    this._pendingGuardCallback = null;
+    // Keep callback available in case steam-session rejects an invalid code so user can retry
+    if (!this._activeLoginSession) {
+      this._pendingGuardCallback = null;
+    }
     this.status = 'connecting';
     this.lastError = null;
     this.emit('status', this.getStatus());
-    cb(String(code).trim());
+    Promise.resolve(cb(String(code).trim())).catch(() => {});
   }
 
   /**
@@ -365,6 +485,14 @@ export class SteamClientService extends EventEmitter {
   }
 
   disconnect() {
+    if (this._activeLoginSession) {
+      try {
+        this._activeLoginSession.cancelLoginAttempt();
+      } catch {
+        // Ignore cancel errors
+      }
+      this._activeLoginSession = null;
+    }
     if (this.client) {
       try {
         this.client.logOff();
@@ -386,6 +514,10 @@ export class SteamClientService extends EventEmitter {
     this.walletCurrency = null;
     this.walletUpdatedAt = null;
     this._pendingGuardCallback = null;
+    this._awaitingDeviceConfirm = false;
+    this._pendingGuardDomain = null;
+    this._inventoryCache.clear();
+    this._inventoryInFlight.clear();
     this.emit('status', this.getStatus());
     logger.info('steam', 'Disconnected from Steam.');
   }
@@ -480,13 +612,25 @@ export class SteamClientService extends EventEmitter {
 
   /**
    * Fetch user's inventory for a specific appId/contextId.
+   * Deduplicates concurrent fetches and briefly caches responses (10s) to avoid
+   * Steam's "The request is a duplicate and the action has already occurred in the past" throttle.
    */
   async getInventory(appId, contextId) {
     if (!this.isLoggedIn()) {
       throw new Error('Not logged into Steam. Connect your account or enable Demo Mode.');
     }
 
-    return new Promise((resolve, reject) => {
+    const cacheKey = `${this.steamId}:${appId}:${contextId}`;
+    const cached = this._inventoryCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 10_000) {
+      return cached.items;
+    }
+
+    if (this._inventoryInFlight.has(cacheKey)) {
+      return this._inventoryInFlight.get(cacheKey);
+    }
+
+    const reqPromise = new Promise((resolve, reject) => {
       this.community.getUserInventoryContents(
         this.steamId,
         appId,
@@ -494,11 +638,30 @@ export class SteamClientService extends EventEmitter {
         false, // include non-tradable/marketable so we can report accurate skip reasons
         'english',
         (err, inventory) => {
-          if (err) return reject(err);
-          resolve(inventory || []);
+          if (err) {
+            const msg = String(err.message || '').toLowerCase();
+            if (
+              msg.includes('already occurred in the past') &&
+              cached &&
+              Date.now() - cached.fetchedAt < 300_000
+            ) {
+              return resolve(cached.items);
+            }
+            return reject(err);
+          }
+          const items = inventory || [];
+          this._inventoryCache.set(cacheKey, { fetchedAt: Date.now(), items });
+          resolve(items);
         }
       );
+    }).finally(() => {
+      if (this._inventoryInFlight.get(cacheKey) === reqPromise) {
+        this._inventoryInFlight.delete(cacheKey);
+      }
     });
+
+    this._inventoryInFlight.set(cacheKey, reqPromise);
+    return reqPromise;
   }
 
   /**
@@ -595,6 +758,7 @@ export class SteamClientService extends EventEmitter {
             const msg = body?.message || `Steam rejected listing (HTTP ${response.statusCode})`;
             return reject(new Error(msg));
           }
+          this._inventoryCache.clear();
           resolve({
             success: true,
             requiresConfirmation: Boolean(

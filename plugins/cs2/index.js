@@ -256,13 +256,14 @@ const cs2Plugin = {
       instanceId: String(rawItem.instanceid || '0'),
       appId: 730,
       contextId: 2,
+      amount: Math.max(1, Number.parseInt(rawItem.amount, 10) || 1),
       name: rawItem.name || name,
       marketHashName: name,
       marketable: rawItem.marketable !== 0 && rawItem.marketable !== false,
       iconUrl: rawItem.icon_url
         ? rawItem.icon_url.startsWith('http')
           ? rawItem.icon_url
-          : `https://community.cloudflare.steamstatic.com/economy/image/${rawItem.icon_url}/128fx128f`
+          : `https://community.steamstatic.com/economy/image/${rawItem.icon_url}/128fx128f`
         : '',
       rarity,
       rarityColor: RARITY_COLOR_MAP[rarity] || (rawItem.name_color ? `#${rawItem.name_color}` : '#94a3b8'),

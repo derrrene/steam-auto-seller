@@ -508,11 +508,11 @@ namespace SteamAutoSellerTray
 
         private void OnNodeExited(object sender, EventArgs e)
         {
-            if (shuttingDown || restartingManually) return;
-
             Process exited = sender as Process;
+            if (shuttingDown || restartingManually || exited == null || exited != nodeProcess) return;
+
             int code = -1;
-            try { code = exited != null ? exited.ExitCode : -1; } catch { }
+            try { code = exited.ExitCode; } catch { }
 
             AppendLog("[TRAY] Server process exited with code " + code);
 
@@ -524,7 +524,7 @@ namespace SteamAutoSellerTray
                 return;
             }
 
-            // Exit code 0 = user clicked "Quit" inside the Web Dashboard
+            // Exit code 0 = user clicked "Quit" inside the Web Dashboard or timed job auto-shutdown
             if (code == 0)
             {
                 QuitApp();
@@ -551,6 +551,8 @@ namespace SteamAutoSellerTray
             nodeProcess = null;
             if (proc != null)
             {
+                try { proc.Exited -= OnNodeExited; } catch { }
+                try { proc.EnableRaisingEvents = false; } catch { }
                 try
                 {
                     if (!proc.HasExited)

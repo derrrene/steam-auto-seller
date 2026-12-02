@@ -152,13 +152,14 @@ const steamItemsPlugin = {
       instanceId: String(rawItem.instanceid || '0'),
       appId: 753,
       contextId: 6,
+      amount: Math.max(1, Number.parseInt(rawItem.amount, 10) || 1),
       name,
       marketHashName,
       marketable: rawItem.marketable !== 0 && rawItem.marketable !== false,
       iconUrl: rawItem.icon_url
         ? rawItem.icon_url.startsWith('http')
           ? rawItem.icon_url
-          : `https://community.cloudflare.steamstatic.com/economy/image/${rawItem.icon_url}/128fx128f`
+          : `https://community.steamstatic.com/economy/image/${rawItem.icon_url}/128fx128f`
         : '',
       itemClass,
       gameName,

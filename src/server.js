@@ -109,7 +109,7 @@ async function bootstrap() {
         "default-src 'self'",
         "script-src 'self'",
         "style-src 'self' 'unsafe-inline'",
-        "img-src 'self' https://community.cloudflare.steamstatic.com https://community.fastly.steamstatic.com https://steamcommunity-a.akamaihd.net data:",
+        "img-src 'self' https://*.steamstatic.com https://*.akamaihd.net data:",
         "connect-src 'self'",
         "frame-ancestors 'none'",
         "base-uri 'self'",

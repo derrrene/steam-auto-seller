@@ -135,6 +135,47 @@ test('Banana plugin: keeps 1 copy of each banana, sells duplicates, protects Gol
   );
 });
 
+test('Banana plugin: handles stackable amounts, community.steamstatic.com icons, and rarity tags', () => {
+  const stackA = bananaPlugin.parseItem({
+    assetid: '999001',
+    name: 'Banana',
+    market_hash_name: 'Banana',
+    amount: '40000',
+    marketable: 1,
+    icon_url: 'abc123icon',
+    tags: [{ category: 'Rarity', localized_tag_name: 'Banana' }],
+    type: 'Banana',
+  });
+  assert.equal(stackA.amount, 40000);
+  assert.equal(stackA.rarity, 'Common');
+  assert.equal(stackA.iconUrl, 'https://community.steamstatic.com/economy/image/abc123icon/128fx128f');
+
+  const cfg = bananaPlugin.defaultConfig;
+  const firstRes = bananaPlugin.matchesCriteria(stackA, cfg, {
+    seenUnitsBefore: 0,
+    stackAmount: 40000,
+    totalCopies: 50000,
+  });
+  assert.equal(firstRes.matched, true);
+  assert.equal(firstRes.sellableAmount, 39999);
+
+  const secondRes = bananaPlugin.matchesCriteria(stackA, cfg, {
+    seenUnitsBefore: 40000,
+    stackAmount: 10000,
+    totalCopies: 50000,
+  });
+  assert.equal(secondRes.matched, true);
+  assert.equal(secondRes.sellableAmount, 10000);
+
+  const singleStackOf4 = bananaPlugin.matchesCriteria(stackA, cfg, {
+    seenUnitsBefore: 0,
+    stackAmount: 4,
+    totalCopies: 4,
+  });
+  assert.equal(singleStackOf4.matched, true);
+  assert.equal(singleStackOf4.sellableAmount, 3);
+});
+
 test('Confirmation price parser extracts USD value from Steam text', () => {
   const usd = extractPriceFromConfirmation({
     title: 'Sell - $2.35 ($2.05)',

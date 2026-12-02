@@ -382,7 +382,7 @@ export class TimedSellManager extends EventEmitter {
 
           const toSell = scan.matched.slice(0, remainingQuota);
           this.activeRun.phase = 'selling';
-          this.activeRun.progressText = `Selling ${toSell.length} item(s) on ${acc.label}...`;
+          this.activeRun.progressText = `Selling up to ${remainingQuota.toLocaleString()} item(s) on ${acc.label}...`;
           this._emitState();
 
           const sellResult = await this.autoSeller.sellItems(toSell, {

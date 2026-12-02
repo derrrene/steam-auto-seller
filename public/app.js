@@ -277,12 +277,23 @@ function renderTopAndSidebar() {
     timedBadge.classList.toggle('hidden', enabledTimed === 0);
   }
 
-  // Guard prompt in Setup tab
+  // Guard prompts (global banner + Setup tab box)
   const guardBox = document.getElementById('guardCodeBox');
+  const globalGuard = document.getElementById('globalGuardBanner');
   guardBox.classList.toggle('hidden', !steam.awaitingGuardCode);
+  if (globalGuard) globalGuard.classList.toggle('hidden', !steam.awaitingGuardCode);
   if (steam.awaitingGuardCode) {
-    document.getElementById('guardCodeHint').textContent =
-      steam.lastError || `Enter Steam Guard code from ${steam.guardDomain}:`;
+    const defaultMsg = steam.awaitingDeviceConfirm
+      ? `Tap "Approve" on the Steam Mobile notification on your phone for ${
+          steam.accountLabel || steam.username || 'your account'
+        } — OR enter a 5-character Guard code:`
+      : `Enter Steam Guard code for ${steam.accountLabel || steam.username || 'your account'} (${
+          steam.guardDomain || 'Steam Guard'
+        }):`;
+    const msg = steam.lastError || defaultMsg;
+    document.getElementById('guardCodeHint').textContent = msg;
+    const gHint = document.getElementById('globalGuardHint');
+    if (gHint) gHint.textContent = msg;
   }
 
   // Pending confirmations badge
@@ -297,10 +308,10 @@ function renderTopAndSidebar() {
 
   // Stats cards
   const scanSummary = state.lastScan?.summary;
-  document.getElementById('statMatched').textContent = String(scanSummary?.matchedCount || 0);
+  document.getElementById('statMatched').textContent = (scanSummary?.matchedCount || 0).toLocaleString();
   document.getElementById('statMatchedVal').textContent = `${formatUsd(scanSummary?.totalSellerUsd || 0)} est. net`;
-  document.getElementById('statAutoConf').textContent = String(scanSummary?.autoConfirmCount || 0);
-  document.getElementById('statHeld').textContent = String(pendingCount || scanSummary?.heldCount || 0);
+  document.getElementById('statAutoConf').textContent = (scanSummary?.autoConfirmCount || 0).toLocaleString();
+  document.getElementById('statHeld').textContent = (pendingCount || scanSummary?.heldCount || 0).toLocaleString();
 
   const histStats = state.history?.stats;
   document.getElementById('statTotalRev').textContent = formatUsd(histStats?.estimatedRevenueUsd || 0);
@@ -312,17 +323,28 @@ function renderTopAndSidebar() {
 function updateSellButtonLabel() {
   const btn = document.getElementById('btnSellSelected');
   const count = state.selectedAssetIds.size;
+  const matched = state.lastScan?.matched || [];
+  let selectedUnits = 0;
+  for (const item of matched) {
+    if (state.selectedAssetIds.has(String(item.assetId))) {
+      selectedUnits += Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1));
+    }
+  }
+  const countLabel =
+    selectedUnits > count
+      ? `${count} stacks · ${selectedUnits.toLocaleString()} units`
+      : count.toLocaleString();
   const dryRun = Boolean(state.config?.general?.dryRun);
   const demoMode = Boolean(state.config?.general?.demoMode);
   btn.disabled = count === 0 || Boolean(state.seller?.isSelling);
   if (dryRun) {
-    btn.textContent = `Simulate Sell Selected (${count})`;
+    btn.textContent = `Simulate Sell Selected (${countLabel})`;
     btn.className = 'btn primary';
   } else if (demoMode) {
-    btn.textContent = `Demo-Sell Selected (${count})`;
+    btn.textContent = `Demo-Sell Selected (${countLabel})`;
     btn.className = 'btn success';
   } else {
-    btn.textContent = `List Selected on Steam (${count})`;
+    btn.textContent = `List Selected on Steam (${countLabel})`;
     btn.className = 'btn success';
   }
 }
@@ -341,11 +363,16 @@ function renderScanResults() {
     return;
   }
 
+  const matchedUnits = scan.summary?.matchedCount ?? scan.matched.length;
+  const skippedUnits = scan.summary?.skippedCount ?? scan.skipped.length;
+  const matchedLabel =
+    matchedUnits !== scan.matched.length
+      ? `${matchedUnits.toLocaleString()}</strong> item(s) across <strong>${scan.matched.length.toLocaleString()}</strong> stack(s)`
+      : `${matchedUnits.toLocaleString()}</strong>`;
+
   document.getElementById('scanSubtitle').innerHTML = `Last scanned ${new Date(
     scan.scannedAt
-  ).toLocaleTimeString()} (${scan.demoMode ? 'Demo Inventory' : 'Live Steam Inventory'}) — <strong>${
-    scan.matched.length
-  }</strong> matched, <strong>${scan.skipped.length}</strong> skipped/protected.`;
+  ).toLocaleTimeString()} (${scan.demoMode ? 'Demo Inventory' : 'Live Steam Inventory'}) — <strong>${matchedLabel} matched, <strong>${skippedUnits.toLocaleString()}</strong> skipped/protected.`;
 
   if (scan.matched.length === 0) {
     tbody.innerHTML =
@@ -359,15 +386,34 @@ function renderScanResults() {
         const iconHtml = safeIcon
           ? `<img src="${esc(safeIcon)}" alt="" />`
           : `<span>${esc(item.gameIcon)}</span>`;
-        const badges = (item.badges || [])
-          .map((b) => `<span class="tag-badge">${esc(b)}</span>`)
-          .join('');
-        const dupBadge =
-          item.totalCopies > 1
-            ? `<span class="tag-badge">Copy #${item.copyIndex}/${item.totalCopies}</span>`
-            : '';
+        const stackAmt = Math.max(1, Number(item.amount || 1));
+        const sellAmt = Math.max(1, Number(item.sellableAmount ?? stackAmt));
+        const seenBadges = new Set([String(item.gameShortName || '').toLowerCase()]);
+        const uniqueBadges = (item.badges || []).filter((b) => {
+          const k = String(b || '').toLowerCase();
+          if (!k || seenBadges.has(k)) return false;
+          seenBadges.add(k);
+          return true;
+        });
+        const badges = uniqueBadges.map((b) => `<span class="tag-badge">${esc(b)}</span>`).join('');
+        let qtyBadge = '';
+        if (stackAmt > 1 && sellAmt < stackAmt) {
+          qtyBadge = `<span class="tag-badge" style="color:var(--text); font-weight:700">Sell ${sellAmt.toLocaleString()} / ${stackAmt.toLocaleString()}</span>`;
+        } else if (stackAmt > 1) {
+          qtyBadge = `<span class="tag-badge" style="color:var(--text); font-weight:700">x${stackAmt.toLocaleString()}</span>`;
+        } else if (item.totalCopies > 1) {
+          qtyBadge = `<span class="tag-badge">Copy #${Number(item.copyIndex || 1).toLocaleString()}/${Number(item.totalCopies).toLocaleString()}</span>`;
+        }
         const borderCol = safeColor(item.rarityColor, '#2a3444');
         const textCol = safeColor(item.rarityColor, '#e6edf3');
+        const buyerStackNote =
+          sellAmt > 1 && item.pricing?.buyerPaysUsd
+            ? ` · total ${formatUsd(item.pricing.buyerPaysUsd * sellAmt)}`
+            : '';
+        const sellerStackNote =
+          sellAmt > 1 && item.pricing?.sellerReceivesUsd
+            ? ` · total ${formatUsd(item.pricing.sellerReceivesUsd * sellAmt)}`
+            : '';
 
         return `
           <tr class="inv-row" data-chart-appid="${esc(item.appId)}" data-chart-name="${esc(item.marketHashName)}">
@@ -379,8 +425,8 @@ function renderScanResults() {
                   <div class="item-name" style="color:${textCol}">${esc(item.marketHashName)}</div>
                   <div class="badges-row">
                     <span class="tag-badge">${esc(item.gameIcon)} ${esc(item.gameShortName)}</span>
+                    ${qtyBadge}
                     ${badges}
-                    ${dupBadge}
                   </div>
                 </div>
               </div>
@@ -389,11 +435,11 @@ function renderScanResults() {
             <td title="Click to open full price graph">${buildSparklineSvg(item.pricing?.history?.sparkline)}</td>
             <td>
               <div class="price-main">${formatUsd(item.pricing?.buyerPaysUsd)}</div>
-              <div class="price-sub">${esc(item.pricing?.basisLabel || '')}</div>
+              <div class="price-sub">${esc(item.pricing?.basisLabel || '')}${esc(buyerStackNote)}</div>
             </td>
             <td>
               <div class="price-main" style="color:var(--green)">${formatUsd(item.pricing?.sellerReceivesUsd)}</div>
-              <div class="price-sub">fee -${formatUsd(item.pricing?.totalFeeUsd)}</div>
+              <div class="price-sub">fee -${formatUsd(item.pricing?.totalFeeUsd)}${esc(sellerStackNote)}</div>
             </td>
             <td>
               <span class="plan-badge ${isAuto ? 'auto' : 'hold'}">${esc(item.confirmationPlan?.label || '')}</span>
@@ -423,17 +469,27 @@ function renderScanResults() {
     });
   }
 
-  skippedSummary.textContent = `Skipped / Protected Items (${scan.skipped.length})`;
+  skippedSummary.textContent = `Skipped / Protected Items (${skippedUnits.toLocaleString()})`;
   skippedBody.innerHTML = scan.skipped
-    .map(
-      (item) => `
+    .map((item) => {
+      const amt = Math.max(1, Number(item.amount || 1));
+      const qtyHtml =
+        amt > 1 ? ` <span class="tag-badge" style="color:var(--text); font-weight:700">x${amt.toLocaleString()}</span>` : '';
+      const seenSkip = new Set([String(item.gameShortName || '').toLowerCase()]);
+      const uniqueSkipBadges = (item.badges || []).filter((b) => {
+        const k = String(b || '').toLowerCase();
+        if (!k || seenSkip.has(k)) return false;
+        seenSkip.add(k);
+        return true;
+      });
+      return `
       <tr class="inv-row" data-skip-appid="${esc(item.appId)}" data-skip-name="${esc(item.marketHashName)}">
-        <td><strong>${esc(item.gameIcon)} ${esc(item.marketHashName)}</strong></td>
-        <td>${(item.badges || []).map((b) => `<span class="tag-badge">${esc(b)}</span>`).join(' ')}</td>
+        <td><strong>${esc(item.gameIcon)} ${esc(item.marketHashName)}</strong>${qtyHtml}</td>
+        <td>${uniqueSkipBadges.map((b) => `<span class="tag-badge">${esc(b)}</span>`).join(' ')}</td>
         <td><span class="muted">${esc((item.reasons || []).join(' · '))}</span></td>
       </tr>
-    `
-    )
+    `;
+    })
     .join('');
 
   skippedBody.querySelectorAll('tr[data-skip-name]').forEach((tr) => {
@@ -1533,15 +1589,25 @@ document.getElementById('btnDisconnectSteam').addEventListener('click', async ()
   toast('Disconnected from Steam.', 'info');
 });
 
-document.getElementById('btnSubmitGuardCode').addEventListener('click', async () => {
-  const code = document.getElementById('inputGuardCode').value.trim();
+async function submitSteamGuardCode(inputId) {
+  const input = document.getElementById(inputId);
+  const code = (input?.value || '').trim();
   if (!code) return;
   try {
     await api('/api/steam/guard-code', { method: 'POST', body: JSON.stringify({ code }) });
-    document.getElementById('inputGuardCode').value = '';
+    if (input) input.value = '';
     toast('Submitted Steam Guard code.', 'info');
   } catch (err) {
     toast(err.message, 'error');
+  }
+}
+
+document.getElementById('btnSubmitGuardCode').addEventListener('click', () => submitSteamGuardCode('inputGuardCode'));
+document.getElementById('btnGlobalGuardSubmit')?.addEventListener('click', () => submitSteamGuardCode('globalGuardInput'));
+document.getElementById('globalGuardInput')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    submitSteamGuardCode('globalGuardInput');
   }
 });
 
@@ -1699,28 +1765,39 @@ function getFilteredInventoryRows() {
   if (groupDups) {
     const groups = new Map();
     for (const item of filtered) {
+      const amt = Math.max(1, Number(item.amount || 1));
+      const sellAmt =
+        item.sellableAmount !== undefined ? Number(item.sellableAmount) : item.ruleMatched ? amt : 0;
       const key = `${item.pluginId}:${item.appId}:${item.marketHashName}`;
       if (!groups.has(key)) {
         groups.set(key, {
           ...item,
-          qty: 1,
-          matchedQty: item.ruleMatched ? 1 : 0,
+          qty: amt,
+          matchedQty: sellAmt,
+          stackCount: 1,
         });
       } else {
         const g = groups.get(key);
-        g.qty += 1;
-        if (item.ruleMatched) g.matchedQty += 1;
+        g.qty += amt;
+        g.matchedQty += sellAmt;
+        g.stackCount += 1;
         if (!g.marketSummary && item.marketSummary) g.marketSummary = item.marketSummary;
         if (!g.pricing && item.pricing) g.pricing = item.pricing;
       }
     }
     rows = Array.from(groups.values());
   } else {
-    rows = filtered.map((item) => ({
-      ...item,
-      qty: 1,
-      matchedQty: item.ruleMatched ? 1 : 0,
-    }));
+    rows = filtered.map((item) => {
+      const amt = Math.max(1, Number(item.amount || 1));
+      const sellAmt =
+        item.sellableAmount !== undefined ? Number(item.sellableAmount) : item.ruleMatched ? amt : 0;
+      return {
+        ...item,
+        qty: amt,
+        matchedQty: sellAmt,
+        stackCount: 1,
+      };
+    });
   }
 
   rows.sort((a, b) => {
@@ -1763,32 +1840,33 @@ function renderInventoryExplorer() {
     return;
   }
 
-  navPill.textContent = String(inv.items.length);
+  const totalUnits = inv.items.reduce((sum, i) => sum + Math.max(1, Number(i.amount || 1)), 0);
+  navPill.textContent = totalUnits.toLocaleString();
   navPill.classList.remove('hidden');
   fetchBtn.disabled = isFetching || inv.items.length === 0;
 
-  // Summary stats
+  // Summary stats (stack-aware!)
   let totalEstUsd = 0;
   for (const item of inv.items) {
     const unit = getItemUnitPrice(item);
-    if (unit !== null) totalEstUsd += unit;
+    if (unit !== null) totalEstUsd += unit * Math.max(1, Number(item.amount || 1));
   }
   const uniqueKeys = new Set(inv.items.map((i) => `${i.appId}:${i.marketHashName}`));
   const pricedUnique = new Set(
     inv.items.filter((i) => getItemUnitPrice(i) !== null).map((i) => `${i.appId}:${i.marketHashName}`)
   );
 
-  document.getElementById('invStatTotal').textContent = String(inv.items.length);
-  document.getElementById('invStatUnique').textContent = `${uniqueKeys.size} unique items`;
+  document.getElementById('invStatTotal').textContent = totalUnits.toLocaleString();
+  document.getElementById('invStatUnique').textContent = `${uniqueKeys.size} unique · ${inv.items.length} stack(s)`;
   document.getElementById('invStatPriced').textContent = `${pricedUnique.size} / ${uniqueKeys.size}`;
-  document.getElementById('invStatMarketable').textContent = `${inv.summary?.marketableCount || 0} marketable`;
+  document.getElementById('invStatMarketable').textContent = `${(inv.summary?.marketableCount || 0).toLocaleString()} marketable`;
   document.getElementById('invStatValue').textContent = formatUsd(totalEstUsd);
-  document.getElementById('invStatMatched').textContent = String(inv.summary?.matchedRuleCount || 0);
+  document.getElementById('invStatMatched').textContent = (inv.summary?.matchedRuleCount || 0).toLocaleString();
   const errNote =
     Array.isArray(inv.errors) && inv.errors.length > 0
       ? ` <span style="color:#ffa198">(${esc(inv.errors.join(' | '))})</span>`
       : '';
-  document.getElementById('invSubtitle').innerHTML = `Loaded ${inv.items.length} item(s) at ${new Date(
+  document.getElementById('invSubtitle').innerHTML = `Loaded ${totalUnits.toLocaleString()} item(s) across ${inv.items.length} stack(s) at ${new Date(
     inv.loadedAt
   ).toLocaleTimeString()} (${inv.demoMode ? 'Demo Inventory' : 'Steam Inventory'}). Click any row to inspect its full historical price graph.${errNote}`;
 
@@ -1810,8 +1888,18 @@ function renderInventoryExplorer() {
         : `<span>${esc(item.gameIcon)}</span>`;
       const borderCol = safeColor(item.rarityColor, '#2a3444');
       const textCol = safeColor(item.rarityColor, '#e6edf3');
-      const qtyBadge = item.qty > 1 ? `<span class="tag-badge" style="color:var(--text)">x${item.qty}</span>` : '';
-      const badges = (item.badges || []).map((b) => `<span class="tag-badge">${esc(b)}</span>`).join('');
+      const qtyBadge =
+        item.qty > 1
+          ? `<span class="tag-badge" style="color:var(--text); font-weight:700">x${item.qty.toLocaleString()}</span>`
+          : '';
+      const seenBadges = new Set([String(item.gameShortName || '').toLowerCase()]);
+      const uniqueBadges = (item.badges || []).filter((b) => {
+        const k = String(b || '').toLowerCase();
+        if (!k || seenBadges.has(k)) return false;
+        seenBadges.add(k);
+        return true;
+      });
+      const badges = uniqueBadges.map((b) => `<span class="tag-badge">${esc(b)}</span>`).join('');
 
       let ruleHtml;
       if (!item.marketable) {
@@ -1821,7 +1909,7 @@ function renderInventoryExplorer() {
           (item.ruleReasons || []).join(' · ')
         )}</div>`;
       } else if (item.matchedQty > 0) {
-        ruleHtml = `<span class="plan-badge auto">${item.matchedQty}/${item.qty} Sellable</span><div class="price-sub">Rest kept by copy rule</div>`;
+        ruleHtml = `<span class="plan-badge auto">${item.matchedQty.toLocaleString()}/${item.qty.toLocaleString()} Sellable</span><div class="price-sub">Rest kept by copy rule</div>`;
       } else {
         ruleHtml = `<span class="plan-badge hold">Protected / Skipped</span><div class="price-sub">${esc(
           (item.ruleReasons || []).join(' · ')
@@ -1908,10 +1996,19 @@ async function openPriceChartModal(item) {
 
   document.getElementById('chartModalTitle').textContent = item.marketHashName;
   document.getElementById('chartModalTitle').style.color = safeColor(item.rarityColor, '#e6edf3');
+  const modalQty = Math.max(1, Number(item.qty ?? item.amount ?? 1));
+  const modalGame = item.gameShortName || item.gameName || '';
+  const modalSeen = new Set([String(modalGame).toLowerCase()]);
+  const modalUniqueBadges = (item.badges || []).filter((b) => {
+    const k = String(b || '').toLowerCase();
+    if (!k || modalSeen.has(k)) return false;
+    modalSeen.add(k);
+    return true;
+  });
   document.getElementById('chartModalBadges').innerHTML = [
-    item.gameShortName || item.gameName,
-    item.qty > 1 ? `Owned: x${item.qty}` : null,
-    ...(item.badges || []),
+    modalGame,
+    modalQty > 1 ? `Owned: x${modalQty.toLocaleString()}` : null,
+    ...modalUniqueBadges,
   ]
     .filter(Boolean)
     .map((b) => `<span class="tag-badge">${esc(b)}</span>`)
