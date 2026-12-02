@@ -23,6 +23,7 @@ const state = {
   inventory: null,
   history: null,
   timedSells: { isWindows: true, jobs: [], activeRun: null },
+  cluster: null,
   update: null,
   updateDismissed: false,
   selectedAssetIds: new Set(),
@@ -51,6 +52,7 @@ let vaultPassphraseExpanded = false;
 let pendingVault2faUri = '';
 let pendingVault2faSecret = '';
 let pendingTransferExport = null;
+let pendingClusterPairKey = '';
 
 function getCurrencyInputSpec() {
   const cur = getActiveCurrency();
@@ -4192,6 +4194,14 @@ function clearSensitiveClientState() {
   document.getElementById('transferGeneratedCodeBox')?.classList.add('hidden');
   const tCode = document.getElementById('transferGeneratedCode');
   if (tCode) tCode.textContent = '------';
+  document.getElementById('clusterKeyRevealBox')?.classList.add('hidden');
+  const cKeyDisp = document.getElementById('clusterKeyDisplay');
+  if (cKeyDisp) cKeyDisp.textContent = '';
+  const cKeyInp = document.getElementById('inputClusterPairKey');
+  if (cKeyInp) cKeyInp.value = '';
+  pendingClusterPairKey = '';
+  state.cluster = null;
+  document.getElementById('sidebarClusterPill')?.classList.add('hidden');
   const sidebarTotp = document.getElementById('sidebarTotpBox');
   if (sidebarTotp) sidebarTotp.classList.add('hidden');
 }
@@ -4795,6 +4805,20 @@ function openStepUpModal(actionType, account) {
     if (masterPassInp) masterPassInp.required = true;
     submitBtn.textContent = 'Export Transfer File';
     submitBtn.className = 'btn primary';
+  } else if (actionType === 'reveal_cluster_key') {
+    titleEl.textContent = 'Reveal LAN Cluster Pairing Key';
+    subEl.textContent = 'Verify your Master Passphrase to reveal your private LAN pairing key for linking another PC.';
+    masterPassWrap?.classList.remove('hidden');
+    if (masterPassInp) masterPassInp.required = true;
+    submitBtn.textContent = 'Reveal Pairing Key';
+    submitBtn.className = 'btn primary';
+  } else if (actionType === 'set_cluster_key') {
+    titleEl.textContent = 'Pair This PC With Another Computer';
+    subEl.textContent = 'Verify your Master Passphrase to switch this PC to the pasted LAN Cluster Pairing Key.';
+    masterPassWrap?.classList.remove('hidden');
+    if (masterPassInp) masterPassInp.required = true;
+    submitBtn.textContent = 'Confirm Pairing';
+    submitBtn.className = 'btn success';
   } else if (actionType === 'disable') {
     titleEl.textContent = 'Remove Steam Guard Authenticator (No Password)';
     subEl.textContent = `Remove built-in Mobile Authenticator from ${state.stepUpAction.accountLabel} so you can use your phone app instead.`;
@@ -4945,6 +4969,29 @@ document.getElementById('stepUpForm')?.addEventListener('submit', async (e) => {
       } else {
         toast(`Downloaded ${res.filename}! Your Vault Authenticator 2FA code will be required on the new PC.`, 'success');
       }
+    } else if (action.type === 'reveal_cluster_key') {
+      const res = await api('/api/cluster/pairing-key/reveal', {
+        method: 'POST',
+        body: JSON.stringify({ stepUpToken }),
+      });
+      closeStepUpModal();
+      const box = document.getElementById('clusterKeyRevealBox');
+      const disp = document.getElementById('clusterKeyDisplay');
+      if (disp) disp.textContent = res.clusterKey || '';
+      box?.classList.remove('hidden');
+      toast('Revealed LAN Cluster Pairing Key. Copy it to your 2nd PC!', 'info');
+    } else if (action.type === 'set_cluster_key') {
+      const res = await api('/api/cluster/pairing-key/set', {
+        method: 'POST',
+        body: JSON.stringify({ stepUpToken, clusterKey: pendingClusterPairKey }),
+      });
+      pendingClusterPairKey = '';
+      const inp = document.getElementById('inputClusterPairKey');
+      if (inp) inp.value = '';
+      closeStepUpModal();
+      if (res.cluster) state.cluster = res.cluster;
+      renderClusterSettings();
+      toast('Paired with LAN cluster! Discovering peers on your network...', 'success');
     }
   } catch (err) {
     errEl.textContent = err.message;
@@ -5381,6 +5428,11 @@ function renderAuthenticatorTab() {
               }
               ${
                 acc.hasSharedSecret
+                  ? `<button type="button" class="btn secondary btn-sm btn-sda-clone" data-id="${esc(acc.id)}" title="Use this same authenticator on another PC with zero Steam hold">Clone to 2nd PC</button>`
+                  : ''
+              }
+              ${
+                acc.hasSharedSecret
                   ? `<button type="button" class="btn secondary btn-sm btn-sda-export" data-id="${esc(acc.id)}">Export Backup</button>`
                   : ''
               }
@@ -5395,6 +5447,12 @@ function renderAuthenticatorTab() {
         btn.addEventListener('click', () => {
           const acc = accounts.find((a) => a.id === btn.dataset.id);
           if (acc) openStepUpModal('reveal', acc);
+        });
+      });
+      manageList.querySelectorAll('.btn-sda-clone').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          openSettingsSubtab('cluster');
+          toast('Export a Transfer Bundle or share your LAN Pairing Key so both PCs run this authenticator with zero hold!', 'info');
         });
       });
       manageList.querySelectorAll('.btn-sda-export').forEach((btn) => {
@@ -5602,6 +5660,211 @@ async function pollTotpCode() {
   }
 }
 
+// --- Multi-Device LAN Sync & Failover UI ---
+function renderClusterSettings() {
+  const c = state.cluster;
+  const pill = document.getElementById('sidebarClusterPill');
+  const tabBadge = document.getElementById('settingsClusterPeerBadge');
+  const roleBadge = document.getElementById('clusterRoleBadge');
+  const roleBanner = document.getElementById('clusterRoleBanner');
+  const cidBadge = document.getElementById('clusterIdBadge');
+  const nodesEl = document.getElementById('clusterNodesList');
+
+  if (!c) {
+    pill?.classList.add('hidden');
+    tabBadge?.classList.add('hidden');
+    return;
+  }
+
+  // Sidebar pill: show whenever 1+ peer is online OR this PC is in standby/standby_only mode
+  const showPill = Boolean(c.enabled && (c.peerCount > 0 || c.role === 'standby'));
+  if (pill) {
+    pill.classList.toggle('hidden', !showPill);
+    pill.classList.remove('primary', 'standby');
+    if (showPill) {
+      if (c.isPrimary) {
+        pill.classList.add('primary');
+        pill.innerHTML = `<span>LAN: PRIMARY</span><span>${c.onlineCount} PCs</span>`;
+        pill.title = c.reason || 'This PC is Primary and runs Auto-Sell & Auto-Confirm';
+      } else {
+        pill.classList.add('standby');
+        pill.innerHTML = `<span>LAN: STANDBY</span><span>${esc(c.leaderName || 'Primary')}</span>`;
+        pill.title = c.reason || 'This PC is in Standby — live 2FA codes only until Primary goes offline';
+      }
+    }
+  }
+
+  if (tabBadge) {
+    tabBadge.classList.toggle('hidden', !c.enabled || c.onlineCount < 2);
+    tabBadge.textContent = `${c.onlineCount} PCs`;
+  }
+
+  if (roleBadge) {
+    if (!c.enabled) {
+      roleBadge.className = 'tag-badge';
+      roleBadge.textContent = 'STANDALONE (OFF)';
+    } else if (c.isPrimary) {
+      roleBadge.className = 'plan-badge auto';
+      roleBadge.textContent = 'PRIMARY (AUTO-SELL ACTIVE)';
+    } else {
+      roleBadge.className = 'plan-badge hold';
+      roleBadge.textContent = 'STANDBY (CODES ONLY)';
+    }
+  }
+
+  if (roleBanner) {
+    roleBanner.className = c.socketError
+      ? 'alert-box warn'
+      : !c.enabled
+      ? 'alert-box'
+      : c.isPrimary
+      ? 'alert-box'
+      : 'alert-box warn';
+    roleBanner.innerHTML = c.socketError
+      ? `<strong>LAN Socket Notice:</strong> ${esc(c.socketError)} — running locally as Primary.`
+      : `<strong>${c.isPrimary ? 'This PC triggers Auto-Sell, Timed Sells & Auto-Confirm:' : 'Standby Mode (No Duplicate Sells):'}</strong> ${esc(
+          c.reason || ''
+        )}`;
+  }
+
+  if (cidBadge) {
+    cidBadge.textContent = c.clusterId ? `Cluster: ${c.clusterId}` : 'Cluster: —';
+  }
+
+  // Sync config form inputs (without clobbering focused input)
+  const cfg = state.config?.cluster || {};
+  const setChk = (id, v) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el) el.checked = Boolean(v);
+  };
+  const setVal = (id, v) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el) el.value = String(v);
+  };
+  setChk('clusterEnabled', cfg.enabled !== false);
+  setVal('clusterNodeName', cfg.nodeName || c.self?.nodeName || '');
+  setVal('clusterPriority', cfg.priority ?? c.self?.priority ?? 100);
+  setVal('clusterRoleMode', cfg.roleMode || c.self?.roleMode || 'auto');
+  setVal('clusterFailoverSec', cfg.failoverTimeoutSec ?? c.failoverTimeoutSec ?? 20);
+
+  if (nodesEl) {
+    const nodes = Array.isArray(c.nodes) ? c.nodes : [];
+    if (nodes.length === 0) {
+      nodesEl.innerHTML = '<div class="empty-cell">Multi-Device LAN Sync is paused.</div>';
+    } else {
+      nodesEl.innerHTML = nodes
+        .map((n) => {
+          const osLabel = n.platform === 'win32' ? 'Windows' : n.platform === 'linux' ? 'Linux' : n.platform || 'PC';
+          const roleTag = n.isPrimary
+            ? '<span class="plan-badge auto">PRIMARY</span>'
+            : n.roleMode === 'standby_only'
+            ? '<span class="tag-badge">STANDBY ONLY</span>'
+            : '<span class="plan-badge hold">STANDBY</span>';
+          const seenTxt = n.isSelf
+            ? 'This PC'
+            : n.lastSeenMsAgo < 5000
+            ? `${n.address || 'LAN'} · just now`
+            : `${n.address || 'LAN'} · ${Math.round(n.lastSeenMsAgo / 1000)}s ago`;
+          return `
+            <div class="cluster-node-row ${n.isPrimary ? 'is-primary' : ''}">
+              <div>
+                <div style="font-weight:700; font-size:13.5px">
+                  ${esc(n.nodeName)}${n.isSelf ? ' <span class="muted" style="font-weight:500">(This PC)</span>' : ''}
+                </div>
+                <div class="muted" style="font-size:12px; margin-top:2px">
+                  ${esc(osLabel)} · Priority <strong>${Number(n.priority || 100)}</strong> · ${esc(seenTxt)}
+                  ${n.sdaCount > 0 ? ` · ${n.sdaCount} SDA` : ''}
+                </div>
+              </div>
+              <div class="badges-row">
+                ${n.isSelling ? '<span class="plan-badge hold">Selling Now</span>' : ''}
+                ${n.steamConnected ? '<span class="tag-badge" style="color:var(--green)">Steam Online</span>' : '<span class="tag-badge">Steam Offline</span>'}
+                ${roleTag}
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+  }
+}
+
+document.getElementById('sidebarClusterPill')?.addEventListener('click', () => {
+  openSettingsSubtab('cluster');
+});
+
+document.querySelectorAll('.cluster-pri-preset').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const inp = document.getElementById('clusterPriority');
+    if (inp) inp.value = String(btn.dataset.pri || '100');
+  });
+});
+
+document.getElementById('btnClusterJumpTransfer')?.addEventListener('click', () => {
+  openSettingsSubtab('transfer');
+});
+
+document.getElementById('clusterConfigForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById('btnSaveClusterConfig');
+  const payload = {
+    enabled: Boolean(document.getElementById('clusterEnabled')?.checked),
+    nodeName: (document.getElementById('clusterNodeName')?.value || '').trim(),
+    priority: Number(document.getElementById('clusterPriority')?.value || 100),
+    roleMode: document.getElementById('clusterRoleMode')?.value || 'auto',
+    failoverTimeoutSec: Number(document.getElementById('clusterFailoverSec')?.value || 20),
+  };
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+  }
+  try {
+    const res = await api('/api/cluster/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (res.config) state.config = res.config;
+    if (res.cluster) state.cluster = res.cluster;
+    renderClusterSettings();
+    toast('Saved Multi-Device LAN settings!', 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Save Device Settings';
+    }
+  }
+});
+
+document.getElementById('btnRevealClusterKey')?.addEventListener('click', () => {
+  openStepUpModal('reveal_cluster_key', { id: 'cluster', label: 'LAN Cluster Pairing Key' });
+});
+
+document.getElementById('btnCopyClusterKey')?.addEventListener('click', async () => {
+  const key = document.getElementById('clusterKeyDisplay')?.textContent || '';
+  if (!key) return;
+  try {
+    await navigator.clipboard.writeText(key);
+    toast('Copied LAN Cluster Pairing Key.', 'info');
+  } catch {}
+});
+
+document.getElementById('btnHideClusterKey')?.addEventListener('click', () => {
+  document.getElementById('clusterKeyRevealBox')?.classList.add('hidden');
+  const disp = document.getElementById('clusterKeyDisplay');
+  if (disp) disp.textContent = '';
+});
+
+document.getElementById('btnApplyClusterPairKey')?.addEventListener('click', () => {
+  const raw = (document.getElementById('inputClusterPairKey')?.value || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(raw)) {
+    return toast('Paste the exact 64-character hex Pairing Key from PC #1.', 'error');
+  }
+  pendingClusterPairKey = raw;
+  openStepUpModal('set_cluster_key', { id: 'cluster', label: 'LAN Cluster Pairing' });
+});
+
 // --- Bootstrap & SSE ---
 async function refreshFullState() {
   const data = await api('/api/state');
@@ -5633,11 +5896,13 @@ async function refreshFullState() {
   state.inventory = data.lastFullInventory;
   state.history = data.history;
   state.timedSells = data.timedSells || state.timedSells;
+  state.cluster = data.cluster || null;
   state.update = data.update;
   state.sda = data.sda || { state: 'idle' };
 
   renderVaultOverlay();
   renderTopAndSidebar();
+  renderClusterSettings();
   renderScanResults();
   renderInventoryExplorer();
   renderPlugins();
@@ -5780,6 +6045,10 @@ function connectSse() {
     state.timedSells = JSON.parse(e.data);
     renderTopAndSidebar();
     renderTimedSells();
+  });
+  es.addEventListener('clusterStatus', (e) => {
+    state.cluster = JSON.parse(e.data);
+    renderClusterSettings();
   });
   es.addEventListener('updateStatus', (e) => {
     const incoming = JSON.parse(e.data);

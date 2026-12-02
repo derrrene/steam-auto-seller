@@ -14,6 +14,7 @@ import { TimedSellManager, assertValidJobId } from './services/timedSellManager.
 import { SdaManager } from './services/sdaManager.js';
 import { runnerTokenStore } from './services/runnerTokenStore.js';
 import { osAuthService } from './services/osAuthService.js';
+import { ClusterCoordinator } from './services/clusterCoordinator.js';
 import { generateQrDataUrl } from './utils/qrCode.js';
 import { STEAM_CURRENCIES } from './utils/currencies.js';
 import {
@@ -100,13 +101,27 @@ async function bootstrap() {
 
   const steamClient = new SteamClientService(configStore);
   const pricingEngine = new PricingEngine(steamClient, configStore);
-  const confirmationManager = new ConfirmationManager(steamClient, configStore);
-  const autoSeller = new AutoSellerService({
+  let autoSeller = null;
+  let timedSellManager = null;
+  const clusterCoordinator = new ClusterCoordinator({
+    configStore,
+    getRuntimeState: () => ({
+      steamConnected: steamClient.isLoggedIn(),
+      isSelling: Boolean(autoSeller?.isSelling || timedSellManager?.activeRun),
+      activeJobId: timedSellManager?.activeRun?.jobId || null,
+      sdaCount: configStore.isVaultUnlocked()
+        ? (configStore.getAllSafeAccounts().accounts || []).filter((a) => a.hasSharedSecret).length
+        : 0,
+    }),
+  });
+  const confirmationManager = new ConfirmationManager(steamClient, configStore, { clusterCoordinator });
+  autoSeller = new AutoSellerService({
     steamClient,
     pricingEngine,
     confirmationManager,
     pluginManager,
     configStore,
+    clusterCoordinator,
   });
   const sdaManager = new SdaManager({ configStore, runnerTokenStore, steamClient });
 
@@ -182,12 +197,13 @@ async function bootstrap() {
     }
   }
 
-  const timedSellManager = new TimedSellManager({
+  timedSellManager = new TimedSellManager({
     configStore,
     steamClient,
     autoSeller,
     confirmationManager,
     runnerTokenStore,
+    clusterCoordinator,
     onAutoShutdown: (job) => performCleanShutdown(`Timed sell job "${job.name}" completed`, 0),
   });
 
@@ -210,6 +226,7 @@ async function bootstrap() {
     for (const client of sseClients) {
       client.authenticated = false;
     }
+    clusterCoordinator.stop({ sendBye: true });
     sdaManager.cancelEnrollment();
     sdaManager.clearMobileSessions();
     resetActiveAccountRuntime({ clearInventoryBroadcast: true });
@@ -254,6 +271,7 @@ async function bootstrap() {
     timedSellManager.stopTicker();
     timedSellManager.cancelActiveRun();
     confirmationManager.stopPolling();
+    clusterCoordinator.stop({ sendBye: true });
     sdaManager.cancelEnrollment();
     sdaManager.clearMobileSessions();
     activeSessions.clear();
@@ -424,6 +442,8 @@ async function bootstrap() {
   confirmationManager.on('updated', (st) => broadcast('confirmations', st));
   updater.on('status', (st) => broadcast('updateStatus', st));
   timedSellManager.on('updated', (st) => broadcast('timedSells', st));
+  clusterCoordinator.on('updated', (st) => broadcast('clusterStatus', st));
+  steamClient.on('status', () => clusterCoordinator.sendHeartbeat('heartbeat'));
   sdaManager.on('status', (st) => broadcast('sdaStatus', st));
 
   sseHeartbeatInterval = setInterval(() => {
@@ -522,6 +542,7 @@ async function bootstrap() {
       broadcast('vaultStatus', vault);
       sdaManager.syncAllEmergencyUnlinkTokens();
       steamClient.syncSteamTimeOffset().catch(() => {});
+      clusterCoordinator.start();
       tryAutoReconnectActiveAccount();
       logger.success('vault', 'Master Passphrase vault initialized and unlocked.');
       res.json({ ok: true, vault, csrfToken });
@@ -546,6 +567,7 @@ async function bootstrap() {
       broadcast('vaultStatus', vault);
       sdaManager.syncAllEmergencyUnlinkTokens();
       steamClient.syncSteamTimeOffset().catch(() => {});
+      clusterCoordinator.start();
       tryAutoReconnectActiveAccount();
       logger.success('vault', 'Vault unlocked.');
       res.json({ ok: true, vault, csrfToken });
@@ -595,6 +617,7 @@ async function bootstrap() {
       broadcast('vaultStatus', vault);
       sdaManager.syncAllEmergencyUnlinkTokens();
       steamClient.syncSteamTimeOffset().catch(() => {});
+      clusterCoordinator.start();
       tryAutoReconnectActiveAccount();
       logger.success('vault', `Vault unlocked via ${verified.method || 'OS authentication'}.`);
       res.json({ ok: true, vault, csrfToken });
@@ -639,6 +662,8 @@ async function bootstrap() {
         'vault',
         `Imported cross-computer transfer (${result.summary.accountCount} account(s), ${result.summary.sdaCount} authenticator(s), ${result.summary.timedSellCount} timed sell(s)) from ${result.summary.sourcePlatform}.`
       );
+      clusterCoordinator.restart();
+      broadcast('clusterStatus', clusterCoordinator.getStatus());
       tryAutoReconnectActiveAccount();
 
       res.json({
@@ -741,6 +766,7 @@ async function bootstrap() {
       lastFullInventory: autoSeller.lastFullInventory,
       history: configStore.getHistory(),
       timedSells: timedSellManager.getState(),
+      cluster: clusterCoordinator.getStatus(),
       update: updater.getState(),
       logs: logger.getRecent(120),
     });
@@ -852,6 +878,79 @@ async function bootstrap() {
         `Exported encrypted transfer bundle (${result.summary.accountCount} account(s), 2FA mode: ${result.twoFactorMode}).`
       );
       res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({ ok: false, code: err.code, error: safeErrMsg(err) });
+    }
+  });
+
+  // --- Multi-Device LAN Sync & Priority Failover Cluster Routes ---
+  app.get('/api/cluster/status', requireUnlockedSession, (_req, res) => {
+    res.json({ ok: true, cluster: clusterCoordinator.getStatus() });
+  });
+
+  app.post('/api/cluster/config', requireUnlockedSession, (req, res) => {
+    try {
+      if (!isPlainObject(req.body)) {
+        return res.status(400).json({ ok: false, error: 'Cluster config payload must be a JSON object.' });
+      }
+      const existing = configStore.getConfig().cluster || {};
+      const nextPatch = {};
+      if (req.body.enabled !== undefined) nextPatch.enabled = Boolean(req.body.enabled);
+      if (req.body.nodeName !== undefined) nextPatch.nodeName = String(req.body.nodeName || '').trim().slice(0, 64);
+      if (req.body.priority !== undefined) nextPatch.priority = Number(req.body.priority);
+      if (req.body.roleMode !== undefined) {
+        nextPatch.roleMode = req.body.roleMode === 'standby_only' ? 'standby_only' : 'auto';
+      }
+      if (req.body.failoverTimeoutSec !== undefined) {
+        nextPatch.failoverTimeoutSec = Number(req.body.failoverTimeoutSec);
+      }
+      if (req.body.udpPort !== undefined) {
+        nextPatch.udpPort = Number(req.body.udpPort);
+      }
+
+      const updated = configStore.updateConfig({ cluster: nextPatch });
+      const portOrEnableChanged =
+        updated.cluster.enabled !== existing.enabled || updated.cluster.udpPort !== existing.udpPort;
+      if (!updated.cluster.enabled) {
+        clusterCoordinator.stop({ sendBye: true });
+      } else if (portOrEnableChanged || !clusterCoordinator._running) {
+        clusterCoordinator.restart();
+      } else {
+        clusterCoordinator.sendHeartbeat('heartbeat');
+      }
+      const cluster = clusterCoordinator.getStatus();
+      broadcast('configUpdated', updated);
+      broadcast('clusterStatus', cluster);
+      logger.info(
+        'cluster',
+        `Updated Multi-Device LAN settings (enabled: ${updated.cluster.enabled}, priority: ${updated.cluster.priority}, mode: ${updated.cluster.roleMode}).`
+      );
+      res.json({ ok: true, config: updated, cluster });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
+    }
+  });
+
+  app.post('/api/cluster/pairing-key/reveal', requireUnlockedSession, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    try {
+      const clusterKey = configStore.revealClusterKey({ stepUpToken: req.body?.stepUpToken });
+      const cluster = clusterCoordinator.getStatus();
+      res.json({ ok: true, clusterKey, clusterId: cluster.clusterId });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({ ok: false, code: err.code, error: safeErrMsg(err) });
+    }
+  });
+
+  app.post('/api/cluster/pairing-key/set', requireUnlockedSession, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    try {
+      configStore.setClusterKey(req.body?.clusterKey, { stepUpToken: req.body?.stepUpToken });
+      clusterCoordinator.restart();
+      const cluster = clusterCoordinator.getStatus();
+      broadcast('clusterStatus', cluster);
+      logger.success('cluster', `Updated LAN Cluster Pairing Key (Cluster ID: ${cluster.clusterId}).`);
+      res.json({ ok: true, cluster });
     } catch (err) {
       res.status(err.statusCode || 400).json({ ok: false, code: err.code, error: safeErrMsg(err) });
     }
@@ -1664,9 +1763,9 @@ async function bootstrap() {
     if (timedSellManager.activeRun) {
       return res.status(400).json({ ok: false, error: 'Another timed sell job is already running.' });
     }
-    // Kick off asynchronously and stream live progress via SSE
+    // Kick off asynchronously and stream live progress via SSE (manual: true always runs on this PC)
     timedSellManager
-      .executeJob(job.id, { launchedForJob: false, skipWarmupWait: true })
+      .executeJob(job.id, { launchedForJob: false, skipWarmupWait: true, manual: true })
       .catch(() => {});
     res.json({ ok: true, timedSells: timedSellManager.getState() });
   });

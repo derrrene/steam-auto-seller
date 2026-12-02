@@ -85,10 +85,11 @@ export function extractPriceFromConfirmation(conf, currencyInfo = null) {
 }
 
 export class ConfirmationManager extends EventEmitter {
-  constructor(steamClient, configStore) {
+  constructor(steamClient, configStore, { clusterCoordinator = null } = {}) {
     super();
     this.steamClient = steamClient;
     this.configStore = configStore;
+    this.clusterCoordinator = clusterCoordinator;
     this.pending = []; // Enriched confirmations currently awaiting manual review (or demo queue)
     this.expectedListings = new Map(); // normalizedName -> queue of recent expected listing records
     this.recentlyRespondedIds = new Map(); // confId -> timestamp ms (TTL 60s)
@@ -360,7 +361,7 @@ export class ConfirmationManager extends EventEmitter {
       Number(this.configStore.getConfig().confirmation.confirmPollIntervalSeconds || 20)
     );
     this.pollTimer = setInterval(() => {
-      this.checkAndProcess().catch((err) => {
+      this.checkAndProcess({ isBackgroundPoll: true }).catch((err) => {
         logger.error('confirm', `Confirmation poll error: ${err.message}`);
       });
     }, intervalSec * 1000);
@@ -395,8 +396,11 @@ export class ConfirmationManager extends EventEmitter {
    * When waitIfBusy is true and a poll is already running, awaits the in-flight poll
    * and runs one fresh pass so callers like Timed Sell auto-shutdown never skip confirmations.
    */
-  async checkAndProcess({ waitIfBusy = false } = {}) {
+  async checkAndProcess({ waitIfBusy = false, isBackgroundPoll = false } = {}) {
     const config = this.configStore.getConfig();
+    if (isBackgroundPoll && this.clusterCoordinator && !this.clusterCoordinator.shouldRunAutomation()) {
+      return this.getState();
+    }
     if (config.general.demoMode) {
       this.pending = [...this.demoConfirmations];
       this.lastCheckedAt = new Date().toISOString();

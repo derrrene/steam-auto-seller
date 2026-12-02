@@ -40,6 +40,7 @@ const ALLOWED_TOP_LEVEL_CONFIG_KEYS = new Set([
   'general',
   'confirmation',
   'pricing',
+  'cluster',
   'plugins',
   'disabledPlugins',
   'timedSells',
@@ -93,6 +94,15 @@ export const DEFAULT_CONFIG = {
     undercutCents: 1,
     minBuyerPriceUsd: 0.03,
     maxAutoSellPriceUsd: 15.0,
+  },
+  cluster: {
+    enabled: true,
+    nodeId: '',
+    nodeName: '',
+    priority: 100,
+    roleMode: 'auto',
+    udpPort: 34567,
+    failoverTimeoutSec: 20,
   },
   plugins: {},
   disabledPlugins: [],
@@ -747,6 +757,9 @@ export class ConfigStore {
     if (this.vault?.security?.totpSecret) {
       sensitive.push(this.vault.security.totpSecret);
     }
+    if (this.vault?.security?.clusterKey) {
+      sensitive.push(this.vault.security.clusterKey);
+    }
     logger.addRedactedValues(sensitive);
   }
 
@@ -829,6 +842,7 @@ export class ConfigStore {
       totpSecret: '',
       totpEnrolledAt: null,
       recoveryCodeHashes: [],
+      clusterKey: crypto.randomBytes(32).toString('hex'),
     };
   }
 
@@ -841,6 +855,10 @@ export class ConfigStore {
     base.recoveryCodeHashes = Array.isArray(rawSec.recoveryCodeHashes)
       ? rawSec.recoveryCodeHashes.filter((h) => typeof h === 'string' && /^[0-9a-f]{64}$/i.test(h))
       : [];
+    base.clusterKey =
+      typeof rawSec.clusterKey === 'string' && /^[0-9a-f]{64}$/i.test(rawSec.clusterKey.trim())
+        ? rawSec.clusterKey.trim().toLowerCase()
+        : crypto.randomBytes(32).toString('hex');
     return base;
   }
 
@@ -1734,6 +1752,61 @@ export class ConfigStore {
     return false;
   }
 
+  getLocalNodeId() {
+    const existing = String(this.config?.cluster?.nodeId || '').trim();
+    if (/^[a-z0-9_-]{8,64}$/i.test(existing)) {
+      return existing;
+    }
+    const generated = `node_${crypto.randomBytes(8).toString('hex')}`;
+    if (!this.config.cluster) this.config.cluster = structuredClone(DEFAULT_CONFIG.cluster);
+    this.config.cluster.nodeId = generated;
+    try {
+      this._saveJson(this.CONFIG_PATH, this.config);
+    } catch {
+      // Ignore transient disk write errors
+    }
+    return generated;
+  }
+
+  getClusterKey() {
+    if (!this.isVaultUnlocked()) return '';
+    if (!this.vault.security) {
+      this.vault.security = this._makeEmptySecurity();
+    }
+    if (!/^[0-9a-f]{64}$/i.test(String(this.vault.security.clusterKey || ''))) {
+      this.vault.security.clusterKey = crypto.randomBytes(32).toString('hex');
+      this._saveVaultToDisk();
+      this._syncLoggerRedaction();
+    }
+    return this.vault.security.clusterKey;
+  }
+
+  revealClusterKey({ stepUpToken } = {}) {
+    this._requireUnlockedVault();
+    if (!this.consumeStepUpToken(stepUpToken)) {
+      throw makeLockedError('Confirm your Master Passphrase to reveal the LAN Cluster Pairing Key.', 'STEP_UP_REQUIRED', 403);
+    }
+    return this.getClusterKey();
+  }
+
+  setClusterKey(newClusterKeyHex, { stepUpToken } = {}) {
+    this._requireUnlockedVault();
+    if (!this.consumeStepUpToken(stepUpToken)) {
+      throw makeLockedError('Confirm your Master Passphrase to update the LAN Cluster Pairing Key.', 'STEP_UP_REQUIRED', 403);
+    }
+    const clean = String(newClusterKeyHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(clean)) {
+      throw new Error('Invalid LAN Cluster Pairing Key (must be a 64-character hex string copied from your other PC).');
+    }
+    if (!this.vault.security) {
+      this.vault.security = this._makeEmptySecurity();
+    }
+    this.vault.security.clusterKey = clean;
+    this._saveVaultToDisk();
+    this._syncLoggerRedaction();
+    return clean;
+  }
+
   /**
    * Encrypt an auxiliary recovery payload (e.g. emergency SDA recovery file) using the
    * unlocked vault DEK without exposing the DEK buffer outside ConfigStore.
@@ -2048,8 +2121,16 @@ export class ConfigStore {
       this._syncLoggerRedaction();
 
       // Restore sanitized config.json (plugin rules, disabled plugins, timed sells, caps)
+      // Keep this target PC's unique local nodeId, reset nodeName to this PC's hostname,
+      // and give the newly-cloned PC a slightly lower default priority so the original PC
+      // stays Primary if both are online (while this PC fails over automatically if PC #1 is off!).
       if (isPlainObject(decrypted.config)) {
+        const localNodeId = this.getLocalNodeId();
         const sanitizedCfg = this._sanitizeConfigCandidate(deepMerge(DEFAULT_CONFIG, decrypted.config));
+        const srcPriority = Number(sanitizedCfg.cluster?.priority ?? 100);
+        sanitizedCfg.cluster.nodeId = localNodeId;
+        sanitizedCfg.cluster.nodeName = '';
+        sanitizedCfg.cluster.priority = Math.max(10, Math.min(90, srcPriority - 20));
         this._saveJson(this.CONFIG_PATH, sanitizedCfg);
         this.config = sanitizedCfg;
       }
@@ -2095,6 +2176,9 @@ export class ConfigStore {
       pricing: isPlainObject(candidate?.pricing)
         ? deepMerge(DEFAULT_CONFIG.pricing, candidate.pricing)
         : structuredClone(DEFAULT_CONFIG.pricing),
+      cluster: isPlainObject(candidate?.cluster)
+        ? deepMerge(DEFAULT_CONFIG.cluster, candidate.cluster)
+        : structuredClone(DEFAULT_CONFIG.cluster),
       plugins: isPlainObject(candidate?.plugins) ? deepMerge({}, candidate.plugins) : {},
       disabledPlugins: Array.isArray(candidate?.disabledPlugins) ? [...candidate.disabledPlugins] : [],
       timedSells: Array.isArray(candidate?.timedSells) ? [...candidate.timedSells] : [],
@@ -2140,6 +2224,16 @@ export class ConfigStore {
       p.maxAutoSellPriceUsd = p.minBuyerPriceUsd;
     }
     p.undercutCents = Math.round(clampNum(p.undercutCents, 1, 500, 1));
+
+    const cl = clean.cluster;
+    cl.enabled = cl.enabled !== false;
+    const cleanNodeId = String(cl.nodeId || '').trim();
+    cl.nodeId = /^[a-z0-9_-]{8,64}$/i.test(cleanNodeId) ? cleanNodeId : '';
+    cl.nodeName = stripControlChars(String(cl.nodeName || '')).trim().slice(0, 64);
+    cl.priority = Math.round(clampNum(cl.priority, 1, 1000, 100));
+    cl.roleMode = cl.roleMode === 'standby_only' ? 'standby_only' : 'auto';
+    cl.udpPort = Math.round(clampNum(cl.udpPort, 1024, 65535, 34567));
+    cl.failoverTimeoutSec = Math.round(clampNum(cl.failoverTimeoutSec, 10, 300, 20));
 
     clean.disabledPlugins = Array.from(
       new Set(clean.disabledPlugins.map((id) => String(id).trim()).filter(Boolean))

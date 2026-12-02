@@ -40,6 +40,14 @@ import {
   buildTotpOtpAuthUri,
   verifyTotpCode,
 } from '../src/services/osAuthService.js';
+import {
+  ClusterCoordinator,
+  deriveClusterId,
+  encryptClusterPacket,
+  decryptClusterPacket,
+  electClusterLeader,
+} from '../src/services/clusterCoordinator.js';
+import { TimedSellManager } from '../src/services/timedSellManager.js';
 import { generateQrDataUrl, generateQrMatrix, generateQrSvg } from '../src/utils/qrCode.js';
 import { SteamClientService } from '../src/services/steamClient.js';
 import {
@@ -1900,5 +1908,166 @@ test('Bongo Cat plugin: parses AppID 3419430 quality/itemslot/event tags, sells 
     assert.match(bongoLoaded[0].ruleReasons[0], /Auto-Sell plugin disabled/i);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Multi-Device LAN Cluster: AES-256-GCM packets, Priority + Automatic Failover, Transfer key sharing, and Standby gating', async () => {
+  // 1. Encrypted LAN packet round-trip, wrong key, tamper, and anti-replay rejection
+  const clusterKey = crypto.randomBytes(32).toString('hex');
+  const wrongKey = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  const payload = {
+    type: 'heartbeat',
+    nodeId: 'node_desktop_01',
+    nodeName: 'Desktop',
+    priority: 100,
+    ts: now,
+  };
+  const pkt = encryptClusterPacket(payload, clusterKey);
+  // Plaintext must NOT contain device name on the wire
+  assert.equal(pkt.toString('utf8').includes('Desktop'), false);
+  const decoded = decryptClusterPacket(pkt, clusterKey, now + 500);
+  assert.equal(decoded?.nodeId, 'node_desktop_01');
+  assert.equal(decoded?.priority, 100);
+  // Wrong cluster key rejected
+  assert.equal(decryptClusterPacket(pkt, wrongKey, now + 500), null);
+  // Anti-replay (> 60s old) rejected
+  assert.equal(decryptClusterPacket(pkt, clusterKey, now + 120_000), null);
+  // Tampered ciphertext rejected
+  const tampered = JSON.parse(pkt.toString('utf8'));
+  tampered.ct = Buffer.from('tampered-bytes').toString('base64');
+  assert.equal(decryptClusterPacket(Buffer.from(JSON.stringify(tampered)), clusterKey, now + 500), null);
+
+  // 2. Deterministic Priority + Automatic Failover election
+  const desktop = {
+    nodeId: 'node_desktop',
+    nodeName: 'Desktop',
+    priority: 100,
+    roleMode: 'auto',
+    vaultUnlocked: true,
+    steamConnected: true,
+    isSelling: false,
+    lastSeenAt: now,
+  };
+  const laptop = {
+    nodeId: 'node_laptop',
+    nodeName: 'Laptop',
+    priority: 50,
+    roleMode: 'auto',
+    vaultUnlocked: true,
+    steamConnected: true,
+    isSelling: false,
+    lastSeenAt: now,
+  };
+
+  // Both online: Desktop (100) is Primary, Laptop (50) is Standby
+  const desktopView = electClusterLeader(desktop, [laptop], { failoverTimeoutMs: 20_000, nowMs: now });
+  const laptopView = electClusterLeader(laptop, [desktop], { failoverTimeoutMs: 20_000, nowMs: now });
+  assert.equal(desktopView.isPrimary, true);
+  assert.equal(laptopView.isPrimary, false);
+  assert.equal(laptopView.leader.nodeId, 'node_desktop');
+
+  // Automatic Failover: Desktop misses heartbeats (> 20s ago) -> Laptop promotes to Primary!
+  const staleDesktop = { ...desktop, lastSeenAt: now - 25_000 };
+  const failoverView = electClusterLeader(laptop, [staleDesktop], { failoverTimeoutMs: 20_000, nowMs: now });
+  assert.equal(failoverView.isPrimary, true);
+  assert.equal(failoverView.leader.nodeId, 'node_laptop');
+
+  // Standby-Only mode never promotes even when alone
+  const codeOnly = { ...laptop, roleMode: 'standby_only' };
+  const codeOnlyView = electClusterLeader(codeOnly, [], { failoverTimeoutMs: 20_000, nowMs: now });
+  assert.equal(codeOnlyView.isPrimary, false);
+  assert.equal(codeOnlyView.role, 'standby');
+
+  // Yield mid-batch: if Laptop is actively selling when Desktop wakes up, Desktop briefly yields
+  const sellingLaptop = { ...laptop, isSelling: true, lastSeenAt: now };
+  const yieldView = electClusterLeader(desktop, [sellingLaptop], { failoverTimeoutMs: 20_000, nowMs: now });
+  assert.equal(yieldView.isPrimary, false);
+  assert.match(yieldView.reason, /finish its active selling batch/i);
+
+  // 3. Transfer bundle preserves shared clusterKey across PCs while keeping unique nodeId & lower backup priority!
+  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-cl1-'));
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-cl2-'));
+  try {
+    const testScrypt = { N: 16384, r: 8, p: 1 };
+    const store1 = new ConfigStore({ dataDir: dir1, scryptParams: testScrypt, machineFingerprint: 'fp-pc-1' });
+    store1.setupVault('ClusterTestPass1!');
+    const pc1NodeId = store1.getLocalNodeId();
+    const pc1Key = store1.getClusterKey();
+    assert.match(pc1Key, /^[0-9a-f]{64}$/);
+    const stepUp1 = store1.createStepUpToken('ClusterTestPass1!');
+    const exported = store1.exportTransferBundle({
+      stepUpToken: stepUp1.token,
+      transferPassphrase: 'ClusterTransfer1!',
+    });
+
+    const store2 = new ConfigStore({ dataDir: dir2, scryptParams: testScrypt, machineFingerprint: 'fp-pc-2' });
+    store2.importTransferBundle({
+      bundle: exported.content,
+      transferPassphrase: 'ClusterTransfer1!',
+      twoFactorCode: exported.transferCode,
+    });
+    assert.equal(store2.getClusterKey(), pc1Key, 'Cloned PC must share exact same encrypted LAN clusterKey');
+    assert.equal(deriveClusterId(store2.getClusterKey()), deriveClusterId(pc1Key));
+    assert.notEqual(store2.getLocalNodeId(), pc1NodeId, 'Cloned PC must have its own unique nodeId');
+    assert.ok(store2.getConfig().cluster.priority < store1.getConfig().cluster.priority, 'Cloned PC starts at lower backup priority');
+
+    // 4. Standby gating: scheduled Timed Sell & background Auto-Confirm skip cleanly when Standby
+    const coord2 = new ClusterCoordinator({ configStore: store2 });
+    // Inject a live higher-priority Primary peer
+    coord2.peers.set(pc1NodeId, {
+      nodeId: pc1NodeId,
+      nodeName: 'Main Desktop',
+      platform: 'win32',
+      priority: 100,
+      roleMode: 'auto',
+      vaultUnlocked: true,
+      steamConnected: true,
+      isSelling: false,
+      lastSeenAt: Date.now(),
+    });
+    assert.equal(coord2.shouldRunAutomation(), false);
+
+    // Background confirmation poll skips calling Steam when Standby
+    let steamConfCalls = 0;
+    const cm = new ConfirmationManager(
+      {
+        isLoggedIn: () => true,
+        getConfirmations: async () => {
+          steamConfCalls += 1;
+          return [];
+        },
+      },
+      store2,
+      { clusterCoordinator: coord2 }
+    );
+    await cm.checkAndProcess({ isBackgroundPoll: true });
+    assert.equal(steamConfCalls, 0);
+
+    // Scheduled Timed Sell skips cleanly with skipped_standby
+    const savedJob = store2.upsertTimedSell({
+      name: 'Daily Banana',
+      mode: 'specific_item',
+      pluginId: 'banana',
+      targetItemName: 'Banana',
+      pricingMode: 'fixed',
+      fixedPriceUsd: 0.03,
+      maxItems: 10,
+      sellTime: '11:00',
+    });
+    const tsm = new TimedSellManager({
+      configStore: store2,
+      steamClient: { isLoggedIn: () => false },
+      autoSeller: {},
+      confirmationManager: cm,
+      clusterCoordinator: coord2,
+    });
+    const skipRes = await tsm.executeJob(savedJob.id, { launchedForJob: false, skipWarmupWait: true, manual: false });
+    assert.equal(skipRes.skippedStandby, true);
+    assert.equal(store2.getTimedSellById(savedJob.id).lastRunStatus, 'skipped_standby');
+    assert.match(store2.getTimedSellById(savedJob.id).lastRunSummary, /Main Desktop/);
+  } finally {
+    fs.rmSync(dir1, { recursive: true, force: true });
+    fs.rmSync(dir2, { recursive: true, force: true });
   }
 });

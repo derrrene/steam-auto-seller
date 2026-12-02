@@ -7,13 +7,14 @@ import { logger } from './logger.js';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class AutoSellerService extends EventEmitter {
-  constructor({ steamClient, pricingEngine, confirmationManager, pluginManager, configStore }) {
+  constructor({ steamClient, pricingEngine, confirmationManager, pluginManager, configStore, clusterCoordinator = null }) {
     super();
     this.steamClient = steamClient;
     this.pricingEngine = pricingEngine;
     this.confirmationManager = confirmationManager;
     this.pluginManager = pluginManager;
     this.configStore = configStore;
+    this.clusterCoordinator = clusterCoordinator;
 
     this.isScanning = false;
     this.isSelling = false;
@@ -58,6 +59,14 @@ export class AutoSellerService extends EventEmitter {
       this.nextScheduledRunAt = new Date(Date.now() + intervalMs).toISOString();
       this.scheduleTimer = setInterval(async () => {
         if (this.configStore.getConfig().general.autoSellEnabled === false) return;
+        if (this.clusterCoordinator && !this.clusterCoordinator.shouldRunAutomation()) {
+          const st = this.clusterCoordinator.getStatus();
+          logger.info(
+            'scheduler',
+            `Skipping auto-schedule tick — this PC is in Standby (Primary: "${st.leaderName}").`
+          );
+          return;
+        }
         if (this.isScanning || this.isSelling || (typeof this.isExternalJobActive === 'function' && this.isExternalJobActive())) {
           logger.info('scheduler', 'Skipping auto-schedule tick — another scan, sell, or timed job is active.');
           return;
@@ -813,6 +822,7 @@ export class AutoSellerService extends EventEmitter {
     this.isSelling = true;
     this.stopRequested = false;
     this.emit('status', this.getStatus());
+    this.clusterCoordinator?.sendHeartbeat('sell_claim');
 
     const results = [];
     const succeededLiveSales = [];
@@ -1028,6 +1038,7 @@ export class AutoSellerService extends EventEmitter {
       this.isSelling = false;
       this.stopRequested = false;
       this.emit('status', this.getStatus());
+      this.clusterCoordinator?.sendHeartbeat('heartbeat');
     }
   }
 

@@ -67,6 +67,7 @@
             <span class="totp-code" id="sidebarTotpCode">-----</span>
             <span class="totp-timer" id="sidebarTotpTimer">30s</span>
           </div>
+          <button type="button" class="cluster-pill hidden" id="sidebarClusterPill" title="Multi-Device LAN Sync status — click to manage"></button>
         </div>
 
         <div class="update-box">
@@ -829,6 +830,10 @@
             <button type="button" class="settings-tab-btn" data-settings-tab="transfer" role="tab" aria-selected="false">
               Transfer &amp; Backup
             </button>
+            <button type="button" class="settings-tab-btn" data-settings-tab="cluster" role="tab" aria-selected="false">
+              Multi-Device (LAN)
+              <span class="pill hidden" id="settingsClusterPeerBadge" style="margin-left:6px">1</span>
+            </button>
           </div>
         </div>
 
@@ -1288,6 +1293,128 @@
                   <button type="submit" class="btn success" id="btnSetupImportTransfer">Import &amp; Restore Everything</button>
                 </div>
               </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- SETTINGS SUB-TAB 5: MULTI-DEVICE (LAN) SYNC & FAILOVER -->
+        <div class="settings-subpanel" id="settings-panel-cluster">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Multi-Device SDA &amp; Auto-Sell Coordination (Home LAN)</h2>
+                <p class="muted">
+                  Run the <strong>same cloned Steam Authenticator (SDA)</strong> on multiple PCs on your home Wi-Fi / LAN with <strong>zero trade/market hold</strong>. All PCs display live 2FA Guard codes &amp; Sign-In Approvals, while encrypted LAN heartbeats automatically elect <strong>one Primary PC</strong> to trigger Auto-Sell, Timed Sells, and Auto-Confirm — with automatic failover if it turns off or sleeps.
+                </p>
+              </div>
+              <span class="plan-badge auto" id="clusterRoleBadge">PRIMARY</span>
+            </div>
+
+            <div class="alert-box" id="clusterRoleBanner" style="margin-bottom:14px">
+              Checking Multi-Device LAN status...
+            </div>
+
+            <div class="setup-grid">
+              <!-- Priority & Failover Config -->
+              <form id="clusterConfigForm" class="form-stack" style="margin-top:0">
+                <h3>This Computer&rsquo;s Priority &amp; Failover</h3>
+                <label class="inline-check">
+                  <input type="checkbox" id="clusterEnabled" checked />
+                  <strong>Enable Multi-Device LAN Sync (Encrypted UDP Heartbeats)</strong>
+                </label>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Device Name</span>
+                    <input type="text" id="clusterNodeName" maxlength="64" placeholder="e.g. Desktop PC or Laptop" />
+                  </label>
+                  <label class="field">
+                    <span>Priority (Higher = Primary)</span>
+                    <input type="number" id="clusterPriority" min="1" max="1000" step="1" value="100" />
+                  </label>
+                </div>
+                <div class="btn-row">
+                  <button type="button" class="btn secondary btn-sm cluster-pri-preset" data-pri="100">Primary PC (100)</button>
+                  <button type="button" class="btn secondary btn-sm cluster-pri-preset" data-pri="50">Backup PC (50)</button>
+                  <button type="button" class="btn secondary btn-sm cluster-pri-preset" data-pri="25">Low Priority (25)</button>
+                </div>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Failover Behavior</span>
+                    <select id="clusterRoleMode">
+                      <option value="auto">Auto (Priority + Automatic Failover)</option>
+                      <option value="standby_only">Standby Only (2FA Codes Only — Never Auto-Sell)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Failover Timeout (seconds)</span>
+                    <input type="number" id="clusterFailoverSec" min="10" max="300" step="1" value="20" />
+                  </label>
+                </div>
+                <div class="btn-row">
+                  <button type="submit" class="btn primary" id="btnSaveClusterConfig">Save Device Settings</button>
+                </div>
+              </form>
+
+              <!-- Online Devices on Home LAN -->
+              <div class="form-stack" style="margin-top:0">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px">
+                  <h3 style="margin:0">Online Devices on Your Network</h3>
+                  <span class="tag-badge" id="clusterIdBadge">Cluster: —</span>
+                </div>
+                <div id="clusterNodesList" class="conf-list">
+                  <div class="empty-cell">Only this PC is currently detected on your LAN.</div>
+                </div>
+                <div class="muted" style="font-size:12px">
+                  All LAN heartbeats are AES-256-GCM encrypted using your Vault&rsquo;s private Cluster Key. Your web dashboard stays strictly locked to <code>127.0.0.1</code>.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Clone SDA to Second PC + Manual Pairing -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Add a 2nd PC for the Same Steam Account (Zero Hold!)</h2>
+                <p class="muted">
+                  Steam only allows one active authenticator secret per account — do <strong>not</strong> click Enroll a second time (that triggers a 15-day hold). Instead, <strong>clone</strong> your existing authenticator to your 2nd PC so both generate the exact same live 2FA codes and automatically talk over your home network.
+                </p>
+              </div>
+            </div>
+            <div class="setup-grid">
+              <div class="form-stack" style="margin-top:0">
+                <h3>Option 1: One-File Clone (Recommended)</h3>
+                <ol class="guide-steps" style="margin:0; padding-left:18px">
+                  <li>Click <strong>Open Transfer &amp; Backup</strong> below and export a <code>.sas-transfer.enc</code> file.</li>
+                  <li>Import that file on your 2nd PC (with your 6-digit 2FA code).</li>
+                  <li>Both PCs automatically share the <strong>same SDA authenticator</strong> and the <strong>same encrypted LAN Cluster Key</strong> — PC #2 automatically starts at lower priority (Standby) and takes over if PC #1 turns off!</li>
+                </ol>
+                <div class="btn-row" style="margin-top:6px">
+                  <button type="button" class="btn primary btn-sm" id="btnClusterJumpTransfer">Open Transfer &amp; Backup</button>
+                </div>
+              </div>
+
+              <div class="form-stack" style="margin-top:0">
+                <h3>Option 2: Manual LAN Pairing Key</h3>
+                <p class="muted" style="margin:0; font-size:12.5px">
+                  Already imported your <code>.maFile</code> separately on two PCs? Copy the Cluster Pairing Key from PC #1 and paste it on PC #2 so they discover each other on your Wi-Fi / LAN:
+                </p>
+                <div class="btn-row">
+                  <button type="button" class="btn secondary btn-sm" id="btnRevealClusterKey">Reveal Pairing Key</button>
+                </div>
+                <div id="clusterKeyRevealBox" class="sda-reveal-box hidden" style="margin-top:4px">
+                  <div style="font-weight:700; color:var(--amber); margin-bottom:4px">LAN Cluster Pairing Key (Keep Private!)</div>
+                  <code id="clusterKeyDisplay" style="display:block; word-break:break-all; font-size:12px; padding:6px 8px; background:var(--bg); border-radius:6px; border:1px solid var(--border)"></code>
+                  <div class="btn-row" style="margin-top:6px">
+                    <button type="button" class="btn secondary btn-sm" id="btnCopyClusterKey">Copy Key</button>
+                    <button type="button" class="btn secondary btn-sm" id="btnHideClusterKey">Hide</button>
+                  </div>
+                </div>
+                <div class="btn-row" style="margin-top:6px">
+                  <input type="password" id="inputClusterPairKey" autocomplete="off" placeholder="Paste 64-char Pairing Key from PC #1" style="flex:1; min-width:200px; font-family:monospace" />
+                  <button type="button" class="btn success btn-sm" id="btnApplyClusterPairKey">Pair This PC</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

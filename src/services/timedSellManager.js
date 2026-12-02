@@ -290,6 +290,7 @@ export class TimedSellManager extends EventEmitter {
     autoSeller,
     confirmationManager,
     runnerTokenStore = null,
+    clusterCoordinator = null,
     onAutoShutdown,
   }) {
     super();
@@ -298,6 +299,7 @@ export class TimedSellManager extends EventEmitter {
     this.autoSeller = autoSeller;
     this.confirmationManager = confirmationManager;
     this.runnerTokenStore = runnerTokenStore;
+    this.clusterCoordinator = clusterCoordinator;
     this.onAutoShutdown = onAutoShutdown;
 
     this.activeRun = null;
@@ -724,7 +726,7 @@ export class TimedSellManager extends EventEmitter {
    * 5. Run mobile confirmation check (with waitIfBusy: true) for safety-capped items
    * 6. Clean up one-shot tasks, restore account cleanly, or auto-shutdown if configured
    */
-  async executeJob(jobId, { launchedForJob = false, skipWarmupWait = false } = {}) {
+  async executeJob(jobId, { launchedForJob = false, skipWarmupWait = false, manual = false } = {}) {
     if (this._isShuttingDown) {
       throw new Error('Server is currently shutting down after a completed timed job.');
     }
@@ -739,6 +741,30 @@ export class TimedSellManager extends EventEmitter {
 
     const initialConfig = this.configStore.getConfig();
     const initialIsDemo = Boolean(initialConfig.general.demoMode);
+
+    // Multi-Device LAN coordination: scheduled runs skip cleanly on Standby PCs so only the Primary runs it
+    if (!manual && !initialIsDemo && this.clusterCoordinator && !this.clusterCoordinator.shouldRunAutomation()) {
+      const cStatus = this.clusterCoordinator.getStatus();
+      const skipMsg = `Skipped (Standby) — handled by Primary PC "${cStatus.leaderName}".`;
+      logger.info('timed-sell', `Timed sell job "${job.name}": ${skipMsg}`);
+      this.configStore.updateTimedSellRunState(job.id, {
+        lastRunAt: new Date().toISOString(),
+        lastRunStatus: 'skipped_standby',
+        lastRunSummary: skipMsg,
+      });
+      this._emitState();
+      const shouldShutdownOnSkip =
+        job.shutdownMode === 'always' || (job.shutdownMode === 'auto_started_only' && launchedForJob);
+      const willShutdown = shouldShutdownOnSkip ? this._triggerAutoShutdown(job, 2500) : false;
+      return {
+        jobId: job.id,
+        totalProcessed: 0,
+        totalErrors: 0,
+        skippedStandby: true,
+        summary: skipMsg,
+        willShutdown,
+      };
+    }
     const wasConnectedBeforeJob = this.steamClient.isLoggedIn();
     const originalAccountId =
       this.steamClient.activeAccountId || this.configStore.getActiveAccountId?.() || null;
