@@ -14,6 +14,7 @@ import { TimedSellManager, assertValidJobId } from './services/timedSellManager.
 import { SdaManager } from './services/sdaManager.js';
 import { runnerTokenStore } from './services/runnerTokenStore.js';
 import { osAuthService } from './services/osAuthService.js';
+import { generateQrDataUrl } from './utils/qrCode.js';
 import { STEAM_CURRENCIES } from './utils/currencies.js';
 import {
   isAllowedLocalHost,
@@ -808,7 +809,8 @@ async function bootstrap() {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     try {
       const setup = configStore.beginVault2faSetup();
-      res.json({ ok: true, ...setup });
+      const qrDataUrl = generateQrDataUrl(setup.otpauthUri);
+      res.json({ ok: true, ...setup, qrDataUrl });
     } catch (err) {
       res.status(err.statusCode || 400).json({ ok: false, error: safeErrMsg(err) });
     }

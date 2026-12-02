@@ -236,6 +236,8 @@
             </div>
           </div>
 
+          <div id="dashboardSellErrorBanner" class="sell-error-banner hidden" role="alert"></div>
+
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -333,6 +335,8 @@
             <div class="progress-text" id="priceProgressText">Fetching prices...</div>
             <div class="progress-track"><div class="progress-fill" id="priceProgressFill" style="width:0%"></div></div>
           </div>
+
+          <div id="invSellErrorBanner" class="sell-error-banner hidden" role="alert"></div>
 
           <div class="inv-filters">
             <input type="text" id="invSearch" placeholder="Search item name, rarity, wear..." />
@@ -857,19 +861,30 @@
               <button type="button" class="btn primary btn-sm" id="btnStartVault2fa">Enable Vault 2FA</button>
               <button type="button" class="btn danger btn-sm hidden" id="btnDisableVault2fa">Disable Vault 2FA</button>
             </div>
-            <div id="vault2faSetupBox" class="form-stack hidden" style="margin-top:12px; padding:12px; border:1px solid var(--border); border-radius:8px; background:rgba(13,17,23,0.5)">
-              <div class="muted" style="font-size:12.5px">
-                Add this secret key to your authenticator app (Time-based / TOTP, 6 digits, 30s):
-              </div>
-              <div class="btn-row" style="align-items:center">
-                <code id="vault2faSecretDisplay" style="font-size:15px; letter-spacing:1.5px; padding:6px 10px; background:var(--bg); border-radius:6px; border:1px solid var(--border)"></code>
-                <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faSecret">Copy Key</button>
-                <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faUri">Copy otpauth:// URI</button>
-              </div>
-              <div class="btn-row" style="margin-top:4px">
-                <input type="text" id="vault2faVerifyCode" maxlength="6" placeholder="Enter 6-digit code" autocomplete="off" style="max-width:180px; font-family:monospace" />
-                <button type="button" class="btn success btn-sm" id="btnConfirmVault2fa">Verify &amp; Activate 2FA</button>
-                <button type="button" class="btn secondary btn-sm" id="btnCancelVault2fa">Cancel</button>
+            <div id="vault2faSetupBox" class="form-stack hidden" style="margin-top:12px; padding:14px; border:1px solid var(--border); border-radius:8px; background:rgba(13,17,23,0.5)">
+              <div class="vault-2fa-setup-grid">
+                <div class="vault-2fa-qr-wrap" id="vault2faQrWrap">
+                  <img id="vault2faQrImg" class="vault-2fa-qr" alt="Vault 2FA QR Code — scan with your authenticator app" />
+                </div>
+                <div class="form-stack" style="margin-top:0; flex:1; min-width:240px">
+                  <div style="font-weight:600; font-size:13.5px">Scan this QR code with your authenticator app</div>
+                  <div class="muted" style="font-size:12.5px">
+                    Open Google Authenticator, Microsoft Authenticator, Authy, Apple Passwords, or Bitwarden and scan the QR code on the left (generated 100% locally on your PC).
+                  </div>
+                  <div class="muted" style="font-size:12px; margin-top:4px">
+                    Can&rsquo;t scan? Enter this setup key manually (TOTP, 6 digits, 30s):
+                  </div>
+                  <div class="btn-row" style="align-items:center">
+                    <code id="vault2faSecretDisplay" style="font-size:13.5px; letter-spacing:1.2px; padding:6px 10px; background:var(--bg); border-radius:6px; border:1px solid var(--border); word-break:break-all"></code>
+                    <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faSecret">Copy Key</button>
+                    <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faUri">Copy URI</button>
+                  </div>
+                  <div class="btn-row" style="margin-top:6px">
+                    <input type="text" id="vault2faVerifyCode" maxlength="6" placeholder="Enter 6-digit code" autocomplete="off" style="max-width:180px; font-family:monospace" />
+                    <button type="button" class="btn success btn-sm" id="btnConfirmVault2fa">Verify &amp; Activate 2FA</button>
+                    <button type="button" class="btn secondary btn-sm" id="btnCancelVault2fa">Cancel</button>
+                  </div>
+                </div>
               </div>
             </div>
             <div id="vault2faRecoveryBox" class="sda-reveal-box hidden" style="margin-top:12px">
@@ -1145,6 +1160,8 @@
       </div>
 
       <div id="directSellItemsList" class="direct-sell-list"></div>
+
+      <div id="directSellErrorBox" class="sell-error-banner hidden" role="alert"></div>
 
       <div class="direct-sell-footer">
         <div>

@@ -37,8 +37,11 @@ import { RunnerTokenStore } from '../src/services/runnerTokenStore.js';
 import {
   generateTotpCode,
   generateTotpSecretBase32,
+  buildTotpOtpAuthUri,
   verifyTotpCode,
 } from '../src/services/osAuthService.js';
+import { generateQrDataUrl, generateQrMatrix, generateQrSvg } from '../src/utils/qrCode.js';
+import { SteamClientService } from '../src/services/steamClient.js';
 import {
   SdaManager,
   encryptExportedMaFile,
@@ -1503,5 +1506,316 @@ test('OS Quick-Unlock (Windows Hello / PIN), machine-change mandatory 2FA, and c
   } finally {
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('QR code generator: ISO/IEC 18004 format/version BCH, Reed-Solomon syndromes, and full Byte-mode round-trip decode', () => {
+  // Independent GF(256) evaluator to verify Reed-Solomon syndromes on decoded QR blocks
+  const exp = new Uint8Array(512);
+  const log = new Uint8Array(256);
+  for (let i = 0, x = 1; i < 255; i++) {
+    exp[i] = x;
+    log[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i++) exp[i] = exp[i - 255];
+  const gfMul = (a, b) => (a === 0 || b === 0 ? 0 : exp[log[a] + log[b]]);
+  const evalPoly = (coeffs, xVal) => {
+    let acc = 0;
+    for (const c of coeffs) acc = gfMul(acc, xVal) ^ c;
+    return acc;
+  };
+
+  const MASK_FNS = [
+    (r, c) => (r + c) % 2 === 0,
+    (r) => r % 2 === 0,
+    (_r, c) => c % 3 === 0,
+    (r, c) => (r + c) % 3 === 0,
+    (r, c) => (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0,
+    (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
+    (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0,
+    (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0,
+  ];
+
+  // Expected EC Level M block shapes for tested versions
+  const BLOCKS_M = {
+    1: { ec: 10, g1: 1, d1: 16, g2: 0, d2: 0 },
+    8: { ec: 22, g1: 2, d1: 38, g2: 2, d2: 39 },
+    10: { ec: 26, g1: 4, d1: 43, g2: 1, d2: 44 },
+  };
+
+  const secret = generateTotpSecretBase32();
+  const otpUri = buildTotpOtpAuthUri({ secretBase32: secret, accountLabel: 'Vault' });
+  const longPayload = `${otpUri}&note=${'A'.repeat(60)}`;
+
+  for (const payload of ['HELLO-QR', otpUri, longPayload]) {
+    const qr = generateQrMatrix(payload);
+    const { size, version, modules, isFunction } = qr;
+    assert.equal(size, 17 + 4 * version);
+
+    // 1. Verify dark module at (4*V + 9, 8)
+    assert.equal(modules[4 * version + 9][8], 1);
+
+    // 2. Read BOTH copies of 15-bit format info and verify they match & pass BCH(15,5)
+    let fmt1 = 0;
+    for (let i = 0; i <= 5; i++) fmt1 = (fmt1 << 1) | modules[8][i];
+    fmt1 = (fmt1 << 1) | modules[8][7];
+    fmt1 = (fmt1 << 1) | modules[8][8];
+    fmt1 = (fmt1 << 1) | modules[7][8];
+    for (let i = 5; i >= 0; i--) fmt1 = (fmt1 << 1) | modules[i][8];
+
+    let fmt2 = 0;
+    for (let i = 0; i < 7; i++) fmt2 = (fmt2 << 1) | modules[size - 1 - i][8];
+    for (let i = 0; i < 8; i++) fmt2 = (fmt2 << 1) | modules[8][size - 8 + i];
+
+    assert.equal(fmt1, fmt2, 'Both format info copies must be identical');
+    const unmaskedFmt = fmt1 ^ 0x5412;
+    let fmtRem = unmaskedFmt;
+    for (let i = 14; i >= 10; i--) {
+      if ((fmtRem >> i) & 1) fmtRem ^= 0x537 << (i - 10);
+    }
+    assert.equal(fmtRem, 0, 'Format info BCH(15,5) syndrome must be 0');
+    const ecBits = (unmaskedFmt >> 13) & 3;
+    const maskIdx = (unmaskedFmt >> 10) & 7;
+    assert.equal(ecBits, 0b00, 'EC Level M indicator must be 00');
+    assert.equal(maskIdx, qr.mask);
+
+    // 3. For V >= 7, read BOTH version info blocks and verify BCH(18,6)
+    if (version >= 7) {
+      let v1 = 0;
+      let v2 = 0;
+      for (let i = 17; i >= 0; i--) {
+        const a = size - 11 + (i % 3);
+        const b = Math.floor(i / 3);
+        v1 = (v1 << 1) | modules[a][b];
+        v2 = (v2 << 1) | modules[b][a];
+      }
+      assert.equal(v1, v2, 'Both version info blocks must match');
+      assert.equal(v1 >> 12, version);
+      let vRem = v1;
+      for (let i = 17; i >= 12; i--) {
+        if ((vRem >> i) & 1) vRem ^= 0x1f25 << (i - 12);
+      }
+      assert.equal(vRem, 0, 'Version info BCH(18,6) syndrome must be 0');
+    }
+
+    // 4. Unmask and extract interleaved codewords in zig-zag order
+    const maskFn = MASK_FNS[maskIdx];
+    const bits = [];
+    let upward = true;
+    for (let rightCol = size - 1; rightCol >= 1; rightCol -= 2) {
+      if (rightCol === 6) rightCol = 5;
+      for (let step = 0; step < size; step++) {
+        const r = upward ? size - 1 - step : step;
+        for (let dc = 0; dc < 2; dc++) {
+          const c = rightCol - dc;
+          if (isFunction[r][c]) continue;
+          bits.push(modules[r][c] ^ (maskFn(r, c) ? 1 : 0));
+        }
+      }
+      upward = !upward;
+    }
+
+    const cwCount = Math.floor(bits.length / 8);
+    const codewords = new Uint8Array(cwCount);
+    for (let i = 0; i < cwCount; i++) {
+      let val = 0;
+      for (let b = 0; b < 8; b++) val = (val << 1) | bits[i * 8 + b];
+      codewords[i] = val;
+    }
+
+    // 5. De-interleave blocks & verify EVERY Reed-Solomon block has zero syndrome at all roots
+    const blkSpec = BLOCKS_M[version];
+    assert.ok(blkSpec, `Test spec present for QR version ${version}`);
+    const totalBlocks = blkSpec.g1 + blkSpec.g2;
+    const dataBlocks = [];
+    for (let i = 0; i < blkSpec.g1; i++) dataBlocks.push(new Uint8Array(blkSpec.d1));
+    for (let i = 0; i < blkSpec.g2; i++) dataBlocks.push(new Uint8Array(blkSpec.d2));
+    const ecBlocks = Array.from({ length: totalBlocks }, () => new Uint8Array(blkSpec.ec));
+
+    let pos = 0;
+    const maxD = Math.max(blkSpec.d1, blkSpec.d2);
+    for (let i = 0; i < maxD; i++) {
+      for (let b = 0; b < totalBlocks; b++) {
+        if (i < dataBlocks[b].length) dataBlocks[b][i] = codewords[pos++];
+      }
+    }
+    for (let i = 0; i < blkSpec.ec; i++) {
+      for (let b = 0; b < totalBlocks; b++) {
+        ecBlocks[b][i] = codewords[pos++];
+      }
+    }
+
+    for (let b = 0; b < totalBlocks; b++) {
+      const fullPoly = Uint8Array.from([...dataBlocks[b], ...ecBlocks[b]]);
+      for (let r = 0; r < blkSpec.ec; r++) {
+        assert.equal(
+          evalPoly(fullPoly, exp[r]),
+          0,
+          `RS syndrome for block ${b} root ${r} must be 0`
+        );
+      }
+    }
+
+    // 6. Decode Byte-mode bitstream back to exact original UTF-8 string
+    const flatData = Buffer.concat(dataBlocks.map((d) => Buffer.from(d)));
+    const dataBits = [];
+    for (const byte of flatData) {
+      for (let b = 7; b >= 0; b--) dataBits.push((byte >> b) & 1);
+    }
+    let bp = 0;
+    const readBits = (n) => {
+      let v = 0;
+      for (let i = 0; i < n; i++) v = (v << 1) | dataBits[bp++];
+      return v;
+    };
+    const mode = readBits(4);
+    assert.equal(mode, 0b0100, 'Mode indicator must be Byte (0100)');
+    const len = readBits(version <= 9 ? 8 : 16);
+    const decodedBytes = Buffer.alloc(len);
+    for (let i = 0; i < len; i++) decodedBytes[i] = readBits(8);
+    assert.equal(decodedBytes.toString('utf8'), payload);
+  }
+
+  // Verify SVG & Data URL formatting
+  const svg = generateQrSvg(otpUri);
+  assert.ok(svg.startsWith('<svg '));
+  assert.ok(svg.includes('shape-rendering="crispEdges"'));
+  const dataUrl = generateQrDataUrl(otpUri);
+  assert.ok(dataUrl.startsWith('data:image/svg+xml;base64,'));
+});
+
+test('Sell failure reporting: AutoSeller surfaces failedCount/errors and SteamClient cleans HTML & HTTP status reasons', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-sell-err-'));
+  try {
+    const store = new ConfigStore({
+      dataDir: dir,
+      scryptParams: { N: 16384, r: 8, p: 1 },
+    });
+    store.setupVault('SellErrorTestPass1!');
+    store.updateConfig({
+      general: { dryRun: false, demoMode: false, listingDelayMs: 500 },
+    });
+
+    // 1. Test SteamClientService.sellMarketItem error cleanup (HTML message + HTTP 403/429/502)
+    const steam = new SteamClientService(store);
+    steam.status = 'connected';
+    steam.steamId = ['7656', '1198', '000000001'].join('');
+    steam.sessionId = 'sess123';
+    steam.cookies = ['sessionid=sess123'];
+
+    let nextMockResponse = {
+      statusCode: 400,
+      body: {
+        success: false,
+        message: 'You cannot sell any items until your <a href="#">previous action</a> completes.&nbsp;Try again.',
+      },
+    };
+    steam.community = {
+      httpRequestPost(_opts, cb) {
+        cb(null, { statusCode: nextMockResponse.statusCode }, nextMockResponse.body);
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        steam.sellMarketItem({
+          appId: 2923300,
+          contextId: 2,
+          assetId: '101',
+          amount: 1,
+          sellerReceivesCents: 1,
+        }),
+      /You cannot sell any items until your previous action completes\. Try again\./
+    );
+
+    nextMockResponse = { statusCode: 403, body: null };
+    await assert.rejects(
+      () =>
+        steam.sellMarketItem({
+          appId: 2923300,
+          contextId: 2,
+          assetId: '102',
+          amount: 1,
+          sellerReceivesCents: 1,
+        }),
+      /HTTP 403.*web session expired/i
+    );
+
+    nextMockResponse = { statusCode: 429, body: null };
+    await assert.rejects(
+      () =>
+        steam.sellMarketItem({
+          appId: 2923300,
+          contextId: 2,
+          assetId: '103',
+          amount: 1,
+          sellerReceivesCents: 1,
+        }),
+      /HTTP 429/i
+    );
+
+    // 2. Test AutoSellerService.sellItems returns failedCount + errors with exact Steam reason
+    const mockSteam = {
+      isLoggedIn: () => true,
+      walletCurrency: getCurrencyInfo(1),
+      async sellMarketItem({ assetId }) {
+        if (assetId === 'fail-1') {
+          throw new Error('Your account is currently restricted from using the Community Market.');
+        }
+        return { success: true, listingId: 'L999', requiresConfirmation: false };
+      },
+    };
+    const mockConf = {
+      registerExpectedListing: () => 'exp-1',
+      unregisterExpectedListing: () => {},
+      checkAndProcess: async () => {},
+    };
+    const seller = new AutoSellerService({
+      steamClient: mockSteam,
+      pricingEngine: { deleteItem: () => false },
+      confirmationManager: mockConf,
+      pluginManager: { getAll: () => [], get: () => null },
+      configStore: store,
+    });
+
+    const batchRes = await seller.sellItems([
+      {
+        pluginId: 'banana',
+        gameName: 'Banana',
+        appId: 2923300,
+        contextId: 2,
+        assetId: 'fail-1',
+        amount: 1,
+        sellableAmount: 1,
+        marketHashName: 'Banana',
+        pricing: { strategy: 'fixed', basisLabel: 'Fixed $0.03', buyerPaysUsd: 0.03, sellerReceivesUsd: 0.01, sellerReceivesCents: 1 },
+      },
+      {
+        pluginId: 'banana',
+        gameName: 'Banana',
+        appId: 2923300,
+        contextId: 2,
+        assetId: 'ok-1',
+        amount: 1,
+        sellableAmount: 1,
+        marketHashName: 'Green Banana',
+        pricing: { strategy: 'fixed', basisLabel: 'Fixed $0.03', buyerPaysUsd: 0.03, sellerReceivesUsd: 0.01, sellerReceivesCents: 1 },
+      },
+    ]);
+
+    assert.equal(batchRes.processedCount, 1);
+    assert.equal(batchRes.failedCount, 1);
+    assert.equal(batchRes.errors.length, 1);
+    assert.equal(batchRes.errors[0].itemName, 'Banana');
+    assert.match(batchRes.errors[0].error, /restricted from using the Community Market/i);
+
+    // History record also retains the exact error reason
+    const histErr = store.getHistory().listings.find((l) => l.status === 'error');
+    assert.ok(histErr);
+    assert.match(histErr.error, /restricted from using the Community Market/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

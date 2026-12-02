@@ -1104,12 +1104,53 @@ export class SteamClientService extends EventEmitter {
           json: true,
         },
         (err, response, body) => {
-          if (err) return reject(err);
-          if (response.statusCode === 429) {
-            return reject(new Error('Steam rate limited listing request (HTTP 429).'));
+          if (err) {
+            return reject(new Error(`Network error communicating with Steam Market: ${err.message}`));
           }
-          if (!body || !body.success) {
-            const msg = body?.message || `Steam rejected listing (HTTP ${response.statusCode})`;
+          const statusCode = response?.statusCode || 0;
+          if (statusCode === 429) {
+            return reject(
+              new Error('Steam rate limited your listing request (HTTP 429). Wait a minute or increase listing delay.')
+            );
+          }
+
+          // Parse JSON body if Steam returned a JSON string on non-200 status codes
+          let parsedBody = body;
+          if (typeof body === 'string') {
+            try {
+              parsedBody = JSON.parse(body);
+            } catch {
+              parsedBody = null;
+            }
+          }
+
+          if (!parsedBody || !parsedBody.success) {
+            const rawMsg =
+              parsedBody && typeof parsedBody.message === 'string'
+                ? parsedBody.message
+                    .replace(/<[^>]*>/g, ' ')
+                    .replace(/&nbsp;/gi, ' ')
+                    .replace(/&amp;/gi, '&')
+                    .replace(/&quot;/gi, '"')
+                    .replace(/&#39;/gi, "'")
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                : '';
+
+            let msg = rawMsg;
+            if (!msg) {
+              if (statusCode === 401 || statusCode === 403) {
+                msg =
+                  `Steam rejected listing (HTTP ${statusCode} — your Steam web session expired or is not logged in). Reconnect your Steam account and try again.`;
+              } else if (statusCode === 400) {
+                msg =
+                  'Steam rejected listing (HTTP 400 — invalid price, quantity, or item is no longer marketable / already listed). Refresh your inventory and try again.';
+              } else if (statusCode >= 500) {
+                msg = `Steam Market servers returned an error (HTTP ${statusCode}). Steam may be temporarily down — try again in a moment.`;
+              } else {
+                msg = `Steam rejected listing (HTTP ${statusCode || 'unknown'}). Check that the item is still in your inventory and your account can use the Community Market.`;
+              }
+            }
             return reject(new Error(msg));
           }
           this._inventoryCacheEpoch += 1;
@@ -1117,12 +1158,14 @@ export class SteamClientService extends EventEmitter {
           this._inventoryInFlight.clear();
           resolve({
             success: true,
-            listingId: body.listingid ? String(body.listingid) : null,
+            listingId: parsedBody.listingid ? String(parsedBody.listingid) : null,
             requiresConfirmation: Boolean(
-              body.requires_confirmation || body.needs_mobile_confirmation || body.needs_email_confirmation
+              parsedBody.requires_confirmation ||
+                parsedBody.needs_mobile_confirmation ||
+                parsedBody.needs_email_confirmation
             ),
-            needsMobileConfirmation: Boolean(body.needs_mobile_confirmation),
-            raw: body,
+            needsMobileConfirmation: Boolean(parsedBody.needs_mobile_confirmation),
+            raw: parsedBody,
           });
         }
       );

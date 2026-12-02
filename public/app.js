@@ -164,8 +164,69 @@ function toast(message, type = 'info') {
   const el = document.createElement('div');
   el.className = `toast ${type}`;
   el.textContent = message;
+  el.title = 'Click to dismiss';
+  el.style.cursor = 'pointer';
+  el.addEventListener('click', () => el.remove());
   container.appendChild(el);
-  setTimeout(() => el.remove(), 4200);
+  const durationMs = type === 'error' ? 9500 : 4500;
+  setTimeout(() => el.remove(), durationMs);
+}
+
+function extractSellErrors(sellResult) {
+  if (!sellResult) return [];
+  if (Array.isArray(sellResult.errors) && sellResult.errors.length > 0) {
+    return sellResult.errors.map((e) => ({
+      itemName: e.itemName || e.marketHashName || e.name || 'Item',
+      error: e.error || 'Unknown Steam error',
+    }));
+  }
+  const results = Array.isArray(sellResult.results) ? sellResult.results : [];
+  return results
+    .filter((r) => r && r.status === 'error')
+    .map((r) => ({
+      itemName: r.marketHashName || r.name || 'Item',
+      error: r.error || 'Unknown Steam error',
+    }));
+}
+
+function clearSellErrorBanner(elementId) {
+  const el = document.getElementById(elementId);
+  if (!el) return;
+  el.innerHTML = '';
+  el.classList.add('hidden');
+}
+
+function showSellErrorBanner(elementId, { title = 'Could not sell item(s)', errors = [] } = {}) {
+  const el = document.getElementById(elementId);
+  if (!el) return;
+  const list = Array.isArray(errors) ? errors : [];
+  if (list.length === 0) {
+    clearSellErrorBanner(elementId);
+    return;
+  }
+
+  // Group identical error reasons if many items failed for the same reason
+  const shown = list.slice(0, 8);
+  const extraCount = list.length - shown.length;
+  const itemsHtml = shown
+    .map(
+      (e) =>
+        `<li><strong>${esc(e.itemName || 'Item')}:</strong> ${esc(e.error || 'Unknown error')}</li>`
+    )
+    .join('');
+
+  el.innerHTML = `
+    <div class="sell-error-header">
+      <span>${esc(title)}</span>
+      <button type="button" class="btn secondary btn-sm btn-dismiss-sell-err" style="padding:2px 8px; font-size:11px">Dismiss</button>
+    </div>
+    <ul class="sell-error-list">
+      ${itemsHtml}
+      ${extraCount > 0 ? `<li class="muted">...and ${extraCount} more failure(s) (see History &amp; Activity Feed for full list).</li>` : ''}
+    </ul>
+  `;
+  el.classList.remove('hidden');
+  el.querySelector('.btn-dismiss-sell-err')?.addEventListener('click', () => clearSellErrorBanner(elementId));
 }
 
 function esc(str) {
@@ -1019,9 +1080,16 @@ function renderHistory() {
             <td class="muted">${esc(r.basisLabel || r.strategy || '')}</td>
             <td class="price-main">${formatUsd(r.buyerPaysUsd)}</td>
             <td class="price-main" style="color:var(--green)">${formatUsd(r.sellerReceivesUsd)}</td>
-            <td><span class="plan-badge ${r.status === 'error' ? 'err' : r.status === 'pending_confirmation' ? 'hold' : 'auto'}">${esc(
-              r.status
-            )}</span></td>
+            <td>
+              <span class="plan-badge ${r.status === 'error' ? 'err' : r.status === 'pending_confirmation' ? 'hold' : 'auto'}" title="${esc(
+                r.error || r.status
+              )}">${esc(r.status)}</span>
+              ${
+                r.status === 'error' && r.error
+                  ? `<div class="history-error-reason">${esc(r.error)}</div>`
+                  : ''
+              }
+            </td>
           </tr>
         `
           )
@@ -1516,7 +1584,9 @@ function renderTimedSells() {
           </div>
           ${
             j.lastRunAt
-              ? `<div class="muted">Last run ${new Date(j.lastRunAt).toLocaleString()} (${esc(j.lastRunStatus || '')}): ${esc(
+              ? `<div class="muted" style="${
+                  /fail|error|partial/i.test(String(j.lastRunStatus || '')) ? 'color:#ffa198' : ''
+                }">Last run ${new Date(j.lastRunAt).toLocaleString()} (${esc(j.lastRunStatus || '')}): ${esc(
                   j.lastRunSummary || ''
                 )}</div>`
               : ''
@@ -1848,6 +1918,7 @@ document.getElementById('btnSellSelected').addEventListener('click', async () =>
     if (!ok) return;
   }
 
+  clearSellErrorBanner('dashboardSellErrorBanner');
   try {
     const res = await api('/api/sell', {
       method: 'POST',
@@ -1858,14 +1929,38 @@ document.getElementById('btnSellSelected').addEventListener('click', async () =>
     renderTopAndSidebar();
     renderConfirmations();
     renderHistory();
-    toast(
-      dryRun
-        ? `Simulated ${res.result.processedCount} item(s) in Dry-Run Mode.`
-        : `Processed ${res.result.processedCount} item(s)! Check Confirmations & History.`,
-      'success'
-    );
+
+    const failures = extractSellErrors(res.result);
+    const processed = Number(res.result?.processedCount || 0);
+    if (failures.length > 0) {
+      showSellErrorBanner('dashboardSellErrorBanner', {
+        title:
+          processed > 0
+            ? `Listed ${processed.toLocaleString()} item(s), but ${failures.length} failed to sell:`
+            : `Failed to sell ${failures.length} item(s):`,
+        errors: failures,
+      });
+      const firstReason = failures[0].error || 'Unknown error';
+      toast(
+        processed > 0
+          ? `Listed ${processed.toLocaleString()} item(s), but ${failures.length} failed: ${firstReason}`
+          : `Could not sell (${failures.length} failed): ${firstReason}`,
+        'error'
+      );
+    } else {
+      toast(
+        dryRun
+          ? `Simulated ${processed} item(s) in Dry-Run Mode.`
+          : `Processed ${processed} item(s)! Check Confirmations & History.`,
+        'success'
+      );
+    }
   } catch (err) {
-    toast(err.message, 'error');
+    showSellErrorBanner('dashboardSellErrorBanner', {
+      title: 'Could not start sell:',
+      errors: [{ itemName: 'Sell Batch', error: err.message }],
+    });
+    toast(`Sell failed: ${err.message}`, 'error');
   }
 });
 
@@ -2630,11 +2725,13 @@ function openDirectSellModal(rowsToSell) {
   }
 
   state.directSellDraft = draft;
+  clearSellErrorBanner('directSellErrorBox');
   document.getElementById('directSellModal').classList.remove('hidden');
   renderDirectSellModal();
 }
 
 function closeDirectSellModal() {
+  clearSellErrorBanner('directSellErrorBox');
   document.getElementById('directSellModal')?.classList.add('hidden');
 }
 
@@ -2889,6 +2986,8 @@ document.getElementById('btnConfirmDirectSell')?.addEventListener('click', async
 
   btn.disabled = true;
   btn.textContent = 'Selling...';
+  clearSellErrorBanner('directSellErrorBox');
+  clearSellErrorBanner('invSellErrorBanner');
   try {
     const items = state.directSellDraft.map((d) => ({
       pluginId: d.pluginId,
@@ -2906,20 +3005,51 @@ document.getElementById('btnConfirmDirectSell')?.addEventListener('click', async
     state.inventory = res.inventory || state.inventory;
     state.history = res.history || state.history;
     state.confirmations = res.confirmations || state.confirmations;
-    state.selectedInvKeys.clear();
-    closeDirectSellModal();
     renderTopAndSidebar();
     renderInventoryExplorer();
     renderHistory();
     renderConfirmations();
-    toast(
-      res.result?.dryRun
-        ? `[DRY-RUN] Simulated selling ${res.result.processedCount.toLocaleString()} item(s)!`
-        : `Listed ${res.result?.processedCount?.toLocaleString() || 0} item(s) on Steam Market!`,
-      'success'
-    );
+
+    const failures = extractSellErrors(res.result);
+    const processed = Number(res.result?.processedCount || 0);
+
+    if (failures.length > 0 && processed === 0) {
+      // Keep the modal open so the user immediately sees WHY selling failed
+      showSellErrorBanner('directSellErrorBox', {
+        title: `Could not sell (${failures.length} failed):`,
+        errors: failures,
+      });
+      toast(`Could not sell: ${failures[0].error}`, 'error');
+      return;
+    }
+
+    state.selectedInvKeys.clear();
+    closeDirectSellModal();
+    renderInventoryExplorer();
+
+    if (failures.length > 0) {
+      showSellErrorBanner('invSellErrorBanner', {
+        title: `Listed ${processed.toLocaleString()} item(s), but ${failures.length} failed to sell:`,
+        errors: failures,
+      });
+      toast(
+        `Listed ${processed.toLocaleString()} item(s), but ${failures.length} failed: ${failures[0].error}`,
+        'error'
+      );
+    } else {
+      toast(
+        res.result?.dryRun
+          ? `[DRY-RUN] Simulated selling ${processed.toLocaleString()} item(s)!`
+          : `Listed ${processed.toLocaleString()} item(s) on Steam Market!`,
+        'success'
+      );
+    }
   } catch (err) {
-    toast(err.message, 'error');
+    showSellErrorBanner('directSellErrorBox', {
+      title: 'Could not sell:',
+      errors: [{ itemName: 'Direct Sell', error: err.message }],
+    });
+    toast(`Could not sell: ${err.message}`, 'error');
   } finally {
     btn.disabled = false;
     updateDirectSellTotals();
@@ -3654,6 +3784,19 @@ function clearSensitiveClientState() {
   state.sdaLoginApprovals = null;
   hideSdaRevealBox();
   closeStepUpModal();
+  pendingVault2faSecret = '';
+  pendingVault2faUri = '';
+  const qrImg = document.getElementById('vault2faQrImg');
+  if (qrImg) qrImg.removeAttribute('src');
+  const v2faDisp = document.getElementById('vault2faSecretDisplay');
+  if (v2faDisp) v2faDisp.textContent = '';
+  document.getElementById('vault2faSetupBox')?.classList.add('hidden');
+  document.getElementById('vault2faRecoveryBox')?.classList.add('hidden');
+  const v2faRec = document.getElementById('vault2faRecoveryCodes');
+  if (v2faRec) v2faRec.textContent = '';
+  document.getElementById('transferGeneratedCodeBox')?.classList.add('hidden');
+  const tCode = document.getElementById('transferGeneratedCode');
+  if (tCode) tCode.textContent = '------';
   const sidebarTotp = document.getElementById('sidebarTotpBox');
   if (sidebarTotp) sidebarTotp.classList.add('hidden');
 }
@@ -3849,6 +3992,14 @@ document.getElementById('btnStartVault2fa')?.addEventListener('click', async () 
     pendingVault2faUri = res.otpauthUri || '';
     const disp = document.getElementById('vault2faSecretDisplay');
     if (disp) disp.textContent = pendingVault2faSecret;
+    const qrImg = document.getElementById('vault2faQrImg');
+    const qrWrap = document.getElementById('vault2faQrWrap');
+    if (qrImg && res.qrDataUrl) {
+      qrImg.src = res.qrDataUrl;
+      qrWrap?.classList.remove('hidden');
+    } else if (qrWrap) {
+      qrWrap.classList.add('hidden');
+    }
     document.getElementById('vault2faSetupBox')?.classList.remove('hidden');
     document.getElementById('vault2faVerifyCode')?.focus();
   } catch (err) {
@@ -3859,6 +4010,8 @@ document.getElementById('btnStartVault2fa')?.addEventListener('click', async () 
 document.getElementById('btnCancelVault2fa')?.addEventListener('click', () => {
   pendingVault2faSecret = '';
   pendingVault2faUri = '';
+  const qrImg = document.getElementById('vault2faQrImg');
+  if (qrImg) qrImg.removeAttribute('src');
   document.getElementById('vault2faSetupBox')?.classList.add('hidden');
   const inp = document.getElementById('vault2faVerifyCode');
   if (inp) inp.value = '';
@@ -3890,6 +4043,8 @@ document.getElementById('btnConfirmVault2fa')?.addEventListener('click', async (
     });
     pendingVault2faSecret = '';
     pendingVault2faUri = '';
+    const qrImg = document.getElementById('vault2faQrImg');
+    if (qrImg) qrImg.removeAttribute('src');
     document.getElementById('vault2faSetupBox')?.classList.add('hidden');
     document.getElementById('vault2faVerifyCode').value = '';
     if (res.vault) state.vault = res.vault;

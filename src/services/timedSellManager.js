@@ -964,8 +964,21 @@ export class TimedSellManager extends EventEmitter {
             maxItemsOverride: remainingQuota,
           });
           totalProcessed += sellResult.processedCount;
+          const batchFailures = Array.isArray(sellResult.errors)
+            ? sellResult.errors
+            : (sellResult.results || []).filter((r) => r.status === 'error');
+          if (batchFailures.length > 0) {
+            totalErrors += batchFailures.length;
+            const uniqueReasons = Array.from(
+              new Set(batchFailures.map((f) => f.error || 'Unknown error').filter(Boolean))
+            ).slice(0, 3);
+            accountSummaries.push(
+              `${acc.label}: ${sellResult.processedCount} listed, ${batchFailures.length} failed (${uniqueReasons.join('; ')})`
+            );
+          } else {
+            accountSummaries.push(`${acc.label}: ${sellResult.processedCount} processed`);
+          }
           remainingQuota = Math.max(0, remainingQuota - sellResult.processedCount);
-          accountSummaries.push(`${acc.label}: ${sellResult.processedCount} processed`);
 
           // If a specific-item live sell sold every copy (keepAtLeast === 0), prune ALL sold-out unique items across all games!
           if (

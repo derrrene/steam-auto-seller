@@ -1005,10 +1005,16 @@ export class AutoSellerService extends EventEmitter {
         this._applyLiveSalesToLastScan(succeededLiveSales);
       }
 
+      const failedResults = results.filter((r) => r.status === 'error');
       return {
         dryRun,
         demoMode,
         processedCount: totalUnitsProcessed,
+        failedCount: failedResults.length,
+        errors: failedResults.map((r) => ({
+          itemName: r.marketHashName || r.name || 'Item',
+          error: r.error || 'Unknown Steam error',
+        })),
         listingsSubmitted: results.length,
         results,
       };
