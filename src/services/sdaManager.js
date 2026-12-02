@@ -186,6 +186,7 @@ export function decryptExportedMaFile(bundleInput, exportPassphrase) {
 export class SdaManager extends EventEmitter {
   constructor({
     configStore,
+    runnerTokenStore = null,
     dataDir = null,
     LoginSessionClass = LoginSession,
     LoginApproverClass = LoginApprover,
@@ -196,6 +197,7 @@ export class SdaManager extends EventEmitter {
   } = {}) {
     super();
     this.configStore = configStore;
+    this.runnerTokenStore = runnerTokenStore;
     this.dataDir = dataDir || configStore?.dataDir || DATA_DIR;
     this._LoginSession = LoginSessionClass;
     this._LoginApprover = LoginApproverClass;
@@ -214,6 +216,55 @@ export class SdaManager extends EventEmitter {
 
   clearMobileSessions() {
     this._mobileTokenCache.clear();
+  }
+
+  listEmergencyUnlinkAccounts() {
+    if (!this.runnerTokenStore || typeof this.runnerTokenStore.listEmergencyUnlinkAccounts !== 'function') {
+      return [];
+    }
+    try {
+      return this.runnerTokenStore.listEmergencyUnlinkAccounts();
+    } catch {
+      return [];
+    }
+  }
+
+  _syncEmergencyUnlinkTokenForAccount(accountId) {
+    if (!this.runnerTokenStore || typeof this.runnerTokenStore.saveEmergencyUnlinkToken !== 'function') {
+      return { saved: false, reason: 'No runnerTokenStore configured.' };
+    }
+    if (!this.configStore?.isVaultUnlocked?.()) {
+      return { saved: false, reason: 'Vault is locked.' };
+    }
+    const acc = this.configStore.getAccountRaw(accountId);
+    if (!acc || !acc.revocationCode || !acc.mobileRefreshToken) {
+      return { saved: false, reason: 'Missing revocationCode or mobileRefreshToken.' };
+    }
+    try {
+      return this.runnerTokenStore.saveEmergencyUnlinkToken(acc.id, {
+        accountId: acc.id,
+        label: acc.label || acc.username || acc.id,
+        username: acc.username || '',
+        steamId: acc.steamId || '',
+        mobileRefreshToken: acc.mobileRefreshToken,
+        revocationCode: acc.revocationCode,
+      });
+    } catch (err) {
+      logger.warn('sda', `Could not save OS-protected emergency unlink token for "${acc.label || acc.id}": ${err.message}`);
+      return { saved: false, reason: err.message };
+    }
+  }
+
+  syncAllEmergencyUnlinkTokens() {
+    if (!this.configStore?.isVaultUnlocked?.()) return 0;
+    let synced = 0;
+    for (const acc of this.configStore.getAllAccountsRaw()) {
+      if (acc.fullyEnrolled && acc.revocationCode && acc.mobileRefreshToken) {
+        const res = this._syncEmergencyUnlinkTokenForAccount(acc.id);
+        if (res.saved) synced += 1;
+      }
+    }
+    return synced;
   }
 
   _requireUnlockedVault() {
@@ -1007,6 +1058,9 @@ export class SdaManager extends EventEmitter {
         enrollmentState: 'enrolled',
       });
 
+      // Automatically save OS-protected Emergency Unlink Token (zero-password lock-screen & uninstall safety!)
+      this._syncEmergencyUnlinkTokenForAccount(accountId);
+
       logger.success(
         'sda',
         `Steam Guard Mobile Authenticator finalized and active for "${accountLabel}"!`
@@ -1119,85 +1173,36 @@ export class SdaManager extends EventEmitter {
     };
   }
 
-  /**
-   * Disable Steam Guard Mobile Authenticator on Steam using revocation_code.
-   * Requires step-up passphrase verification token and archives old authenticator BEFORE clearing!
-   */
-  async disableTwoFactor({ accountId = null, revocationCode, stepUpToken, password = null } = {}) {
-    this._requireUnlockedVault();
-
-    if (!this.configStore.consumeStepUpToken(stepUpToken)) {
-      throw makeHttpError(
-        'Step-up Master Passphrase verification is required or has expired.',
-        403,
-        { code: 'STEP_UP_REQUIRED' }
-      );
+  async _buildCommunityFromMobileRefreshToken(mobileRefreshToken) {
+    const session = new this._LoginSession(EAuthTokenPlatformType.MobileApp);
+    session.refreshToken = mobileRefreshToken;
+    if (typeof session.refreshAccessToken !== 'function') {
+      throw makeHttpError('Steam MobileApp session refresh is unavailable.', 500);
     }
-
-    const acc = this.configStore.getAccountRaw(accountId);
-    if (!acc) {
-      throw makeHttpError('Account not found in vault.', 404);
+    await session.refreshAccessToken();
+    const cookies = await session.getWebCookies();
+    const accessToken = session.accessToken;
+    if (!accessToken) {
+      throw makeHttpError('Steam did not return a MobileApp access token from refresh token.', 502);
     }
-    if (!acc.sharedSecret && !acc.revocationCode) {
-      throw makeHttpError('This account does not have a Steam Guard Mobile Authenticator configured.', 400);
-    }
+    logger.addRedactedValues([accessToken, session.refreshToken, ...(Array.isArray(cookies) ? cookies : [])].filter(Boolean));
+    const community = new this._SteamCommunity();
+    community.setCookies(cookies);
+    community.setMobileAppAccessToken(accessToken);
+    return { community, accessToken, rotatedRefreshToken: session.refreshToken || mobileRefreshToken };
+  }
 
-    const providedRev = String(revocationCode ?? '').trim().toUpperCase();
-    if (!/^R[0-9A-Z]{4,12}$/.test(providedRev)) {
-      throw makeHttpError('A valid Steam revocation code (e.g. R12345) is required to disable 2FA.', 400);
-    }
-    if (acc.revocationCode && !timingSafeCodeEqual(providedRev, acc.revocationCode)) {
-      throw makeHttpError('Provided revocation code does not match the stored revocation code for this account.', 400);
-    }
-
-    const effectivePassword = typeof password === 'string' && password.length > 0 ? password : acc.password;
-    if (!acc.username || !effectivePassword) {
-      throw makeHttpError('Steam username and password are required to authenticate and disable 2FA.', 400);
-    }
-    logger.addRedactedValues([effectivePassword, providedRev]);
-
-    await this._syncTimeOffset({ force: true });
-
-    const twoFactorCode = acc.sharedSecret
-      ? this._SteamTotp.generateAuthCode(acc.sharedSecret, this._timeOffset)
-      : undefined;
-
-    const { mobileSession, startRes, authPromise } = await this._authenticateMobileSession({
-      accountName: acc.username,
-      password: effectivePassword,
-      steamGuardCode: twoFactorCode,
-    });
-
-    if (startRes?.actionRequired) {
-      try {
-        mobileSession.cancelLoginAttempt?.();
-      } catch {}
-      throw makeHttpError(
-        'Steam requested additional Guard verification during disableTwoFactor login. Verify your TOTP secret/clock and retry.',
-        400
-      );
-    }
-
-    await this._awaitAuthenticated(authPromise, 30_000);
-    const { community } = await this._buildCommunityFromMobileSession(mobileSession);
-
-    await new Promise((resolve, reject) => {
-      community.disableTwoFactor(providedRev, (err) => {
-        if (err) return reject(makeHttpError(`Steam disableTwoFactor failed: ${err.message}`, 400));
-        resolve();
-      });
-    });
-
-    // Archive old authenticator secrets BEFORE clearing active fields!
+  _archiveAndClearAccountAuthenticator(acc, reason = 'disabled', fallbackRevCode = '') {
+    if (!acc || !this.configStore?.isVaultUnlocked?.()) return 0;
     const archivedList = Array.isArray(acc.archivedAuthenticators) ? [...acc.archivedAuthenticators] : [];
     archivedList.push({
       archivedAt: new Date().toISOString(),
-      reason: 'disabled',
+      reason,
       steamId: acc.steamId || '',
       username: acc.username || '',
       sharedSecret: acc.sharedSecret || '',
       identitySecret: acc.identitySecret || '',
-      revocationCode: acc.revocationCode || providedRev,
+      revocationCode: acc.revocationCode || fallbackRevCode,
       serialNumber: acc.serialNumber || '',
       tokenGid: acc.tokenGid || '',
       secret1: acc.secret1 || '',
@@ -1217,11 +1222,118 @@ export class SdaManager extends EventEmitter {
       secret1: '',
       uri: '',
       serverTime: '',
+      mobileRefreshToken: '',
       fullyEnrolled: false,
       sdaManaged: false,
       enrolledAt: null,
       enrollmentState: null,
     });
+    return archivedList.length;
+  }
+
+  /**
+   * Disable Steam Guard Mobile Authenticator on Steam WITHOUT requiring Master Passphrase or Steam password.
+   * Uses the account's saved MobileApp refresh token (or OS Emergency Unlink Token, or saved vault credentials),
+   * and archives old authenticator secrets inside the vault BEFORE clearing!
+   */
+  async disableTwoFactor({
+    accountId = null,
+    revocationCode = null,
+    password = null,
+    confirmedHold = false,
+  } = {}) {
+    this._requireUnlockedVault();
+
+    if (confirmedHold !== true) {
+      throw makeHttpError(
+        'Please confirm that you understand removing the authenticator triggers a 15-day Steam trade/market hold.',
+        400
+      );
+    }
+
+    const acc = this.configStore.getAccountRaw(accountId);
+    if (!acc) {
+      throw makeHttpError('Account not found in vault.', 404);
+    }
+    if (!acc.sharedSecret && !acc.revocationCode) {
+      throw makeHttpError('This account does not have a Steam Guard Mobile Authenticator configured.', 400);
+    }
+
+    const emergencyTok = this.runnerTokenStore?.loadEmergencyUnlinkToken?.(acc.id) || null;
+    const effectiveRev = String(revocationCode || acc.revocationCode || emergencyTok?.revocationCode || '')
+      .trim()
+      .toUpperCase();
+
+    if (!/^R[0-9A-Z]{4,12}$/.test(effectiveRev)) {
+      throw makeHttpError(
+        'No stored revocation code (Rxxxxx) was found for this account. Enter your Rxxxxx revocation code to disable 2FA.',
+        400
+      );
+    }
+    if (acc.revocationCode && revocationCode && !timingSafeCodeEqual(effectiveRev, acc.revocationCode)) {
+      throw makeHttpError('Provided revocation code does not match the stored revocation code for this account.', 400);
+    }
+    logger.addRedactedValues([effectiveRev]);
+
+    let community = null;
+    const mobileRefreshToken = acc.mobileRefreshToken || emergencyTok?.mobileRefreshToken || '';
+
+    // 1. Prefer passwordless MobileApp refresh token!
+    if (mobileRefreshToken) {
+      try {
+        const built = await this._buildCommunityFromMobileRefreshToken(mobileRefreshToken);
+        community = built.community;
+      } catch (err) {
+        logger.warn('sda', `MobileApp refresh token could not be used to disable 2FA (${err.message}); trying saved credentials...`);
+      }
+    }
+
+    // 2. Fallback to saved credentials + auto-generated TOTP code (still zero password typing if password is in vault!)
+    if (!community) {
+      const effectivePassword = typeof password === 'string' && password.length > 0 ? password : acc.password;
+      if (!acc.username || !effectivePassword) {
+        throw makeHttpError(
+          'Could not refresh MobileApp session and no saved Steam password is available. Enter your Steam password to finish removing 2FA.',
+          400
+        );
+      }
+      logger.addRedactedValues([effectivePassword]);
+      await this._syncTimeOffset({ force: true });
+      const twoFactorCode = acc.sharedSecret
+        ? this._SteamTotp.generateAuthCode(acc.sharedSecret, this._timeOffset)
+        : undefined;
+
+      const { mobileSession, startRes, authPromise } = await this._authenticateMobileSession({
+        accountName: acc.username,
+        password: effectivePassword,
+        steamGuardCode: twoFactorCode,
+      });
+
+      if (startRes?.actionRequired) {
+        try {
+          mobileSession.cancelLoginAttempt?.();
+        } catch {}
+        throw makeHttpError(
+          'Steam requested additional Guard verification during disableTwoFactor login. Verify your TOTP secret/clock and retry.',
+          400
+        );
+      }
+
+      await this._awaitAuthenticated(authPromise, 30_000);
+      const built = await this._buildCommunityFromMobileSession(mobileSession);
+      community = built.community;
+    }
+
+    await new Promise((resolve, reject) => {
+      community.disableTwoFactor(effectiveRev, (err) => {
+        if (err) return reject(makeHttpError(`Steam disableTwoFactor failed: ${err.message}`, 400));
+        resolve();
+      });
+    });
+
+    const archivedCount = this._archiveAndClearAccountAuthenticator(acc, 'disabled', effectiveRev);
+    this._mobileTokenCache.delete(acc.id);
+    this.runnerTokenStore?.deleteEmergencyUnlinkToken?.(acc.id);
 
     if (this._session?.accountId === acc.id) {
       this._zeroizeSession();
@@ -1230,14 +1342,77 @@ export class SdaManager extends EventEmitter {
 
     logger.warn(
       'sda',
-      `Disabled Steam Guard Mobile Authenticator for "${acc.label || acc.username}". Old secrets were archived inside the encrypted vault.`
+      `Disabled Steam Guard Mobile Authenticator for "${acc.label || acc.username}" (passwordless). Old secrets were archived inside the encrypted vault.`
     );
 
     return {
       disabled: true,
       accountId: acc.id,
       steamId: acc.steamId || null,
-      archivedCount: archivedList.length,
+      archivedCount,
+    };
+  }
+
+  /**
+   * Emergency passwordless 2FA removal that works EVEN WHEN THE MASTER VAULT IS LOCKED (or during uninstall!).
+   * Uses the OS-protected (Windows DPAPI / Linux keyring) Emergency Unlink Token containing ONLY
+   * mobileRefreshToken + revocationCode (zero passwords, zero shared_secret, zero identity_secret).
+   */
+  async emergencyDisableTwoFactor({ accountId, confirmedHold = false } = {}) {
+    if (confirmedHold !== true) {
+      throw makeHttpError(
+        'Please confirm that removing the Steam Authenticator reverts the account to Email Guard and triggers a 15-day Steam hold.',
+        400
+      );
+    }
+
+    const token = this.runnerTokenStore?.loadEmergencyUnlinkToken?.(accountId);
+    if (!token || !token.mobileRefreshToken || !token.revocationCode) {
+      throw makeHttpError(
+        'No OS-protected emergency unlink token was found for this account on this computer.',
+        404
+      );
+    }
+
+    logger.addRedactedValues([token.mobileRefreshToken, token.revocationCode]);
+
+    const { community } = await this._buildCommunityFromMobileRefreshToken(token.mobileRefreshToken);
+
+    await new Promise((resolve, reject) => {
+      community.disableTwoFactor(token.revocationCode, (err) => {
+        if (err) return reject(makeHttpError(`Steam disableTwoFactor failed: ${err.message}`, 400));
+        resolve();
+      });
+    });
+
+    this._mobileTokenCache.delete(token.accountId);
+    this.runnerTokenStore.deleteEmergencyUnlinkToken(token.accountId);
+
+    // If vault happens to be unlocked right now, also archive & clear active 2FA fields in vault
+    let archivedCount = 0;
+    if (this.configStore?.isVaultUnlocked?.()) {
+      const acc = this.configStore.getAccountRaw(token.accountId);
+      if (acc) {
+        archivedCount = this._archiveAndClearAccountAuthenticator(
+          acc,
+          'emergency_disabled',
+          token.revocationCode
+        );
+      }
+    }
+
+    logger.warn(
+      'sda',
+      `Emergency-removed Steam Guard Mobile Authenticator for "${token.label || token.username || token.accountId}" without password. You can now switch back to your phone authenticator.`
+    );
+
+    return {
+      disabled: true,
+      emergency: true,
+      accountId: token.accountId,
+      label: token.label || token.username || token.accountId,
+      steamId: token.steamId || null,
+      archivedCount,
     };
   }
 
@@ -1384,6 +1559,7 @@ export class SdaManager extends EventEmitter {
             if (session.refreshToken && session.refreshToken !== acc.mobileRefreshToken) {
               try {
                 this.configStore.updateAccount(acc.id, { mobileRefreshToken: session.refreshToken });
+                this._syncEmergencyUnlinkTokenForAccount(acc.id);
               } catch {}
             }
             return { acc, accessToken: session.accessToken };
@@ -1432,6 +1608,7 @@ export class SdaManager extends EventEmitter {
     if (refreshToken) {
       try {
         this.configStore.updateAccount(acc.id, { mobileRefreshToken: refreshToken });
+        this._syncEmergencyUnlinkTokenForAccount(acc.id);
       } catch {}
     }
 

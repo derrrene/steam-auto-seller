@@ -713,7 +713,7 @@
               <div>
                 <h2>Manage Enrolled Authenticators</h2>
                 <p class="muted">
-                  Reveal your emergency <code>Rxxxxx</code> revocation code, export an encrypted or plaintext <code>.maFile</code> backup, or disable 2FA. All sensitive actions require your Master Passphrase.
+                  Reveal your emergency <code>Rxxxxx</code> revocation code or export a <code>.maFile</code> backup (requires Master Passphrase), or remove the built-in authenticator anytime with <strong>no password needed</strong> (also available on the Lock Screen if you forget your passphrase).
                 </p>
               </div>
             </div>
@@ -1093,6 +1093,30 @@
         <div id="vaultThrottleNote" class="muted hidden" style="color:var(--amber)"></div>
         <button type="submit" class="btn primary" id="btnVaultUnlockSubmit" style="width:100%">Unlock Vault</button>
       </form>
+
+      <!-- Emergency Passwordless Steam Authenticator Removal (available even if locked out of the Vault!) -->
+      <details id="vaultEmergencyUnlinkBox" class="hidden" style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px">
+        <summary style="cursor:pointer; color:var(--amber); font-weight:600; font-size:13px">
+          Locked out? Remove Steam Authenticator Without Password
+        </summary>
+        <div class="form-stack" style="margin-top:10px">
+          <div class="muted" style="font-size:12px">
+            Uses your Windows/OS-protected emergency unlink token to remove this app's Steam Guard Mobile Authenticator on Steam so you can switch back to your phone app — <strong>no Master Passphrase or Steam password needed</strong>. Your encrypted vault stays locked.
+          </div>
+          <label class="field">
+            <span>Select Enrolled Steam Account</span>
+            <select id="vaultEmergencyAccountSel"></select>
+          </label>
+          <label class="inline-check">
+            <input type="checkbox" id="vaultEmergencyAckHold" />
+            <span style="font-size:12px">I understand Steam reverts this account to Email Guard and applies a 15-day trade/market hold.</span>
+          </label>
+          <div id="vaultEmergencyMsg" class="vault-error hidden"></div>
+          <button type="button" class="btn danger btn-sm" id="btnVaultEmergencyUnlink" style="width:100%">
+            Remove Steam Authenticator Now (No Password)
+          </button>
+        </div>
+      </details>
     </div>
   </div>
 
@@ -1128,22 +1152,22 @@
           </div>
         </div>
 
-        <!-- Extra fields for Disable 2FA -->
+        <!-- Extra fields for Disable 2FA (No Password Needed!) -->
         <div id="stepUpDisableFields" class="form-stack hidden" style="margin-top:0">
           <div class="alert-box warn">
-            <strong>15-Day Steam Hold Warning:</strong> Disabling your Mobile Authenticator triggers a 15-day Steam trade &amp; market hold. Your authenticator record will be archived locally before removal.
+            <strong>No Password Required — 15-Day Steam Hold Warning:</strong> Removing the Built-in Mobile Authenticator switches your Steam account back to Email Guard (so you can attach your phone app) and triggers Steam's 15-day trade &amp; market hold. Your old authenticator secrets will be archived locally in your vault first.
           </div>
-          <label class="field">
-            <span>Type your Revocation Code (Rxxxxx) to confirm</span>
+          <label class="field hidden" id="stepUpDisableRevWrap">
+            <span>Revocation Code (Rxxxxx — only needed if not stored in vault)</span>
             <input type="text" id="stepUpDisableRevCode" autocomplete="off" placeholder="e.g. R12345" style="font-family:monospace" />
           </label>
-          <label class="field">
-            <span>Steam Account Password (optional if saved in vault)</span>
-            <input type="password" id="stepUpDisableSteamPass" autocomplete="off" placeholder="Leave blank to use saved password" />
+          <label class="inline-check">
+            <input type="checkbox" id="stepUpDisableAckHold" />
+            <span>I understand Steam will revert to Email Guard and apply a 15-day trade/market hold.</span>
           </label>
         </div>
 
-        <label class="field">
+        <label class="field" id="stepUpMasterPassWrap">
           <span>Master Passphrase (Required)</span>
           <input type="password" id="stepUpMasterPass" autocomplete="current-password" placeholder="Enter your Vault Master Passphrase" required />
         </label>

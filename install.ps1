@@ -311,7 +311,12 @@ function Install-SteamAutoSeller {
             $restoreIncomplete = $true
         }
 
-        foreach ($metaFile in @('config.json', 'history.json')) {
+        $extraUnlinkFiles = @()
+        foreach ($uFile in @(Get-ChildItem -LiteralPath $backupDir -Filter 'sda-unlink-*.dpapi' -File -ErrorAction SilentlyContinue)) {
+            $extraUnlinkFiles += $uFile.Name
+        }
+
+        foreach ($metaFile in (@('config.json', 'history.json', 'sda-unlink-index.json') + $extraUnlinkFiles)) {
             $bFile = Join-Path $backupDir $metaFile
             $dFile = Join-Path $dataTarget $metaFile
             if (Test-Path -LiteralPath $bFile -PathType Leaf) {
@@ -325,7 +330,7 @@ function Install-SteamAutoSeller {
         }
 
         # Verify every backed-up file is safely present in data/ before deleting backup folder
-        $allTrackedFiles = @('vault.json', 'secrets.json', '.key', 'config.json', 'history.json')
+        $allTrackedFiles = @('vault.json', 'secrets.json', '.key', 'config.json', 'history.json', 'sda-unlink-index.json') + $extraUnlinkFiles
         $allPresentInData = (-not $restoreIncomplete)
         if ($allPresentInData) {
             foreach ($fname in $allTrackedFiles) {

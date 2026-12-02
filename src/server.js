@@ -106,7 +106,7 @@ async function bootstrap() {
     pluginManager,
     configStore,
   });
-  const sdaManager = new SdaManager({ configStore, steamClient });
+  const sdaManager = new SdaManager({ configStore, runnerTokenStore, steamClient });
 
   const pluginItemsCache = new Map(); // cacheKey -> { expiresAt, items }
   const sseClients = new Set(); // { res, authenticated }
@@ -484,7 +484,33 @@ async function bootstrap() {
       authenticated: isRequestAuthenticated(req),
       csrfToken,
       runnerTokenSupport: runnerTokenStore.getSupportInfo(),
+      emergencyUnlinkAccounts: sdaManager.listEmergencyUnlinkAccounts(),
     });
+  });
+
+  // Emergency passwordless 2FA removal (works even when the Master Vault is LOCKED / forgotten!)
+  // Protected by localhost Host, Origin, Sec-Fetch-Site, and double-submit CSRF cookie + header.
+  app.post('/api/sda/emergency-disable', async (req, res) => {
+    try {
+      const result = await sdaManager.emergencyDisableTwoFactor({
+        accountId: req.body?.accountId,
+        confirmedHold: req.body?.confirmedHold === true,
+      });
+      if (configStore.isVaultUnlocked()) {
+        broadcast('accountsUpdated', configStore.getAllSafeAccounts());
+      }
+      res.json({
+        ok: true,
+        ...result,
+        emergencyUnlinkAccounts: sdaManager.listEmergencyUnlinkAccounts(),
+      });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        error: safeErrMsg(err),
+        emergencyUnlinkAccounts: sdaManager.listEmergencyUnlinkAccounts(),
+      });
+    }
   });
 
   app.post('/api/vault/setup', (req, res) => {
@@ -492,6 +518,7 @@ async function bootstrap() {
       const vault = configStore.setupVault(req.body?.passphrase);
       issueAuthenticatedSession(res);
       broadcast('vaultStatus', vault);
+      sdaManager.syncAllEmergencyUnlinkTokens();
       steamClient.syncSteamTimeOffset().catch(() => {});
       tryAutoReconnectActiveAccount();
       logger.success('vault', 'Master Passphrase vault initialized and unlocked.');
@@ -511,6 +538,7 @@ async function bootstrap() {
       const vault = configStore.unlockVault(req.body?.passphrase);
       issueAuthenticatedSession(res);
       broadcast('vaultStatus', vault);
+      sdaManager.syncAllEmergencyUnlinkTokens();
       steamClient.syncSteamTimeOffset().catch(() => {});
       tryAutoReconnectActiveAccount();
       logger.success('vault', 'Vault unlocked.');
@@ -581,6 +609,7 @@ async function bootstrap() {
         },
         currencies: Object.values(STEAM_CURRENCIES),
         runnerTokenSupport: runnerTokenStore.getSupportInfo(),
+        emergencyUnlinkAccounts: sdaManager.listEmergencyUnlinkAccounts(),
         timedSells: {
           activeRun: timedSellManager.activeRun ? { phase: timedSellManager.activeRun.phase } : null,
         },
@@ -595,6 +624,7 @@ async function bootstrap() {
       vault: configStore.getVaultStatus(),
       sda: sdaManager.getState(),
       runnerTokenSupport: runnerTokenStore.getSupportInfo(),
+      emergencyUnlinkAccounts: sdaManager.listEmergencyUnlinkAccounts(),
       csrfToken,
       config: configStore.getConfig(),
       currencies: Object.values(STEAM_CURRENCIES),
@@ -1010,6 +1040,7 @@ async function bootstrap() {
         configStore.getActiveAccountId() === req.params.id || steamClient.activeAccountId === req.params.id;
       const accounts = configStore.deleteAccount(req.params.id);
       pricingEngine.deleteAccountCache(req.params.id);
+      runnerTokenStore.deleteEmergencyUnlinkToken(req.params.id);
       if (wasActive) {
         resetActiveAccountRuntime();
       }
@@ -1065,6 +1096,7 @@ async function bootstrap() {
     resetActiveAccountRuntime();
     pricingEngine.clearCache('__all__');
     runnerTokenStore.deleteAllScopedTokens();
+    runnerTokenStore.deleteAllEmergencyUnlinkTokens();
     const accounts = configStore.clearSecrets();
     broadcast('accountsUpdated', accounts);
     logger.warn('account', 'Cleared all locally stored Steam accounts and secrets.');

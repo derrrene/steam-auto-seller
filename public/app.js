@@ -4,6 +4,7 @@ const state = {
   locked: false,
   authRequired: false,
   runnerTokenSupport: null,
+  emergencyUnlinkAccounts: [],
   sda: null,
   sdaRevocationCode: null,
   sdaConfirmedRevCode: '',
@@ -3438,7 +3439,74 @@ function renderVaultOverlay() {
     }
     setTimeout(() => document.getElementById('vaultUnlockPass')?.focus(), 50);
   }
+
+  // Render Emergency Passwordless Steam Authenticator Removal section on Lock Screen if any tokens exist
+  const emBox = document.getElementById('vaultEmergencyUnlinkBox');
+  const emSel = document.getElementById('vaultEmergencyAccountSel');
+  const emAccounts = Array.isArray(state.emergencyUnlinkAccounts) ? state.emergencyUnlinkAccounts : [];
+  if (emBox && emSel) {
+    emBox.classList.toggle('hidden', emAccounts.length === 0);
+    if (emAccounts.length > 0) {
+      const prevEm = emSel.value;
+      emSel.innerHTML = emAccounts
+        .map(
+          (a) =>
+            `<option value="${esc(a.accountId)}">${esc(a.label || a.username || a.accountId)}${
+              a.steamId ? ` (${esc(a.steamId)})` : ''
+            }</option>`
+        )
+        .join('');
+      if (prevEm && emAccounts.some((a) => a.accountId === prevEm)) {
+        emSel.value = prevEm;
+      }
+    }
+  }
 }
+
+document.getElementById('btnVaultEmergencyUnlink')?.addEventListener('click', async () => {
+  const sel = document.getElementById('vaultEmergencyAccountSel');
+  const ack = document.getElementById('vaultEmergencyAckHold');
+  const msgEl = document.getElementById('vaultEmergencyMsg');
+  const btn = document.getElementById('btnVaultEmergencyUnlink');
+  const accountId = sel?.value || '';
+
+  if (msgEl) {
+    msgEl.classList.add('hidden');
+    msgEl.style.color = '';
+  }
+  if (!accountId) return;
+  if (!ack?.checked) {
+    if (msgEl) {
+      msgEl.textContent = 'Check the 15-day Steam hold confirmation box first.';
+      msgEl.classList.remove('hidden');
+    }
+    return;
+  }
+
+  btn.disabled = true;
+  const prevText = btn.textContent;
+  btn.textContent = 'Removing Authenticator on Steam...';
+  try {
+    const res = await api('/api/sda/emergency-disable', {
+      method: 'POST',
+      body: JSON.stringify({ accountId, confirmedHold: true }),
+    });
+    state.emergencyUnlinkAccounts = Array.isArray(res.emergencyUnlinkAccounts)
+      ? res.emergencyUnlinkAccounts
+      : [];
+    if (ack) ack.checked = false;
+    toast(`Removed Steam Authenticator for ${res.label || accountId}! You can now set up your phone app.`, 'success');
+    renderVaultOverlay();
+  } catch (err) {
+    if (msgEl) {
+      msgEl.textContent = err.message;
+      msgEl.classList.remove('hidden');
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevText;
+  }
+});
 
 function clearSensitiveClientState() {
   state.account = null;
@@ -3695,10 +3763,12 @@ function downloadTextFile(filename, content, contentType = 'application/json; ch
 function closeStepUpModal() {
   state.stepUpAction = null;
   document.getElementById('stepUpModal')?.classList.add('hidden');
-  ['stepUpMasterPass', 'stepUpExportPass', 'stepUpDisableRevCode', 'stepUpDisableSteamPass'].forEach((id) => {
+  ['stepUpMasterPass', 'stepUpExportPass', 'stepUpDisableRevCode'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
+  const ackEl = document.getElementById('stepUpDisableAckHold');
+  if (ackEl) ackEl.checked = false;
   const errEl = document.getElementById('stepUpError');
   if (errEl) {
     errEl.textContent = '';
@@ -3713,13 +3783,21 @@ function syncStepUpExportFields() {
 }
 
 function openStepUpModal(actionType, account) {
-  state.stepUpAction = { type: actionType, accountId: account.id, accountLabel: account.label || account.username || account.id };
+  state.stepUpAction = {
+    type: actionType,
+    accountId: account.id,
+    accountLabel: account.label || account.username || account.id,
+    hasRevocationCode: Boolean(account.hasRevocationCode),
+  };
   const modal = document.getElementById('stepUpModal');
   const titleEl = document.getElementById('stepUpTitle');
   const subEl = document.getElementById('stepUpSubtitle');
   const warnEl = document.getElementById('stepUpWarning');
   const exportFields = document.getElementById('stepUpExportFields');
   const disableFields = document.getElementById('stepUpDisableFields');
+  const masterPassWrap = document.getElementById('stepUpMasterPassWrap');
+  const masterPassInp = document.getElementById('stepUpMasterPass');
+  const disableRevWrap = document.getElementById('stepUpDisableRevWrap');
   const submitBtn = document.getElementById('btnConfirmStepUp');
   const errEl = document.getElementById('stepUpError');
 
@@ -3731,26 +3809,36 @@ function openStepUpModal(actionType, account) {
   if (actionType === 'reveal') {
     titleEl.textContent = 'Reveal Revocation Code (Rxxxxx)';
     subEl.textContent = `Verify your Master Passphrase to briefly reveal the recovery code for ${state.stepUpAction.accountLabel}.`;
+    masterPassWrap?.classList.remove('hidden');
+    if (masterPassInp) masterPassInp.required = true;
     submitBtn.textContent = 'Reveal Code';
     submitBtn.className = 'btn primary';
   } else if (actionType === 'export') {
     titleEl.textContent = 'Export Authenticator Backup (.maFile)';
     subEl.textContent = `Export Steam Guard secrets for ${state.stepUpAction.accountLabel}.`;
     exportFields.classList.remove('hidden');
+    masterPassWrap?.classList.remove('hidden');
+    if (masterPassInp) masterPassInp.required = true;
     document.getElementById('stepUpExportFormat').value = 'encrypted';
     syncStepUpExportFields();
     submitBtn.textContent = 'Download Backup';
     submitBtn.className = 'btn primary';
   } else if (actionType === 'disable') {
-    titleEl.textContent = 'Disable Steam Guard Authenticator';
-    subEl.textContent = `Remove built-in Mobile Authenticator from ${state.stepUpAction.accountLabel}.`;
+    titleEl.textContent = 'Remove Steam Guard Authenticator (No Password)';
+    subEl.textContent = `Remove built-in Mobile Authenticator from ${state.stepUpAction.accountLabel} so you can use your phone app instead.`;
     disableFields.classList.remove('hidden');
-    submitBtn.textContent = 'Disable 2FA on Steam';
+    masterPassWrap?.classList.add('hidden');
+    if (masterPassInp) masterPassInp.required = false;
+    // Only show manual R-code input if the vault doesn't already have one stored (e.g. partial .maFile import)
+    disableRevWrap?.classList.toggle('hidden', Boolean(account.hasRevocationCode));
+    submitBtn.textContent = 'Remove Authenticator on Steam';
     submitBtn.className = 'btn danger';
   }
 
   modal.classList.remove('hidden');
-  setTimeout(() => document.getElementById('stepUpMasterPass')?.focus(), 50);
+  if (actionType !== 'disable') {
+    setTimeout(() => masterPassInp?.focus(), 50);
+  }
 }
 
 document.getElementById('stepUpExportFormat')?.addEventListener('change', syncStepUpExportFields);
@@ -3770,6 +3858,44 @@ document.getElementById('stepUpForm')?.addEventListener('submit', async (e) => {
   const submitBtn = document.getElementById('btnConfirmStepUp');
   errEl.classList.add('hidden');
 
+  if (action.type === 'disable') {
+    const ackHold = Boolean(document.getElementById('stepUpDisableAckHold')?.checked);
+    if (!ackHold) {
+      errEl.textContent = 'Please check the 15-day Steam hold confirmation box first.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    const manualRev = (document.getElementById('stepUpDisableRevCode')?.value || '').trim();
+    if (!action.hasRevocationCode && !manualRev) {
+      errEl.textContent = 'Enter your Rxxxxx revocation code to remove 2FA (none is stored for this imported account).';
+      errEl.classList.remove('hidden');
+      return;
+    }
+
+    submitBtn.disabled = true;
+    const prevText = submitBtn.textContent;
+    submitBtn.textContent = 'Removing 2FA on Steam...';
+    try {
+      await api(`/api/sda/${encodeURIComponent(action.accountId)}/disable`, {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmedHold: true,
+          revocationCode: manualRev || undefined,
+        }),
+      });
+      closeStepUpModal();
+      await refreshFullState();
+      toast('Steam Guard Mobile Authenticator removed! You can now set up your phone app.', 'success');
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevText;
+    }
+    return;
+  }
+
   if (!masterPass) {
     errEl.textContent = 'Master Passphrase is required.';
     errEl.classList.remove('hidden');
@@ -3781,14 +3907,6 @@ document.getElementById('stepUpForm')?.addEventListener('submit', async (e) => {
     const expPass = document.getElementById('stepUpExportPass').value;
     if (fmt === 'encrypted' && expPass.length < 8) {
       errEl.textContent = 'Backup encryption passphrase must be at least 8 characters long.';
-      errEl.classList.remove('hidden');
-      return;
-    }
-  }
-  if (action.type === 'disable') {
-    const rev = document.getElementById('stepUpDisableRevCode').value.trim();
-    if (!rev) {
-      errEl.textContent = 'Enter your Rxxxxx revocation code to confirm disabling 2FA.';
       errEl.classList.remove('hidden');
       return;
     }
@@ -3822,17 +3940,6 @@ document.getElementById('stepUpForm')?.addEventListener('submit', async (e) => {
       closeStepUpModal();
       downloadTextFile(res.filename, res.content, res.contentType);
       toast(`Downloaded ${res.filename}`, 'success');
-    } else if (action.type === 'disable') {
-      const revocationCode = document.getElementById('stepUpDisableRevCode').value.trim();
-      const password = document.getElementById('stepUpDisableSteamPass').value || undefined;
-      submitBtn.textContent = 'Disabling 2FA...';
-      await api(`/api/sda/${encodeURIComponent(action.accountId)}/disable`, {
-        method: 'POST',
-        body: JSON.stringify({ revocationCode, password, stepUpToken }),
-      });
-      closeStepUpModal();
-      await refreshFullState();
-      toast('Steam Guard Mobile Authenticator disabled and archived in vault.', 'info');
     }
   } catch (err) {
     errEl.textContent = err.message;
@@ -4498,6 +4605,9 @@ async function refreshFullState() {
   state.locked = Boolean(data.locked);
   state.authRequired = Boolean(data.authRequired);
   state.runnerTokenSupport = data.runnerTokenSupport || state.runnerTokenSupport;
+  if (Array.isArray(data.emergencyUnlinkAccounts)) {
+    state.emergencyUnlinkAccounts = data.emergencyUnlinkAccounts;
+  }
 
   if (state.locked) {
     clearSensitiveClientState();

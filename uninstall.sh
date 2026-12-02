@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 TARGET_DIR=""
 BACKUP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/steam-auto-seller-backup"
 KEEP_SETTINGS=""
+UNLINK_AUTH=""
 AUTO_YES=0
 
 while [[ $# -gt 0 ]]; do
@@ -17,6 +18,14 @@ while [[ $# -gt 0 ]]; do
     --remove-all)
       KEEP_SETTINGS="no"
       AUTO_YES=1
+      shift
+      ;;
+    --unlink-auth)
+      UNLINK_AUTH="yes"
+      shift
+      ;;
+    --keep-auth)
+      UNLINK_AUTH="no"
       shift
       ;;
     --yes|-y)
@@ -226,6 +235,10 @@ backup_user_data_atomic() {
     files_to_backup+=("secrets.json" ".key")
   fi
 
+  if [[ -f "$data_dir/sda-unlink-index.json" ]]; then
+    files_to_backup+=("sda-unlink-index.json")
+  fi
+
   if [[ "${#files_to_backup[@]}" -eq 0 ]]; then
     return 0
   fi
@@ -282,6 +295,17 @@ backup_user_data_atomic() {
   return 0
 }
 
+detect_enrolled_sda_count() {
+  SDA_COUNT=0
+  if command -v node >/dev/null 2>&1 && [[ -f "$TARGET_DIR/scripts/unlink-sda.mjs" ]]; then
+    local out
+    out="$(node "$TARGET_DIR/scripts/unlink-sda.mjs" --list 2>/dev/null || true)"
+    SDA_COUNT="$(printf '%s\n' "$out" | node -e "const fs=require('fs');const txt=fs.readFileSync(0,'utf8').trim().split('\n').pop()||'';try{const j=JSON.parse(txt);console.log(Number(j.count||0));}catch{console.log(0);}" 2>/dev/null || echo 0)"
+  fi
+}
+
+detect_enrolled_sda_count
+
 USE_GUI=0
 if [[ "$AUTO_YES" -eq 0 && ! -t 0 ]]; then
   if command -v zenity >/dev/null 2>&1 || command -v kdialog >/dev/null 2>&1; then
@@ -317,6 +341,24 @@ if [[ "$AUTO_YES" -eq 0 ]]; then
         *)      exit 0 ;;
       esac
     fi
+
+    # Ask about removing Built-in Steam Authenticator if detected (default: Yes on delete, No on keep)
+    if [[ "$SDA_COUNT" -gt 0 && -z "$UNLINK_AUTH" ]]; then
+      SDA_PROMPT="Steam Auto-Seller is currently acting as the Built-in Steam Authenticator for $SDA_COUNT account(s).\n\nRemove the authenticator from Steam now so you can switch back to your phone app?\n(No password needed; Steam applies a 15-day trade/market hold. If removal fails, your vault will NOT be deleted.)"
+      if command -v zenity >/dev/null 2>&1; then
+        if zenity --question --title="Remove Built-in Steam Authenticator?" --text="$SDA_PROMPT" --ok-label="Yes, Remove From Steam" --cancel-label="No, Keep Authenticator"; then
+          UNLINK_AUTH="yes"
+        else
+          UNLINK_AUTH="no"
+        fi
+      elif command -v kdialog >/dev/null 2>&1; then
+        if kdialog --title "Remove Built-in Steam Authenticator?" --yesno "$SDA_PROMPT"; then
+          UNLINK_AUTH="yes"
+        else
+          UNLINK_AUTH="no"
+        fi
+      fi
+    fi
   else
     echo "===================================================="
     echo "   Uninstall Steam Auto-Seller (Linux)              "
@@ -341,15 +383,66 @@ if [[ "$AUTO_YES" -eq 0 ]]; then
         exit 0
         ;;
     esac
+
+    if [[ "$SDA_COUNT" -gt 0 && -z "$UNLINK_AUTH" ]]; then
+      echo ""
+      echo "Detected Built-in Steam Authenticator active for $SDA_COUNT account(s)."
+      if [[ "$KEEP_SETTINGS" == "no" ]]; then
+        read -r -p "Remove Built-in Steam Authenticator from Steam so you can use your phone instead? [Y/n]: " uchoice || uchoice="y"
+        case "${uchoice,,}" in
+          n|no) UNLINK_AUTH="no" ;;
+          *)    UNLINK_AUTH="yes" ;;
+        esac
+      else
+        read -r -p "Remove Built-in Steam Authenticator from Steam now? (Usually No if reinstalling) [y/N]: " uchoice || uchoice="n"
+        case "${uchoice,,}" in
+          y|yes) UNLINK_AUTH="yes" ;;
+          *)     UNLINK_AUTH="no" ;;
+        esac
+      fi
+    fi
   fi
 fi
 
 KEEP_SETTINGS="${KEEP_SETTINGS:-no}"
+if [[ -z "$UNLINK_AUTH" ]]; then
+  if [[ "$KEEP_SETTINGS" == "no" && "$SDA_COUNT" -gt 0 ]]; then
+    UNLINK_AUTH="yes"
+  else
+    UNLINK_AUTH="no"
+  fi
+fi
 
 # 1. Stop running server processes safely
 stop_sas_processes
 
-# 2. Backup settings & encrypted accounts atomically OR wipe backup completely (abort on failure!)
+# 1b. Remove Built-in Steam Authenticators from Steam BEFORE touching vault/data!
+SDA_UNLINK_NOTE=""
+FORCED_VAULT_BACKUP=0
+if [[ "$UNLINK_AUTH" == "yes" && "$SDA_COUNT" -gt 0 ]]; then
+  if command -v node >/dev/null 2>&1 && [[ -f "$TARGET_DIR/scripts/unlink-sda.mjs" ]]; then
+    if UNLINK_OUT="$(node "$TARGET_DIR/scripts/unlink-sda.mjs" --unlink-all 2>/dev/null)"; then
+      SDA_UNLINK_NOTE="Removed Built-in Steam Authenticator from Steam ($SDA_COUNT account(s)). You can now attach your Steam Mobile App on your phone."
+    else
+      SDA_UNLINK_NOTE="WARNING: Could not remove Built-in Steam Authenticator from Steam."
+      if [[ "$KEEP_SETTINGS" == "no" ]]; then
+        # SAFETY BLOCK: Never delete the user's vault if Steam unlink failed!
+        KEEP_SETTINGS="yes"
+        FORCED_VAULT_BACKUP=1
+        SDA_UNLINK_NOTE="$SDA_UNLINK_NOTE To prevent Steam account lockout, your encrypted vault was BACKED UP instead of deleted."
+      fi
+    fi
+  else
+    SDA_UNLINK_NOTE="WARNING: Node.js or scripts/unlink-sda.mjs was unavailable to unlink Steam Authenticator."
+    if [[ "$KEEP_SETTINGS" == "no" ]]; then
+      KEEP_SETTINGS="yes"
+      FORCED_VAULT_BACKUP=1
+      SDA_UNLINK_NOTE="$SDA_UNLINK_NOTE To prevent Steam account lockout, your encrypted vault was BACKED UP instead of deleted."
+    fi
+  fi
+fi
+
+# 2. Backup settings & encrypted accounts atomically OR wipe backup & keyring tokens completely
 BACKED_UP=0
 if [[ "$KEEP_SETTINGS" == "yes" ]]; then
   if ! backup_user_data_atomic; then
@@ -367,6 +460,9 @@ if [[ "$KEEP_SETTINGS" == "yes" ]]; then
   fi
 else
   rm -rf "$BACKUP_DIR"
+  if command -v secret-tool >/dev/null 2>&1; then
+    secret-tool clear application steam-auto-seller >/dev/null 2>&1 || true
+  fi
 fi
 
 # 3. Stop and remove all systemd --user timed-sell timers and services
@@ -426,6 +522,10 @@ if [[ "$SAFE_TO_DELETE" -eq 1 ]]; then
   MSG="Steam Auto-Seller has been uninstalled (removed $REMOVED_TASKS scheduled task(s), shortcuts, and app files)."
 else
   MSG="Steam Auto-Seller shortcuts and $REMOVED_TASKS scheduled task(s) were removed.\n\nApp folder was NOT deleted (safety guard skipped: $TARGET_DIR)."
+fi
+
+if [[ -n "$SDA_UNLINK_NOTE" ]]; then
+  MSG="$MSG\n\n$SDA_UNLINK_NOTE"
 fi
 
 if [[ "$KEEP_SETTINGS" == "yes" && "$BACKED_UP" -gt 0 ]]; then

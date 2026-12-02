@@ -9,8 +9,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DATA_DIR = path.resolve(__dirname, '../../data');
 
 const SAFE_JOB_ID_REGEX = /^[a-zA-Z0-9_-]{3,40}$/;
+const SAFE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9_-]{3,48}$/;
 const FILE_PREFIX = 'runner-';
 const FILE_SUFFIX = '.dpapi';
+const UNLINK_FILE_PREFIX = 'sda-unlink-';
+const UNLINK_INDEX_FILE = 'sda-unlink-index.json';
 
 const PS_PROTECT_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
@@ -40,6 +43,49 @@ function validateJobId(jobId) {
     throw new Error('Invalid timed-sell job ID for runner token.');
   }
   return id;
+}
+
+function validateAccountId(accountId) {
+  const id = String(accountId || '').trim();
+  if (!SAFE_ACCOUNT_ID_REGEX.test(id)) {
+    throw new Error('Invalid account ID for emergency unlink token.');
+  }
+  return id;
+}
+
+/**
+ * Strictly extract ONLY the least-privilege fields needed to remove Steam Guard 2FA
+ * without requiring a Master Passphrase or Steam password (for Lock-Screen & Uninstaller recovery).
+ * NEVER stores Steam password, sharedSecret, identitySecret, secret1, or SteamClient refreshToken!
+ */
+export function sanitizeEmergencyUnlinkPayload(payload = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Emergency unlink token payload must be an object.');
+  }
+
+  const accountId = validateAccountId(payload.accountId);
+  const mobileRefreshToken =
+    typeof payload.mobileRefreshToken === 'string' ? payload.mobileRefreshToken.trim() : '';
+  const revocationCode =
+    typeof payload.revocationCode === 'string' ? payload.revocationCode.trim().toUpperCase() : '';
+
+  if (!mobileRefreshToken) {
+    throw new Error('Emergency unlink token requires a Steam MobileApp refresh token.');
+  }
+  if (!/^R[0-9A-Z]{4,12}$/.test(revocationCode)) {
+    throw new Error('Emergency unlink token requires a valid Steam revocation code (e.g. R12345).');
+  }
+
+  return {
+    version: 1,
+    accountId,
+    label: typeof payload.label === 'string' ? payload.label.trim().slice(0, 80) : '',
+    username: typeof payload.username === 'string' ? payload.username.trim().slice(0, 80) : '',
+    steamId: typeof payload.steamId === 'string' ? payload.steamId.trim().slice(0, 32) : '',
+    mobileRefreshToken,
+    revocationCode,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 function sleepSyncMs(ms) {
@@ -481,6 +527,252 @@ export class RunnerTokenStore {
     for (const id of ids) {
       if (this.deleteScopedToken(id)) deleted += 1;
     }
+    return deleted;
+  }
+
+  // --- OS-Protected Emergency SDA Unlink Tokens (Lock-Screen & Uninstaller Passwordless Removal) ---
+
+  _unlinkDpapiPath(accountId) {
+    const safeId = validateAccountId(accountId);
+    return path.join(this.dataDir, `${UNLINK_FILE_PREFIX}${safeId}${FILE_SUFFIX}`);
+  }
+
+  _unlinkIndexPath() {
+    return path.join(this.dataDir, UNLINK_INDEX_FILE);
+  }
+
+  _readUnlinkIndex() {
+    const idxPath = this._unlinkIndexPath();
+    if (!fs.existsSync(idxPath)) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  _writeUnlinkIndex(indexObj) {
+    const idxPath = this._unlinkIndexPath();
+    const keys = Object.keys(indexObj || {});
+    if (keys.length === 0) {
+      shredAndUnlink(idxPath);
+      return;
+    }
+    writeAtomicDurable(idxPath, JSON.stringify(indexObj, null, 2));
+  }
+
+  saveEmergencyUnlinkToken(accountId, payload) {
+    const safeId = validateAccountId(accountId);
+    const support = this.getSupportInfo();
+    if (!support.supported) {
+      return { saved: false, reason: support.reason || 'OS secure token storage unavailable.' };
+    }
+
+    const sanitized = sanitizeEmergencyUnlinkPayload({ ...payload, accountId: safeId });
+    logger.addRedactedValues([sanitized.mobileRefreshToken, sanitized.revocationCode].filter(Boolean));
+    const jsonText = JSON.stringify(sanitized);
+
+    const safeMeta = {
+      accountId: safeId,
+      label: sanitized.label || sanitized.username || safeId,
+      username: sanitized.username,
+      steamId: sanitized.steamId,
+      updatedAt: sanitized.updatedAt,
+    };
+
+    if (support.backend === 'windows_dpapi') {
+      const protectedB64 = this._dpapiProtect(jsonText);
+      const envelope = JSON.stringify(
+        {
+          version: 1,
+          backend: 'windows_dpapi',
+          scope: 'CurrentUser',
+          kind: 'sda_emergency_unlink',
+          ...safeMeta,
+          data: protectedB64,
+        },
+        null,
+        2
+      );
+      writeAtomicDurable(this._unlinkDpapiPath(safeId), envelope);
+      const idx = this._readUnlinkIndex();
+      idx[safeId] = safeMeta;
+      this._writeUnlinkIndex(idx);
+      return { saved: true, accountId: safeId, backend: support.backend };
+    }
+
+    if (support.backend === 'linux_libsecret') {
+      const res = spawnSync(
+        'secret-tool',
+        [
+          'store',
+          `--label=Steam Auto-Seller Emergency SDA Unlink (${safeMeta.label})`,
+          'application',
+          'steam-auto-seller',
+          'service',
+          'sda-unlink',
+          'account_id',
+          safeId,
+        ],
+        {
+          input: jsonText,
+          encoding: 'utf8',
+          timeout: 10000,
+        }
+      );
+      if (res.error || res.status !== 0) {
+        return {
+          saved: false,
+          reason: `Failed to store emergency unlink token in Linux keyring: ${
+            res.error?.message || String(res.stderr || '').trim()
+          }`,
+        };
+      }
+      const idx = this._readUnlinkIndex();
+      idx[safeId] = safeMeta;
+      this._writeUnlinkIndex(idx);
+      return { saved: true, accountId: safeId, backend: support.backend };
+    }
+
+    return { saved: false, reason: 'Unsupported OS token backend.' };
+  }
+
+  loadEmergencyUnlinkToken(accountId) {
+    const safeId = validateAccountId(accountId);
+    const support = this.getSupportInfo();
+    if (!support.supported) return null;
+
+    if (support.backend === 'windows_dpapi') {
+      const filePath = this._unlinkDpapiPath(safeId);
+      if (!fs.existsSync(filePath)) return null;
+      let raw;
+      try {
+        raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      } catch (err) {
+        logger.warn('sda', `Corrupt emergency unlink token file for "${safeId}": ${err.message}`);
+        return null;
+      }
+      if (!raw || typeof raw.data !== 'string' || !raw.data) return null;
+      try {
+        const plainJson = this._dpapiUnprotect(raw.data);
+        const parsed = sanitizeEmergencyUnlinkPayload(JSON.parse(plainJson));
+        logger.addRedactedValues([parsed.mobileRefreshToken, parsed.revocationCode].filter(Boolean));
+        return parsed;
+      } catch (err) {
+        logger.warn('sda', `Could not decrypt emergency unlink token for "${safeId}": ${err.message}`);
+        return null;
+      }
+    }
+
+    if (support.backend === 'linux_libsecret') {
+      const res = spawnSync(
+        'secret-tool',
+        ['lookup', 'application', 'steam-auto-seller', 'service', 'sda-unlink', 'account_id', safeId],
+        {
+          encoding: 'utf8',
+          timeout: 10000,
+        }
+      );
+      if (res.error || res.status !== 0 || !res.stdout) return null;
+      try {
+        const parsed = sanitizeEmergencyUnlinkPayload(JSON.parse(String(res.stdout).trim()));
+        logger.addRedactedValues([parsed.mobileRefreshToken, parsed.revocationCode].filter(Boolean));
+        return parsed;
+      } catch (err) {
+        logger.warn('sda', `Invalid emergency unlink token in keyring for "${safeId}": ${err.message}`);
+        return null;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Return safe display metadata (NEVER secrets) for all accounts with an OS-protected Emergency Unlink Token.
+   * Safe to call while the Master Vault is locked (used by Lock Screen and Uninstallers).
+   */
+  listEmergencyUnlinkAccounts() {
+    const results = new Map();
+
+    // 1. Scan Windows DPAPI unlink files directly (self-healing even if index is missing)
+    if (this.platform === 'win32' && fs.existsSync(this.dataDir)) {
+      try {
+        for (const name of fs.readdirSync(this.dataDir)) {
+          if (!name.startsWith(UNLINK_FILE_PREFIX) || !name.endsWith(FILE_SUFFIX)) continue;
+          const id = name.slice(UNLINK_FILE_PREFIX.length, -FILE_SUFFIX.length);
+          if (!SAFE_ACCOUNT_ID_REGEX.test(id)) continue;
+          try {
+            const raw = JSON.parse(fs.readFileSync(path.join(this.dataDir, name), 'utf8'));
+            results.set(id, {
+              accountId: id,
+              label: String(raw.label || raw.username || id),
+              username: String(raw.username || ''),
+              steamId: String(raw.steamId || ''),
+              updatedAt: raw.updatedAt || null,
+            });
+          } catch {
+            results.set(id, { accountId: id, label: id, username: '', steamId: '', updatedAt: null });
+          }
+        }
+      } catch {
+        // Fall through to index
+      }
+    }
+
+    // 2. Merge safe display index (used on Linux and as metadata supplement)
+    const idx = this._readUnlinkIndex();
+    for (const [id, meta] of Object.entries(idx)) {
+      if (!SAFE_ACCOUNT_ID_REGEX.test(id)) continue;
+      if (this.platform === 'win32' && !fs.existsSync(this._unlinkDpapiPath(id))) continue;
+      if (!results.has(id)) {
+        results.set(id, {
+          accountId: id,
+          label: String(meta?.label || meta?.username || id),
+          username: String(meta?.username || ''),
+          steamId: String(meta?.steamId || ''),
+          updatedAt: meta?.updatedAt || null,
+        });
+      }
+    }
+
+    return Array.from(results.values());
+  }
+
+  deleteEmergencyUnlinkToken(accountId) {
+    const safeId = validateAccountId(accountId);
+    const idx = this._readUnlinkIndex();
+    if (idx[safeId]) {
+      delete idx[safeId];
+      this._writeUnlinkIndex(idx);
+    }
+
+    if (this.platform === 'win32') {
+      return shredAndUnlink(this._unlinkDpapiPath(safeId));
+    }
+
+    const support = this.getSupportInfo();
+    if (support.backend === 'linux_libsecret') {
+      const res = spawnSync(
+        'secret-tool',
+        ['clear', 'application', 'steam-auto-seller', 'service', 'sda-unlink', 'account_id', safeId],
+        {
+          encoding: 'utf8',
+          timeout: 10000,
+        }
+      );
+      return !res.error && res.status === 0;
+    }
+    return false;
+  }
+
+  deleteAllEmergencyUnlinkTokens() {
+    const accounts = this.listEmergencyUnlinkAccounts();
+    let deleted = 0;
+    for (const acc of accounts) {
+      if (this.deleteEmergencyUnlinkToken(acc.accountId)) deleted += 1;
+    }
+    shredAndUnlink(this._unlinkIndexPath());
     return deleted;
   }
 }

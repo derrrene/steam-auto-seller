@@ -2,6 +2,8 @@ param(
     [string]$InstallDir = '',
     [switch]$KeepSettings,
     [switch]$RemoveAll,
+    [switch]$UnlinkAuthenticator,
+    [switch]$KeepAuthenticator,
     [switch]$Silent
 )
 
@@ -88,8 +90,99 @@ function Test-SafeInstallDir {
     return $false
 }
 
+function Find-NodeExe {
+    $cmd = Get-Command node.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+        return $cmd.Source
+    }
+    foreach ($candidate in @(
+        (Join-Path $env:ProgramFiles 'nodejs\node.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe')
+    )) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return $candidate
+        }
+    }
+    return ''
+}
+
+function Get-EnrolledSdaAccounts {
+    param([string]$TargetDir)
+    $result = @{ Count = 0; Labels = @() }
+    if (-not $TargetDir) { return $result }
+    $scriptPath = Join-Path $TargetDir 'scripts\unlink-sda.mjs'
+    $nodeExe = Find-NodeExe
+    if (-not $nodeExe -or -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        return $result
+    }
+    try {
+        $raw = & $nodeExe $scriptPath --list 2>$null
+        $jsonLine = ($raw | Where-Object { $_ -and $_.Trim().StartsWith('{') } | Select-Object -Last 1)
+        if ($jsonLine) {
+            $parsed = $jsonLine | ConvertFrom-Json
+            if ($parsed -and $parsed.ok -and $parsed.accounts) {
+                $labels = @()
+                foreach ($a in @($parsed.accounts)) {
+                    $lbl = if ($a.label) { [string]$a.label } elseif ($a.username) { [string]$a.username } else { [string]$a.accountId }
+                    if ($lbl) { $labels += $lbl }
+                }
+                $result.Count = [int]$parsed.count
+                $result.Labels = $labels
+            }
+        }
+    } catch {}
+    return $result
+}
+
+function Invoke-UnlinkSdaAuthenticators {
+    param([string]$TargetDir)
+    $out = @{ Ok = $false; RemovedCount = 0; FailedCount = 0; ErrorMessage = '' }
+    $scriptPath = Join-Path $TargetDir 'scripts\unlink-sda.mjs'
+    $nodeExe = Find-NodeExe
+    if (-not $nodeExe) {
+        $out.ErrorMessage = 'Node.js was not found to contact Steam.'
+        return $out
+    }
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        $out.ErrorMessage = 'scripts\unlink-sda.mjs was not found.'
+        return $out
+    }
+    try {
+        $raw = & $nodeExe $scriptPath --unlink-all 2>$null
+        $exitCode = $LASTEXITCODE
+        $jsonLine = ($raw | Where-Object { $_ -and $_.Trim().StartsWith('{') } | Select-Object -Last 1)
+        if ($jsonLine) {
+            $parsed = $jsonLine | ConvertFrom-Json
+            $remArr = if ($parsed.removed) { @($parsed.removed) } else { @() }
+            $failArr = if ($parsed.failed) { @($parsed.failed) } else { @() }
+            $out.RemovedCount = $remArr.Count
+            $out.FailedCount = $failArr.Count
+            $out.Ok = ([bool]$parsed.ok -and $exitCode -eq 0 -and $failArr.Count -eq 0)
+            if ($failArr.Count -gt 0) {
+                $msgs = @()
+                foreach ($f in $failArr) {
+                    $msgs += ("$($f.label): $($f.error)")
+                }
+                $out.ErrorMessage = ($msgs -join '; ')
+            } elseif ($parsed.error) {
+                $out.ErrorMessage = [string]$parsed.error
+            }
+            return $out
+        }
+        $out.ErrorMessage = "Authenticator unlink script exited with code $exitCode."
+    } catch {
+        $out.ErrorMessage = $_.Exception.Message
+    }
+    return $out
+}
+
 function Show-UninstallDialog {
-    param([string]$TargetDir, [bool]$HasSavedData)
+    param(
+        [string]$TargetDir,
+        [bool]$HasSavedData,
+        [int]$SdaAccountCount = 0,
+        [string[]]$SdaAccountLabels = @()
+    )
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -98,12 +191,15 @@ function Show-UninstallDialog {
     $surface = [System.Drawing.Color]::FromArgb(24, 31, 41)
     $textCol = [System.Drawing.Color]::FromArgb(230, 237, 243)
     $mutedCol = [System.Drawing.Color]::FromArgb(148, 163, 184)
+    $amberCol = [System.Drawing.Color]::FromArgb(242, 204, 96)
     $borderCol = [System.Drawing.Color]::FromArgb(48, 59, 75)
     $dangerCol = [System.Drawing.Color]::FromArgb(218, 54, 51)
 
+    $extraH = if ($SdaAccountCount -gt 0) { 108 } else { 0 }
+
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'Uninstall Steam Auto-Seller'
-    $form.Size = New-Object System.Drawing.Size(500, 395)
+    $form.Size = New-Object System.Drawing.Size(500, (395 + $extraH))
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'FixedDialog'
     $form.MaximizeBox = $false
@@ -161,18 +257,55 @@ function Show-UninstallDialog {
     $keepHint.Size = New-Object System.Drawing.Size(400, 52)
     $panel.Controls.Add($keepHint)
 
+    $chkUnlink = $null
+    if ($SdaAccountCount -gt 0) {
+        $sdaPanel = New-Object System.Windows.Forms.Panel
+        $sdaPanel.Location = New-Object System.Drawing.Point(20, 282)
+        $sdaPanel.Size = New-Object System.Drawing.Size(445, 100)
+        $sdaPanel.BackColor = $surface
+        $sdaPanel.BorderStyle = 'FixedSingle'
+        $form.Controls.Add($sdaPanel)
+
+        $chkUnlink = New-Object System.Windows.Forms.CheckBox
+        $chkUnlink.Text = 'Remove Built-in Steam Authenticator from Steam (use phone instead)'
+        $chkUnlink.Font = New-Object System.Drawing.Font('Segoe UI', 9.2, [System.Drawing.FontStyle]::Bold)
+        $chkUnlink.ForeColor = $amberCol
+        $chkUnlink.Location = New-Object System.Drawing.Point(12, 10)
+        $chkUnlink.Size = New-Object System.Drawing.Size(422, 24)
+        # Default: Yes when deleting all data, No when keeping settings for reinstall
+        $chkUnlink.Checked = (-not $chkKeep.Checked)
+        $sdaPanel.Controls.Add($chkUnlink)
+
+        $acctListText = if ($SdaAccountLabels.Count -gt 0) { ($SdaAccountLabels -join ', ') } else { "$SdaAccountCount account(s)" }
+        $sdaHint = New-Object System.Windows.Forms.Label
+        $sdaHint.Text = "Detected active Built-in Authenticator for: $acctListText. Removes it on Steam with no password needed (15-day Steam hold). If Steam removal fails, your vault backup will be preserved automatically."
+        $sdaHint.ForeColor = $mutedCol
+        $sdaHint.Font = New-Object System.Drawing.Font('Segoe UI', 8.3)
+        $sdaHint.Location = New-Object System.Drawing.Point(30, 36)
+        $sdaHint.Size = New-Object System.Drawing.Size(402, 56)
+        $sdaPanel.Controls.Add($sdaHint)
+
+        $script:userToggledUnlink = $false
+        $chkUnlink.Add_Click({ $script:userToggledUnlink = $true })
+        $chkKeep.Add_CheckedChanged({
+            if (-not $script:userToggledUnlink) {
+                $chkUnlink.Checked = (-not $chkKeep.Checked)
+            }
+        })
+    }
+
     $pathLbl = New-Object System.Windows.Forms.Label
     $pathLbl.Text = "Folder: $TargetDir"
     $pathLbl.ForeColor = $mutedCol
     $pathLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8.2)
-    $pathLbl.Location = New-Object System.Drawing.Point(20, 286)
+    $pathLbl.Location = New-Object System.Drawing.Point(20, (286 + $extraH))
     $pathLbl.Size = New-Object System.Drawing.Size(445, 20)
     $form.Controls.Add($pathLbl)
 
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = 'Cancel'
     $btnCancel.Size = New-Object System.Drawing.Size(105, 34)
-    $btnCancel.Location = New-Object System.Drawing.Point(235, 314)
+    $btnCancel.Location = New-Object System.Drawing.Point(235, (314 + $extraH))
     $btnCancel.FlatStyle = 'Flat'
     $btnCancel.BackColor = $surface
     $btnCancel.ForeColor = $textCol
@@ -183,7 +316,7 @@ function Show-UninstallDialog {
     $btnUninstall = New-Object System.Windows.Forms.Button
     $btnUninstall.Text = 'Uninstall'
     $btnUninstall.Size = New-Object System.Drawing.Size(115, 34)
-    $btnUninstall.Location = New-Object System.Drawing.Point(350, 314)
+    $btnUninstall.Location = New-Object System.Drawing.Point(350, (314 + $extraH))
     $btnUninstall.FlatStyle = 'Flat'
     $btnUninstall.BackColor = $dangerCol
     $btnUninstall.ForeColor = [System.Drawing.Color]::White
@@ -195,11 +328,13 @@ function Show-UninstallDialog {
     $form.CancelButton = $btnCancel
     $result = $form.ShowDialog()
     $keep = [bool]$chkKeep.Checked
+    $unlink = if ($chkUnlink) { [bool]$chkUnlink.Checked } else { $false }
     $form.Dispose()
 
     return @{
         Confirmed = ($result -eq [System.Windows.Forms.DialogResult]::OK)
         KeepSettings = $keep
+        UnlinkAuthenticator = $unlink
     }
 }
 
@@ -337,6 +472,14 @@ function Backup-UserDataAtomic {
         $filesToBackup += '.key'
     }
 
+    # Preserve OS-protected emergency unlink tokens + display index so reinstalling (or unlink failure recovery) stays safe
+    if (Test-Path -LiteralPath (Join-Path $DataDir 'sda-unlink-index.json') -PathType Leaf) {
+        $filesToBackup += 'sda-unlink-index.json'
+    }
+    foreach ($uFile in @(Get-ChildItem -LiteralPath $DataDir -Filter 'sda-unlink-*.dpapi' -File -ErrorAction SilentlyContinue)) {
+        $filesToBackup += $uFile.Name
+    }
+
     if ($filesToBackup.Count -eq 0) {
         return 0
     }
@@ -422,21 +565,53 @@ if ($dataDir -and (Test-Path -LiteralPath $dataDir -PathType Container)) {
     )
 }
 
+$sdaInfo = Get-EnrolledSdaAccounts -TargetDir $targetDir
+$sdaCount = [int]$sdaInfo.Count
+$sdaLabels = @($sdaInfo.Labels)
+
 $keepChoice = $false
+$unlinkChoice = $false
 $useGui = (-not $Silent -and -not $KeepSettings -and -not $RemoveAll)
 
 if ($useGui) {
-    $dlg = Show-UninstallDialog -TargetDir $targetDir -HasSavedData $hasSavedData
+    $dlg = Show-UninstallDialog -TargetDir $targetDir -HasSavedData $hasSavedData -SdaAccountCount $sdaCount -SdaAccountLabels $sdaLabels
     if (-not $dlg.Confirmed) {
         exit 0
     }
     $keepChoice = [bool]$dlg.KeepSettings
+    $unlinkChoice = [bool]$dlg.UnlinkAuthenticator
 } else {
     $keepChoice = [bool]$KeepSettings
+    if ($UnlinkAuthenticator) {
+        $unlinkChoice = $true
+    } elseif ($KeepAuthenticator) {
+        $unlinkChoice = $false
+    } else {
+        # Default: Yes when deleting all data, No when keeping settings for reinstall
+        $unlinkChoice = ((-not $keepChoice) -and ($sdaCount -gt 0))
+    }
 }
 
 # 1. Stop tray app and background Node server
 Stop-SteamAutoSellerProcesses -TargetDir $targetDir
+
+# 1b. Remove Built-in Steam Authenticators from Steam BEFORE touching vault/data!
+$sdaUnlinkNote = ''
+$forcedVaultPreservation = $false
+if ($unlinkChoice -and $sdaCount -gt 0) {
+    $unlinkRes = Invoke-UnlinkSdaAuthenticators -TargetDir $targetDir
+    if ($unlinkRes.Ok) {
+        $sdaUnlinkNote = "- Removed Built-in Steam Authenticator from Steam for $($unlinkRes.RemovedCount) account(s). You can now set up your Steam Mobile App on your phone."
+    } else {
+        $sdaUnlinkNote = "- WARNING: Could not remove Built-in Steam Authenticator on Steam ($($unlinkRes.ErrorMessage))."
+        if (-not $keepChoice) {
+            # SAFETY BLOCK: Never delete the user's vault if Steam unlink failed!
+            $keepChoice = $true
+            $forcedVaultPreservation = $true
+            $sdaUnlinkNote += "`r`n  To prevent Steam account lockout, your encrypted vault & recovery tokens were BACKED UP instead of deleted."
+        }
+    }
+}
 
 # 2. Backup settings & encrypted accounts OR wipe backup completely BEFORE removing anything else
 $backedUpCount = 0
@@ -497,6 +672,9 @@ if ($useGui) {
         $summary += "- Removed shortcuts, Installed Apps entry, and $removedTasks scheduled task(s).`r`n"
         $summary += "- App folder was NOT deleted (safety guard skipped: $targetDir).`r`n"
     }
+    if ($sdaUnlinkNote) {
+        $summary += "$sdaUnlinkNote`r`n"
+    }
     if ($keepChoice -and $backedUpCount -gt 0) {
         $summary += "- Saved your settings and encrypted accounts ($backedUpCount file(s)) to:`r`n  $backupDir`r`n  Reinstalling later will restore them automatically."
     } elseif ($keepChoice) {
@@ -504,14 +682,16 @@ if ($useGui) {
     } elseif ($safeToDeleteDir) {
         $summary += "- All settings, accounts, logs, and cached prices were permanently deleted."
     }
+    $msgIcon = if ($forcedVaultPreservation) { [System.Windows.Forms.MessageBoxIcon]::Warning } else { [System.Windows.Forms.MessageBoxIcon]::Information }
     [System.Windows.Forms.MessageBox]::Show(
         $summary,
         'Steam Auto-Seller Uninstalled',
         [System.Windows.Forms.MessageBoxButtons]::OK,
-        [System.Windows.Forms.MessageBoxIcon]::Information
+        $msgIcon
     ) | Out-Null
 } else {
-    Write-Host "Steam Auto-Seller uninstalled (removedTasks=$removedTasks, keepSettings=$keepChoice, backedUpFiles=$backedUpCount, removedAppDir=$safeToDeleteDir)."
+    Write-Host "Steam Auto-Seller uninstalled (removedTasks=$removedTasks, keepSettings=$keepChoice, unlinkAuth=$unlinkChoice, forcedVaultBackup=$forcedVaultPreservation, backedUpFiles=$backedUpCount, removedAppDir=$safeToDeleteDir)."
+    if ($sdaUnlinkNote) { Write-Host $sdaUnlinkNote }
 }
 
 # 7. Schedule complete removal of the install directory right as this script exits

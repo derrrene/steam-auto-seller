@@ -1186,3 +1186,113 @@ test('SdaManager: async 1-tap DeviceConfirmation advances automatically & built-
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Emergency Unlink Token enforces least privilege and removes 2FA with zero passwords even while Vault is LOCKED', async () => {
+  const testScrypt = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-sda-unlink-'));
+  try {
+    const store = new ConfigStore({ dataDir: tmpDir, scryptParams: testScrypt });
+    store.setupVault('EmergencyVaultPass1!');
+
+    const synSteamId = ['7656', '1198', '000000003'].join('');
+    const synShared = Buffer.from('unit-test-unlink-shared!').toString('base64');
+    const synIdent = Buffer.from('unit-test-unlink-ident!!').toString('base64');
+    const synRev = ['R', '24680'].join('');
+
+    const acc = store.addAccount({
+      label: 'Locked Out Account',
+      username: 'demo_locked_user',
+      password: 'DemoPassword123!',
+      sharedSecret: synShared,
+      identitySecret: synIdent,
+      revocationCode: synRev,
+      mobileRefreshToken: 'mob_rt_emergency_123',
+      steamId: synSteamId,
+      fullyEnrolled: true,
+      sdaManaged: true,
+    });
+
+    // Mock DPAPI layer to inspect exact encrypted payload
+    const capturedProtected = [];
+    const tokenStore = new RunnerTokenStore({ dataDir: tmpDir, platform: 'win32' });
+    tokenStore._cachedSupport = { supported: true, backend: 'windows_dpapi', reason: null };
+    tokenStore._dpapiProtect = (plain) => {
+      capturedProtected.push(JSON.parse(plain));
+      return Buffer.from(plain, 'utf8').toString('base64');
+    };
+    tokenStore._dpapiUnprotect = (b64) => Buffer.from(b64, 'base64').toString('utf8');
+
+    const disabledRevCodes = [];
+    class FakeRefreshLoginSession {
+      constructor() {
+        this.accessToken = '';
+        this.refreshToken = '';
+      }
+      async refreshAccessToken() {
+        assert.equal(this.refreshToken, 'mob_rt_emergency_123');
+        this.accessToken = 'refreshed_access_tok_for_disable';
+      }
+      async getWebCookies() {
+        return ['steamLoginSecure=demo_disable'];
+      }
+    }
+    class FakeDisableCommunity {
+      setCookies() {}
+      setMobileAppAccessToken(tok) {
+        assert.equal(tok, 'refreshed_access_tok_for_disable');
+      }
+      disableTwoFactor(revCode, cb) {
+        disabledRevCodes.push(revCode);
+        cb(null);
+      }
+    }
+
+    const sda = new SdaManager({
+      configStore: store,
+      runnerTokenStore: tokenStore,
+      dataDir: tmpDir,
+      LoginSessionClass: FakeRefreshLoginSession,
+      SteamCommunityClass: FakeDisableCommunity,
+      scryptParams: testScrypt,
+    });
+
+    // Sync creates least-privilege Emergency Unlink Token (NO password/sharedSecret/identitySecret!)
+    const synced = sda.syncAllEmergencyUnlinkTokens();
+    assert.equal(synced, 1);
+    assert.equal(capturedProtected.length, 1);
+    assert.equal(capturedProtected[0].mobileRefreshToken, 'mob_rt_emergency_123');
+    assert.equal(capturedProtected[0].revocationCode, synRev);
+    assert.equal(capturedProtected[0].password, undefined);
+    assert.equal(capturedProtected[0].sharedSecret, undefined);
+    assert.equal(capturedProtected[0].identitySecret, undefined);
+
+    // Public list NEVER exposes revocationCode or mobileRefreshToken
+    const listed = sda.listEmergencyUnlinkAccounts();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].accountId, acc.id);
+    assert.equal(listed[0].revocationCode, undefined);
+    assert.equal(listed[0].mobileRefreshToken, undefined);
+
+    // LOCK THE VAULT COMPLETELY!
+    store.lockVault();
+    assert.equal(store.isVaultUnlocked(), false);
+
+    // Must require confirmedHold === true
+    await assert.rejects(
+      () => sda.emergencyDisableTwoFactor({ accountId: acc.id, confirmedHold: false }),
+      /confirm/i
+    );
+
+    // Emergency remove succeeds while Vault is 100% LOCKED with ZERO passwords!
+    const res = await sda.emergencyDisableTwoFactor({ accountId: acc.id, confirmedHold: true });
+    assert.equal(res.disabled, true);
+    assert.equal(res.emergency, true);
+    assert.deepEqual(disabledRevCodes, [synRev]);
+
+    // Token is shredded after successful unlink
+    assert.equal(sda.listEmergencyUnlinkAccounts().length, 0);
+    assert.equal(tokenStore.loadEmergencyUnlinkToken(acc.id), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

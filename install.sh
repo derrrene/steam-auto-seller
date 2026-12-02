@@ -201,7 +201,7 @@ if [[ -d "$BACKUP_DIR" ]]; then
     RESTORE_INCOMPLETE=1
   fi
 
-  for fname in config.json history.json; do
+  for fname in config.json history.json sda-unlink-index.json; do
     if [[ -f "$BACKUP_DIR/$fname" ]]; then
       if [[ ! -f "$DATA_DIR/$fname" ]]; then
         copy_verified_restore "$BACKUP_DIR/$fname" "$DATA_DIR/$fname"
@@ -216,7 +216,7 @@ if [[ -d "$BACKUP_DIR" ]]; then
   if [[ "$RESTORE_INCOMPLETE" -eq 1 ]]; then
     ALL_PRESENT=0
   else
-    for fname in vault.json secrets.json .key config.json history.json; do
+    for fname in vault.json secrets.json .key config.json history.json sda-unlink-index.json; do
       if [[ -f "$BACKUP_DIR/$fname" ]]; then
         if [[ ! -f "$DATA_DIR/$fname" ]] || ! cmp -s "$BACKUP_DIR/$fname" "$DATA_DIR/$fname"; then
           ALL_PRESENT=0
