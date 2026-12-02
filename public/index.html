@@ -801,7 +801,16 @@
           </div>
           <div class="setup-grid">
             <div class="form-stack" style="margin-top:0">
-              <h3>Auto-Lock Idle Timeout</h3>
+              <h3>Default Sign-In (Face / Fingerprint / PIN)</h3>
+              <p class="muted" id="vaultOsUnlockDesc">
+                Use your computer's native sign-in (Windows Hello Face/PIN or Linux system auth) as the default way to unlock when you open the app or return after timeout.
+              </p>
+              <label class="inline-check">
+                <input type="checkbox" id="toggleVaultOsUnlock" checked />
+                <strong id="vaultOsUnlockLabel">Unlock with Windows Hello / Computer PIN by default</strong>
+              </label>
+
+              <h3 style="margin-top:14px">Auto-Lock Idle Timeout</h3>
               <p class="muted">Automatically lock the vault and wipe keys from memory after inactivity (set to <code>0</code> for manual lock only).</p>
               <div class="btn-row">
                 <input type="number" id="inputVaultAutoLockMins" min="0" max="1440" value="15" class="input-sm" />
@@ -829,6 +838,116 @@
                 <div style="display:flex; align-items:flex-end">
                   <button type="submit" class="btn primary btn-sm" id="btnChangePassphrase">Update Master Passphrase</button>
                 </div>
+              </div>
+            </form>
+          </div>
+
+          <!-- New-Computer 2FA Protection -->
+          <div style="margin-top:18px; padding-top:16px; border-top:1px solid var(--border)">
+            <div class="card-header" style="margin-bottom:8px">
+              <div>
+                <h3 style="margin:0">New-Computer Two-Factor Authentication (Vault 2FA)</h3>
+                <p class="muted" style="margin-top:4px">
+                  Require a 6-digit code from an authenticator app (Google Authenticator, Microsoft Authenticator, Authy, Apple Passwords, Bitwarden) whenever your vault or transfer bundle is unlocked on a different computer.
+                </p>
+              </div>
+              <span class="tag-badge" id="vault2faStatusBadge">Not Enabled</span>
+            </div>
+            <div class="btn-row" id="vault2faActions">
+              <button type="button" class="btn primary btn-sm" id="btnStartVault2fa">Enable Vault 2FA</button>
+              <button type="button" class="btn danger btn-sm hidden" id="btnDisableVault2fa">Disable Vault 2FA</button>
+            </div>
+            <div id="vault2faSetupBox" class="form-stack hidden" style="margin-top:12px; padding:12px; border:1px solid var(--border); border-radius:8px; background:rgba(13,17,23,0.5)">
+              <div class="muted" style="font-size:12.5px">
+                Add this secret key to your authenticator app (Time-based / TOTP, 6 digits, 30s):
+              </div>
+              <div class="btn-row" style="align-items:center">
+                <code id="vault2faSecretDisplay" style="font-size:15px; letter-spacing:1.5px; padding:6px 10px; background:var(--bg); border-radius:6px; border:1px solid var(--border)"></code>
+                <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faSecret">Copy Key</button>
+                <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faUri">Copy otpauth:// URI</button>
+              </div>
+              <div class="btn-row" style="margin-top:4px">
+                <input type="text" id="vault2faVerifyCode" maxlength="6" placeholder="Enter 6-digit code" autocomplete="off" style="max-width:180px; font-family:monospace" />
+                <button type="button" class="btn success btn-sm" id="btnConfirmVault2fa">Verify &amp; Activate 2FA</button>
+                <button type="button" class="btn secondary btn-sm" id="btnCancelVault2fa">Cancel</button>
+              </div>
+            </div>
+            <div id="vault2faRecoveryBox" class="sda-reveal-box hidden" style="margin-top:12px">
+              <div style="font-weight:700; color:var(--amber); margin-bottom:6px">Save Your 8 Single-Use Backup Recovery Codes (Shown Once!)</div>
+              <pre id="vault2faRecoveryCodes" style="margin:0; font-family:monospace; font-size:13px; line-height:1.6"></pre>
+              <div class="btn-row" style="margin-top:8px">
+                <button type="button" class="btn secondary btn-sm" id="btnCopyVaultRecoveryCodes">Copy All Codes</button>
+                <button type="button" class="btn secondary btn-sm" id="btnHideVaultRecoveryCodes">I Saved Them</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Transfer to Another Computer / OS Card -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Transfer Config, Accounts &amp; Authenticators to Another Computer / OS</h2>
+              <p class="muted">
+                Move everything seamlessly between <strong>Windows</strong> and <strong>Linux</strong> (all Steam accounts, passwords, Built-in SDA keys, plugin rules, disabled games, and timed sell schedules). Changing computers always requires <strong>2FA verification</strong> to unlock.
+              </p>
+            </div>
+          </div>
+          <div class="setup-grid">
+            <form id="transferExportForm" class="form-stack" style="margin-top:0">
+              <h3>Export to New Computer (<code>.sas-transfer.enc</code>)</h3>
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Transfer Passphrase (min 8 chars)</span>
+                  <input type="password" id="transferExportPass" autocomplete="new-password" minlength="8" placeholder="Passphrase for this transfer file" required />
+                </label>
+                <label class="field">
+                  <span>Confirm Transfer Passphrase</span>
+                  <input type="password" id="transferExportPassConfirm" autocomplete="new-password" minlength="8" placeholder="Re-enter transfer passphrase" required />
+                </label>
+              </div>
+              <label class="inline-check">
+                <input type="checkbox" id="transferIncludeHistory" checked />
+                <span>Include listing &amp; confirmation history</span>
+              </label>
+              <div class="btn-row">
+                <button type="submit" class="btn primary" id="btnExportTransfer">Export Encrypted Transfer File</button>
+              </div>
+              <div id="transferGeneratedCodeBox" class="sda-reveal-box hidden" style="margin-top:8px">
+                <div style="font-weight:700; color:var(--amber)">One-Time 6-Digit Transfer 2FA Code (NOT saved in file!)</div>
+                <div class="muted" style="font-size:12px; margin:4px 0 6px">
+                  Enter this 6-digit code on your new computer along with your Transfer Passphrase to decrypt and unlock your transfer:
+                </div>
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+                  <div class="sda-revocation-code" id="transferGeneratedCode">------</div>
+                  <button type="button" class="btn secondary btn-sm" id="btnCopyTransferCode">Copy Code</button>
+                  <button type="button" class="btn secondary btn-sm" id="btnHideTransferCode">Done</button>
+                </div>
+              </div>
+            </form>
+
+            <form id="transferImportSetupForm" class="form-stack" style="margin-top:0">
+              <h3>Import From Another Computer</h3>
+              <label class="field">
+                <span>Choose <code>.sas-transfer.enc</code> File</span>
+                <input type="file" id="setupTransferFile" accept=".enc,.json" />
+              </label>
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Transfer Passphrase</span>
+                  <input type="password" id="setupTransferPass" autocomplete="off" required />
+                </label>
+                <label class="field">
+                  <span id="setupTransfer2faLabel">6-Digit 2FA / Transfer Code (Required)</span>
+                  <input type="text" id="setupTransfer2faCode" autocomplete="off" placeholder="e.g. 123456" style="font-family:monospace" required />
+                </label>
+              </div>
+              <label class="field">
+                <span>New Master Passphrase for This PC (optional — defaults to Transfer Passphrase)</span>
+                <input type="password" id="setupTransferNewMasterPass" autocomplete="new-password" minlength="8" placeholder="Leave blank to reuse transfer passphrase" />
+              </label>
+              <div class="btn-row">
+                <button type="submit" class="btn success" id="btnSetupImportTransfer">Import &amp; Restore Everything</button>
               </div>
             </form>
           </div>
@@ -1083,16 +1202,66 @@
         <button type="submit" class="btn primary" id="btnVaultSetupSubmit" style="width:100%">Create Vault &amp; Continue</button>
       </form>
 
+      <!-- OS Native Biometric / PIN / Password Default Unlock -->
+      <div id="vaultOsUnlockBox" class="form-stack hidden">
+        <button type="button" class="btn primary" id="btnVaultOsUnlock" style="width:100%; padding:12px 14px; font-size:14.5px">
+          Unlock with Windows Hello (Face / PIN)
+        </button>
+        <div id="vaultOsUnlockError" class="vault-error hidden"></div>
+        <button type="button" class="btn secondary btn-sm" id="btnShowPassphraseUnlock" style="width:100%">
+          Use Master Passphrase Instead
+        </button>
+      </div>
+
       <!-- Unlock Form -->
       <form id="vaultUnlockForm" class="form-stack hidden">
+        <div id="vaultMachineChangedBanner" class="alert-box warn hidden">
+          <strong>New Computer Detected:</strong> Your encrypted vault was moved from another computer. Enter your Master Passphrase and 2FA code to verify and unlock on this computer.
+        </div>
         <label class="field">
           <span>Master Passphrase</span>
           <input type="password" id="vaultUnlockPass" autocomplete="current-password" placeholder="Enter your Master Passphrase" required />
+        </label>
+        <label class="field hidden" id="vaultUnlock2faWrap">
+          <span>6-Digit Vault 2FA Code (or Backup Recovery Code)</span>
+          <input type="text" id="vaultUnlock2faCode" autocomplete="off" placeholder="e.g. 123456 or XXXXX-XXXXX" style="font-family:monospace" />
         </label>
         <div id="vaultUnlockError" class="vault-error hidden"></div>
         <div id="vaultThrottleNote" class="muted hidden" style="color:var(--amber)"></div>
         <button type="submit" class="btn primary" id="btnVaultUnlockSubmit" style="width:100%">Unlock Vault</button>
       </form>
+
+      <!-- Import Cross-Computer Transfer Bundle (works right on First-Run or Lock Screen!) -->
+      <details id="vaultTransferImportBox" style="margin-top:14px; border-top:1px solid var(--border); padding-top:12px">
+        <summary style="cursor:pointer; color:var(--accent); font-weight:600; font-size:13px">
+          Moving from another computer? Import Transfer Bundle (.sas-transfer.enc)
+        </summary>
+        <form id="overlayTransferImportForm" class="form-stack" style="margin-top:10px">
+          <div class="muted" style="font-size:12px">
+            Restores all accounts, Steam Guard authenticators, plugin rules, and timed sells from another Windows or Linux PC. Requires 2FA verification to unlock on this computer.
+          </div>
+          <label class="field">
+            <span>Transfer File (<code>.sas-transfer.enc</code>)</span>
+            <input type="file" id="overlayTransferFile" accept=".enc,.json" required />
+          </label>
+          <label class="field">
+            <span>Transfer Passphrase</span>
+            <input type="password" id="overlayTransferPass" autocomplete="off" placeholder="Enter transfer passphrase" required />
+          </label>
+          <label class="field">
+            <span id="overlayTransfer2faLabel">6-Digit 2FA / Transfer Code (Required)</span>
+            <input type="text" id="overlayTransfer2faCode" autocomplete="off" placeholder="e.g. 123456" style="font-family:monospace" required />
+          </label>
+          <label class="field">
+            <span>New Master Passphrase for This PC (optional)</span>
+            <input type="password" id="overlayTransferNewMasterPass" autocomplete="new-password" minlength="8" placeholder="Leave blank to keep transfer passphrase" />
+          </label>
+          <div id="overlayTransferError" class="vault-error hidden"></div>
+          <button type="submit" class="btn success btn-sm" id="btnOverlayImportTransfer" style="width:100%">
+            Verify 2FA &amp; Restore Everything
+          </button>
+        </form>
+      </details>
 
       <!-- Emergency Passwordless Steam Authenticator Removal (available even if locked out of the Vault!) -->
       <details id="vaultEmergencyUnlinkBox" class="hidden" style="margin-top:16px; border-top:1px solid var(--border); padding-top:12px">

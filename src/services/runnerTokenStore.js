@@ -14,6 +14,7 @@ const FILE_PREFIX = 'runner-';
 const FILE_SUFFIX = '.dpapi';
 const UNLINK_FILE_PREFIX = 'sda-unlink-';
 const UNLINK_INDEX_FILE = 'sda-unlink-index.json';
+const OS_UNLOCK_SLOT_FILE = 'vault-os-slot.dpapi';
 
 const PS_PROTECT_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
@@ -773,6 +774,210 @@ export class RunnerTokenStore {
       if (this.deleteEmergencyUnlinkToken(acc.accountId)) deleted += 1;
     }
     shredAndUnlink(this._unlinkIndexPath());
+    return deleted;
+  }
+
+  // --- OS Quick-Unlock DEK Slot (gated strictly by OS Biometric/PIN/Password verification + machineFingerprint) ---
+
+  _osUnlockSlotPath() {
+    return path.join(this.dataDir, OS_UNLOCK_SLOT_FILE);
+  }
+
+  hasOsUnlockDek({ expectedVaultId = null, expectedMachineFingerprint = null } = {}) {
+    if (this.platform === 'win32') {
+      const slotPath = this._osUnlockSlotPath();
+      if (!fs.existsSync(slotPath)) return false;
+      try {
+        const raw = JSON.parse(fs.readFileSync(slotPath, 'utf8'));
+        if (!raw || typeof raw.data !== 'string' || !raw.data) return false;
+        if (expectedVaultId && raw.vaultId && raw.vaultId !== expectedVaultId) return false;
+        if (
+          expectedMachineFingerprint &&
+          raw.machineFingerprint &&
+          raw.machineFingerprint !== expectedMachineFingerprint
+        ) {
+          return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    const support = this.getSupportInfo();
+    if (support.backend === 'linux_libsecret') {
+      const slotMetaPath = this._osUnlockSlotPath();
+      if (!fs.existsSync(slotMetaPath)) return false;
+      try {
+        const meta = JSON.parse(fs.readFileSync(slotMetaPath, 'utf8'));
+        if (expectedVaultId && meta.vaultId && meta.vaultId !== expectedVaultId) return false;
+        if (
+          expectedMachineFingerprint &&
+          meta.machineFingerprint &&
+          meta.machineFingerprint !== expectedMachineFingerprint
+        ) {
+          return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    return false;
+  }
+
+  saveOsUnlockDek({ dekBuf, vaultId, machineFingerprint }) {
+    if (!Buffer.isBuffer(dekBuf) || dekBuf.length !== 32) {
+      throw new Error('OS unlock DEK must be a 32-byte Buffer.');
+    }
+    if (!vaultId || !machineFingerprint) {
+      throw new Error('OS unlock slot requires vaultId and machineFingerprint.');
+    }
+    const support = this.getSupportInfo();
+    if (!support.supported) {
+      return { saved: false, reason: support.reason || 'OS secure storage unavailable.' };
+    }
+
+    const payload = JSON.stringify({
+      version: 1,
+      vaultId: String(vaultId),
+      machineFingerprint: String(machineFingerprint),
+      dekB64: dekBuf.toString('base64'),
+      updatedAt: new Date().toISOString(),
+    });
+
+    if (support.backend === 'windows_dpapi') {
+      const protectedB64 = this._dpapiProtect(payload);
+      const envelope = JSON.stringify(
+        {
+          version: 1,
+          backend: 'windows_dpapi',
+          scope: 'CurrentUser',
+          kind: 'vault_os_unlock',
+          vaultId: String(vaultId),
+          machineFingerprint: String(machineFingerprint),
+          data: protectedB64,
+        },
+        null,
+        2
+      );
+      writeAtomicDurable(this._osUnlockSlotPath(), envelope);
+      return { saved: true, backend: support.backend };
+    }
+
+    if (support.backend === 'linux_libsecret') {
+      const res = spawnSync(
+        'secret-tool',
+        [
+          'store',
+          '--label=Steam Auto-Seller OS Quick-Unlock Slot',
+          'application',
+          'steam-auto-seller',
+          'service',
+          'vault-os-unlock',
+          'vault_id',
+          String(vaultId),
+        ],
+        {
+          input: payload,
+          encoding: 'utf8',
+          timeout: 10000,
+        }
+      );
+      if (res.error || res.status !== 0) {
+        return {
+          saved: false,
+          reason: `Failed to store OS unlock slot in Linux keyring: ${
+            res.error?.message || String(res.stderr || '').trim()
+          }`,
+        };
+      }
+      // Write non-secret metadata marker for fast Lock-Screen availability detection
+      writeAtomicDurable(
+        this._osUnlockSlotPath(),
+        JSON.stringify(
+          {
+            version: 1,
+            backend: 'linux_libsecret',
+            kind: 'vault_os_unlock_meta',
+            vaultId: String(vaultId),
+            machineFingerprint: String(machineFingerprint),
+          },
+          null,
+          2
+        )
+      );
+      return { saved: true, backend: support.backend };
+    }
+
+    return { saved: false, reason: 'Unsupported OS token backend.' };
+  }
+
+  loadOsUnlockDek({ expectedVaultId, expectedMachineFingerprint }) {
+    const support = this.getSupportInfo();
+    if (!support.supported) return null;
+
+    let rawJson = null;
+    if (support.backend === 'windows_dpapi') {
+      const slotPath = this._osUnlockSlotPath();
+      if (!fs.existsSync(slotPath)) return null;
+      try {
+        const env = JSON.parse(fs.readFileSync(slotPath, 'utf8'));
+        if (!env || typeof env.data !== 'string' || !env.data) return null;
+        rawJson = this._dpapiUnprotect(env.data);
+      } catch (err) {
+        logger.warn('vault', `Could not unwrap Windows DPAPI OS unlock slot: ${err.message}`);
+        return null;
+      }
+    } else if (support.backend === 'linux_libsecret') {
+      if (!expectedVaultId) return null;
+      const res = spawnSync(
+        'secret-tool',
+        [
+          'lookup',
+          'application',
+          'steam-auto-seller',
+          'service',
+          'vault-os-unlock',
+          'vault_id',
+          String(expectedVaultId),
+        ],
+        { encoding: 'utf8', timeout: 10000 }
+      );
+      if (res.error || res.status !== 0 || !res.stdout) return null;
+      rawJson = String(res.stdout).trim();
+    } else {
+      return null;
+    }
+
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (!parsed || typeof parsed.dekB64 !== 'string') return null;
+      if (expectedVaultId && parsed.vaultId !== expectedVaultId) return null;
+      if (expectedMachineFingerprint && parsed.machineFingerprint !== expectedMachineFingerprint) {
+        return null;
+      }
+      const dek = Buffer.from(parsed.dekB64, 'base64');
+      if (dek.length !== 32) {
+        dek.fill(0);
+        return null;
+      }
+      return dek;
+    } catch {
+      return null;
+    }
+  }
+
+  deleteOsUnlockDek(vaultId = null) {
+    let deleted = shredAndUnlink(this._osUnlockSlotPath());
+    const support = this.getSupportInfo();
+    if (support.backend === 'linux_libsecret') {
+      const args = ['clear', 'application', 'steam-auto-seller', 'service', 'vault-os-unlock'];
+      if (vaultId) args.push('vault_id', String(vaultId));
+      const res = spawnSync('secret-tool', args, { encoding: 'utf8', timeout: 10000 });
+      if (!res.error && res.status === 0) deleted = true;
+    }
     return deleted;
   }
 }

@@ -35,6 +35,11 @@ import {
 } from '../src/services/configStore.js';
 import { RunnerTokenStore } from '../src/services/runnerTokenStore.js';
 import {
+  generateTotpCode,
+  generateTotpSecretBase32,
+  verifyTotpCode,
+} from '../src/services/osAuthService.js';
+import {
   SdaManager,
   encryptExportedMaFile,
   decryptExportedMaFile,
@@ -1294,5 +1299,209 @@ test('Emergency Unlink Token enforces least privilege and removes 2FA with zero 
     assert.equal(tokenStore.loadEmergencyUnlinkToken(acc.id), null);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('OS Quick-Unlock (Windows Hello / PIN), machine-change mandatory 2FA, and cross-OS encrypted transfer bundles', () => {
+  const testScrypt = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-pc-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-pc-b-'));
+  try {
+    // 1. Verify RFC 6238 TOTP generation & verification
+    const testSecret = generateTotpSecretBase32(20);
+    const liveCode = generateTotpCode(testSecret);
+    assert.match(liveCode, /^\d{6}$/);
+    assert.equal(verifyTotpCode(testSecret, liveCode), true);
+    assert.equal(verifyTotpCode(testSecret, '000000'), liveCode === '000000');
+
+    const makeMockTokenStore = (dir) => {
+      const ts = new RunnerTokenStore({ dataDir: dir, platform: 'win32' });
+      ts._cachedSupport = { supported: true, backend: 'windows_dpapi', reason: null };
+      ts._dpapiProtect = (plain) => Buffer.from(plain, 'utf8').toString('base64');
+      ts._dpapiUnprotect = (b64) => Buffer.from(b64, 'base64').toString('utf8');
+      return ts;
+    };
+    const mockOsAuth = {
+      getSupportInfo: () => ({
+        supported: true,
+        method: 'windows_hello',
+        label: 'Windows Hello (Face / Fingerprint / PIN)',
+        reason: null,
+      }),
+    };
+
+    const tsA = makeMockTokenStore(dirA);
+    const storeA = new ConfigStore({
+      dataDir: dirA,
+      scryptParams: testScrypt,
+      runnerTokenStore: tsA,
+      osAuthService: mockOsAuth,
+      machineFingerprint: 'machine-fingerprint-computer-A',
+    });
+
+    // Setup vault on Computer A -> OS Quick-Unlock auto-enrolled!
+    storeA.setupVault('MasterPassComputerA1!');
+    const synShared = Buffer.from('unit-test-transfer-shared').toString('base64');
+    const synRev = ['R', '13579'].join('');
+    storeA.addAccount({
+      label: 'Transfer Main',
+      username: 'demo_transfer_user',
+      password: 'TransferSteamPassword!',
+      sharedSecret: synShared,
+      revocationCode: synRev,
+      fullyEnrolled: true,
+      sdaManaged: true,
+    });
+    storeA.updatePluginConfig('cs2', { enabled: false });
+    storeA.upsertTimedSell({
+      id: 'xferjob1',
+      name: 'Daily Bananas',
+      pluginId: 'banana',
+      maxItems: 50,
+      sellTime: '11:00',
+    });
+
+    // Lock & unlock via OS Quick-Unlock on Computer A (no Master Passphrase needed!)
+    storeA.lockVault();
+    assert.equal(storeA.getVaultStatus().osUnlockReady, true);
+    assert.throws(() => storeA.unlockVaultWithOsAuth({ verified: false }), /did not succeed/i);
+    storeA.unlockVaultWithOsAuth({ verified: true });
+    assert.equal(storeA.isVaultUnlocked(), true);
+    assert.equal(storeA.getSecrets().username, 'demo_transfer_user');
+
+    // 2. Transfer Bundle WITHOUT Vault TOTP -> cryptographically binds 6-digit One-Time Transfer Code
+    const stepUp1 = storeA.createStepUpToken('MasterPassComputerA1!');
+    const exported1 = storeA.exportTransferBundle({
+      stepUpToken: stepUp1.token,
+      transferPassphrase: 'TransferBundlePass1!',
+      includeHistory: true,
+    });
+    assert.equal(exported1.twoFactorMode, 'transfer_code');
+    assert.match(exported1.transferCode, /^\d{6}$/);
+    assert.equal(exported1.content.includes('TransferSteamPassword!'), false);
+
+    // Import onto Computer B -> fails with missing/wrong 6-digit code, succeeds with right code!
+    const tsB = makeMockTokenStore(dirB);
+    const storeB = new ConfigStore({
+      dataDir: dirB,
+      scryptParams: testScrypt,
+      runnerTokenStore: tsB,
+      osAuthService: mockOsAuth,
+      machineFingerprint: 'machine-fingerprint-computer-B',
+    });
+    assert.throws(
+      () =>
+        storeB.importTransferBundle({
+          bundle: exported1.content,
+          transferPassphrase: 'TransferBundlePass1!',
+          twoFactorCode: '',
+        }),
+      /6-digit/i
+    );
+    assert.throws(
+      () =>
+        storeB.importTransferBundle({
+          bundle: exported1.content,
+          transferPassphrase: 'TransferBundlePass1!',
+          twoFactorCode: exported1.transferCode === '111111' ? '222222' : '111111',
+        }),
+      /Incorrect/i
+    );
+
+    const impRes1 = storeB.importTransferBundle({
+      bundle: exported1.content,
+      transferPassphrase: 'TransferBundlePass1!',
+      twoFactorCode: exported1.transferCode,
+      newMasterPassphrase: 'NewComputerMasterPass2!',
+    });
+    assert.equal(impRes1.summary.accountCount, 1);
+    assert.equal(impRes1.summary.sdaCount, 1);
+    assert.equal(impRes1.summary.timedSellCount, 1);
+    assert.equal(storeB.getSecrets().sharedSecret, synShared);
+    assert.equal(storeB.getConfig().plugins.cs2.enabled, false);
+    assert.equal(storeB.getConfig().disabledPlugins.includes('cs2'), true);
+
+    // 3. Enable Vault TOTP 2FA on Computer B -> moving vault.json to Computer C forces 2FA!
+    const setup2fa = storeB.beginVault2faSetup();
+    const validTotp = generateTotpCode(setup2fa.secretBase32);
+    const confirm2fa = storeB.confirmVault2faSetup(validTotp);
+    assert.equal(confirm2fa.enabled, true);
+    assert.equal(confirm2fa.recoveryCodes.length, 8);
+    storeB.lockVault();
+
+    // Simulate opening Computer B's exact data/ folder on a brand-new Computer C!
+    const storeC = new ConfigStore({
+      dataDir: dirB,
+      scryptParams: testScrypt,
+      runnerTokenStore: tsB,
+      osAuthService: mockOsAuth,
+      machineFingerprint: 'machine-fingerprint-computer-C',
+    });
+    const statusC = storeC.getVaultStatus();
+    assert.equal(statusC.machineChanged, true);
+    assert.equal(statusC.requires2faOnUnlock, true);
+    assert.equal(statusC.osUnlockReady, false);
+
+    // OS Quick-Unlock MUST be blocked on Computer C!
+    assert.throws(() => storeC.unlockVaultWithOsAuth({ verified: true }), /New computer detected/i);
+    // Master Passphrase alone MUST be blocked on Computer C without 2FA!
+    assert.throws(() => storeC.unlockVault('NewComputerMasterPass2!'), /TWO_FACTOR|6-digit/i);
+    // Wrong 2FA code MUST be blocked!
+    assert.throws(
+      () => storeC.unlockVault('NewComputerMasterPass2!', { twoFactorCode: '000001' }),
+      /Invalid Vault 2FA code/i
+    );
+    // Valid single-use recovery code unlocks AND authorizes Computer C!
+    const recCode = confirm2fa.recoveryCodes[0];
+    storeC.unlockVault('NewComputerMasterPass2!', { twoFactorCode: recCode });
+    assert.equal(storeC.isVaultUnlocked(), true);
+    assert.equal(storeC.getVaultStatus().machineChanged, false);
+    assert.equal(storeC.getVaultStatus().recoveryCodesRemaining, 7);
+
+    // 4. Transfer Bundle WITH Vault TOTP enabled enforces TOTP on import!
+    const stepUpC = storeC.createStepUpToken('NewComputerMasterPass2!');
+    const exportedTotp = storeC.exportTransferBundle({
+      stepUpToken: stepUpC.token,
+      transferPassphrase: 'TotpTransferPass1!',
+    });
+    assert.equal(exportedTotp.twoFactorMode, 'totp');
+    assert.equal(exportedTotp.transferCode, null);
+
+    const dirD = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-pc-d-'));
+    try {
+      const storeD = new ConfigStore({
+        dataDir: dirD,
+        scryptParams: testScrypt,
+        runnerTokenStore: makeMockTokenStore(dirD),
+        osAuthService: mockOsAuth,
+        machineFingerprint: 'machine-fingerprint-computer-D',
+      });
+      // Wrong TOTP fails BEFORE touching disk
+      assert.throws(
+        () =>
+          storeD.importTransferBundle({
+            bundle: exportedTotp.content,
+            transferPassphrase: 'TotpTransferPass1!',
+            twoFactorCode: '000001',
+          }),
+        /Invalid 6-digit Vault 2FA code/i
+      );
+      assert.equal(fs.existsSync(path.join(dirD, 'vault.json')), false);
+
+      // Valid live TOTP succeeds!
+      const liveTotpD = generateTotpCode(setup2fa.secretBase32);
+      const impD = storeD.importTransferBundle({
+        bundle: exportedTotp.content,
+        transferPassphrase: 'TotpTransferPass1!',
+        twoFactorCode: liveTotpD,
+      });
+      assert.equal(impD.summary.accountCount, 1);
+      assert.equal(storeD.getVaultStatus().twoFactorEnabled, true);
+    } finally {
+      fs.rmSync(dirD, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
   }
 });

@@ -45,6 +45,12 @@ let sdaRevealTimerId = null;
 let priceProgressHideTimer = null;
 let isShuttingDown = false;
 let lastEditingAccountId = undefined;
+let vaultLockEpoch = 0;
+let osUnlockPromptedEpoch = -1;
+let vaultPassphraseExpanded = false;
+let pendingVault2faUri = '';
+let pendingVault2faSecret = '';
+let pendingTransferExport = null;
 
 function getCurrencyInputSpec() {
   const cur = getActiveCurrency();
@@ -361,6 +367,7 @@ function renderTopAndSidebar() {
   if (autoLockInp && document.activeElement !== autoLockInp) {
     autoLockInp.value = String(cfg.general.vaultAutoLockMinutes ?? state.vault?.autoLockMinutes ?? 15);
   }
+  renderVaultSecuritySettings();
   document.getElementById('nextScheduleLabel').textContent = seller?.nextScheduledRunAt
     ? `Next run: ${new Date(seller.nextScheduledRunAt).toLocaleTimeString()}`
     : '';
@@ -3374,6 +3381,84 @@ function updateVaultThrottleBanner() {
   }
 }
 
+function renderVaultSecuritySettings() {
+  const vault = state.vault;
+  if (!vault) return;
+
+  const osToggle = document.getElementById('toggleVaultOsUnlock');
+  const osLbl = document.getElementById('vaultOsUnlockLabel');
+  const osDesc = document.getElementById('vaultOsUnlockDesc');
+  const support = vault.osAuthSupport || {};
+
+  if (osToggle) {
+    if (document.activeElement !== osToggle) {
+      osToggle.checked = Boolean(vault.osUnlockEnabled && support.supported);
+    }
+    osToggle.disabled = !support.supported;
+  }
+  if (osLbl) {
+    osLbl.textContent = support.supported
+      ? `Unlock with ${support.label} by default`
+      : 'Computer Face / PIN unlock unavailable on this system';
+  }
+  if (osDesc && !support.supported && support.reason) {
+    osDesc.textContent = support.reason;
+  }
+
+  const badge = document.getElementById('vault2faStatusBadge');
+  const startBtn = document.getElementById('btnStartVault2fa');
+  const disableBtn = document.getElementById('btnDisableVault2fa');
+  const is2faOn = Boolean(vault.twoFactorEnabled);
+
+  if (badge) {
+    badge.textContent = is2faOn
+      ? `2FA Active (${vault.recoveryCodesRemaining ?? 0} recovery codes left)`
+      : 'Not Enabled';
+    badge.style.color = is2faOn ? 'var(--green)' : '';
+  }
+  startBtn?.classList.toggle('hidden', is2faOn);
+  disableBtn?.classList.toggle('hidden', !is2faOn);
+}
+
+async function triggerOsUnlock({ isAuto = false } = {}) {
+  const btn = document.getElementById('btnVaultOsUnlock');
+  const errEl = document.getElementById('vaultOsUnlockError');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Waiting for Computer Sign-In...';
+  }
+  try {
+    await api('/api/vault/unlock-os', { method: 'POST', body: JSON.stringify({}) });
+    state.locked = false;
+    state.authRequired = false;
+    vaultPassphraseExpanded = false;
+    await refreshFullState();
+    connectSse();
+    toast('Vault unlocked!', 'success');
+  } catch (err) {
+    if (err.data?.vault) {
+      state.vault = err.data.vault;
+    }
+    if (!isAuto && errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } else if (isAuto && errEl && err.data?.code !== 'OS_AUTH_BUSY') {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      const lbl = state.vault?.osAuthSupport?.label || 'Windows Hello (Face / PIN)';
+      btn.textContent = `Unlock with ${lbl}`;
+    }
+  }
+}
+
 function renderVaultOverlay() {
   const overlay = document.getElementById('vaultOverlay');
   if (!overlay) return;
@@ -3381,10 +3466,15 @@ function renderVaultOverlay() {
   const vault = state.vault || { state: 'locked', unlocked: false };
   const needsOverlay = Boolean(state.locked || state.authRequired || !vault.unlocked || vault.state !== 'unlocked');
 
+  const wasHidden = overlay.classList.contains('hidden');
   overlay.classList.toggle('hidden', !needsOverlay);
   if (!needsOverlay) {
     clearVaultThrottleTimer();
+    vaultPassphraseExpanded = false;
     return;
+  }
+  if (wasHidden) {
+    vaultLockEpoch += 1;
   }
 
   const titleEl = document.getElementById('vaultOverlayTitle');
@@ -3395,12 +3485,19 @@ function renderVaultOverlay() {
   const restoreBtn = document.getElementById('btnVaultRestoreBackup');
   const setupForm = document.getElementById('vaultSetupForm');
   const setupBtn = document.getElementById('btnVaultSetupSubmit');
+  const osUnlockBox = document.getElementById('vaultOsUnlockBox');
+  const osUnlockBtn = document.getElementById('btnVaultOsUnlock');
   const unlockForm = document.getElementById('vaultUnlockForm');
+  const machineBanner = document.getElementById('vaultMachineChangedBanner');
+  const unlock2faWrap = document.getElementById('vaultUnlock2faWrap');
+  const unlock2faInp = document.getElementById('vaultUnlock2faCode');
 
   migBanner?.classList.add('hidden');
   corruptBox?.classList.add('hidden');
   setupForm?.classList.add('hidden');
+  osUnlockBox?.classList.add('hidden');
   unlockForm?.classList.add('hidden');
+  machineBanner?.classList.add('hidden');
   clearVaultThrottleTimer();
 
   if (vault.state === 'corrupt') {
@@ -3429,15 +3526,51 @@ function renderVaultOverlay() {
     if (setupBtn) setupBtn.textContent = 'Create Vault & Continue';
     setTimeout(() => document.getElementById('vaultSetupPass')?.focus(), 50);
   } else {
-    titleEl.textContent = state.authRequired ? 'Unlock Dashboard Session' : 'Encrypted Vault Locked';
-    subEl.textContent =
-      'Enter your Master Passphrase to unlock your saved Steam accounts and built-in SDA keys.';
-    unlockForm?.classList.remove('hidden');
+    const canUseOs = Boolean(vault.osUnlockReady && !vault.machineChanged && !state.authRequired);
+    const show2fa = Boolean(vault.requires2faOnUnlock || vault.machineChanged && vault.twoFactorEnabled);
+
+    titleEl.textContent = vault.machineChanged
+      ? 'Authorize New Computer'
+      : state.authRequired
+      ? 'Unlock Dashboard Session'
+      : 'Encrypted Vault Locked';
+    subEl.textContent = canUseOs
+      ? `Sign in with ${vault.osAuthSupport?.label || 'your computer PIN / Face'} or your Master Passphrase.`
+      : vault.machineChanged
+      ? 'This vault was moved to a new computer. Verify your Master Passphrase and 2FA code to unlock.'
+      : 'Enter your Master Passphrase to unlock your saved Steam accounts and built-in SDA keys.';
+
+    if (machineBanner) {
+      machineBanner.classList.toggle('hidden', !vault.machineChanged);
+    }
+    if (unlock2faWrap) {
+      unlock2faWrap.classList.toggle('hidden', !show2fa);
+      if (unlock2faInp) unlock2faInp.required = show2fa;
+    }
+
+    if (canUseOs) {
+      osUnlockBox?.classList.remove('hidden');
+      if (osUnlockBtn) {
+        osUnlockBtn.textContent = `Unlock with ${vault.osAuthSupport?.label || 'Windows Hello (Face / PIN)'}`;
+      }
+      unlockForm?.classList.toggle('hidden', !vaultPassphraseExpanded);
+      if (osUnlockPromptedEpoch !== vaultLockEpoch && !vaultPassphraseExpanded) {
+        osUnlockPromptedEpoch = vaultLockEpoch;
+        setTimeout(() => {
+          if (state.locked && state.vault?.osUnlockReady) {
+            triggerOsUnlock({ isAuto: true });
+          }
+        }, 120);
+      }
+    } else {
+      unlockForm?.classList.remove('hidden');
+      setTimeout(() => document.getElementById('vaultUnlockPass')?.focus(), 50);
+    }
+
     updateVaultThrottleBanner();
     if (Number(vault.lockedUntilMs || 0) > Date.now()) {
       vaultThrottleTimerId = setInterval(updateVaultThrottleBanner, 500);
     }
-    setTimeout(() => document.getElementById('vaultUnlockPass')?.focus(), 50);
   }
 
   // Render Emergency Passwordless Steam Authenticator Removal section on Lock Screen if any tokens exist
@@ -3575,13 +3708,26 @@ document.getElementById('vaultSetupForm')?.addEventListener('submit', async (e) 
   }
 });
 
+document.getElementById('btnVaultOsUnlock')?.addEventListener('click', () => triggerOsUnlock({ isAuto: false }));
+document.getElementById('btnShowPassphraseUnlock')?.addEventListener('click', () => {
+  vaultPassphraseExpanded = !vaultPassphraseExpanded;
+  const form = document.getElementById('vaultUnlockForm');
+  form?.classList.toggle('hidden', !vaultPassphraseExpanded);
+  if (vaultPassphraseExpanded) {
+    setTimeout(() => document.getElementById('vaultUnlockPass')?.focus(), 30);
+  }
+});
+
 document.getElementById('vaultUnlockForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
   const passInp = document.getElementById('vaultUnlockPass');
+  const codeInp = document.getElementById('vaultUnlock2faCode');
+  const codeWrap = document.getElementById('vaultUnlock2faWrap');
   const errEl = document.getElementById('vaultUnlockError');
   const btn = document.getElementById('btnVaultUnlockSubmit');
 
   const pass = passInp.value;
+  const twoFactorCode = (codeInp?.value || '').trim();
   errEl.classList.add('hidden');
   if (!pass) return;
 
@@ -3590,23 +3736,33 @@ document.getElementById('vaultUnlockForm')?.addEventListener('submit', async (e)
   try {
     await api('/api/vault/unlock', {
       method: 'POST',
-      body: JSON.stringify({ passphrase: pass }),
+      body: JSON.stringify({ passphrase: pass, twoFactorCode: twoFactorCode || undefined }),
     });
     passInp.value = '';
+    if (codeInp) codeInp.value = '';
     state.locked = false;
     state.authRequired = false;
+    vaultPassphraseExpanded = false;
     await refreshFullState();
     connectSse();
     toast('Vault unlocked!', 'success');
   } catch (err) {
-    passInp.value = '';
+    if (err.data?.code === 'TWO_FACTOR_REQUIRED' || err.data?.code === 'INVALID_TWO_FACTOR_CODE') {
+      codeWrap?.classList.remove('hidden');
+      if (codeInp) {
+        codeInp.required = true;
+        codeInp.focus();
+      }
+    } else {
+      passInp.value = '';
+      passInp.focus();
+    }
     errEl.textContent = err.message;
     errEl.classList.remove('hidden');
     if (err.data?.vault) {
       state.vault = err.data.vault;
       renderVaultOverlay();
     }
-    passInp.focus();
   } finally {
     btn.disabled = false;
     btn.textContent = 'Unlock Vault';
@@ -3662,6 +3818,258 @@ document.getElementById('btnSaveVaultAutoLock')?.addEventListener('click', async
   } catch (err) {
     toast(err.message, 'error');
   }
+});
+
+document.getElementById('toggleVaultOsUnlock')?.addEventListener('change', async (e) => {
+  const enabled = Boolean(e.target.checked);
+  try {
+    const res = await api('/api/vault/os-unlock', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    });
+    if (res.vault) state.vault = res.vault;
+    renderVaultSecuritySettings();
+    toast(
+      enabled
+        ? `Default sign-in set to ${state.vault?.osAuthSupport?.label || 'Computer Face / PIN'}!`
+        : 'Computer Face / PIN sign-in disabled (Master Passphrase will be required).',
+      'success'
+    );
+  } catch (err) {
+    e.target.checked = !enabled;
+    toast(err.message, 'error');
+  }
+});
+
+// --- Vault 2FA Setup & Management (New-Computer Protection) ---
+document.getElementById('btnStartVault2fa')?.addEventListener('click', async () => {
+  try {
+    const res = await api('/api/vault/2fa/start', { method: 'POST', body: JSON.stringify({}) });
+    pendingVault2faSecret = res.secretBase32 || '';
+    pendingVault2faUri = res.otpauthUri || '';
+    const disp = document.getElementById('vault2faSecretDisplay');
+    if (disp) disp.textContent = pendingVault2faSecret;
+    document.getElementById('vault2faSetupBox')?.classList.remove('hidden');
+    document.getElementById('vault2faVerifyCode')?.focus();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btnCancelVault2fa')?.addEventListener('click', () => {
+  pendingVault2faSecret = '';
+  pendingVault2faUri = '';
+  document.getElementById('vault2faSetupBox')?.classList.add('hidden');
+  const inp = document.getElementById('vault2faVerifyCode');
+  if (inp) inp.value = '';
+});
+
+document.getElementById('btnCopyVault2faSecret')?.addEventListener('click', async () => {
+  if (!pendingVault2faSecret) return;
+  try {
+    await navigator.clipboard.writeText(pendingVault2faSecret);
+    toast('Copied Vault 2FA secret key.', 'info');
+  } catch {}
+});
+
+document.getElementById('btnCopyVault2faUri')?.addEventListener('click', async () => {
+  if (!pendingVault2faUri) return;
+  try {
+    await navigator.clipboard.writeText(pendingVault2faUri);
+    toast('Copied otpauth:// URI.', 'info');
+  } catch {}
+});
+
+document.getElementById('btnConfirmVault2fa')?.addEventListener('click', async () => {
+  const code = (document.getElementById('vault2faVerifyCode')?.value || '').trim();
+  if (!code) return toast('Enter the 6-digit code from your authenticator app.', 'error');
+  try {
+    const res = await api('/api/vault/2fa/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    pendingVault2faSecret = '';
+    pendingVault2faUri = '';
+    document.getElementById('vault2faSetupBox')?.classList.add('hidden');
+    document.getElementById('vault2faVerifyCode').value = '';
+    if (res.vault) state.vault = res.vault;
+    renderVaultSecuritySettings();
+
+    const recBox = document.getElementById('vault2faRecoveryBox');
+    const recPre = document.getElementById('vault2faRecoveryCodes');
+    if (recBox && recPre && Array.isArray(res.recoveryCodes)) {
+      recPre.textContent = res.recoveryCodes.join('\n');
+      recBox.classList.remove('hidden');
+    }
+    toast('Vault 2FA enabled! Save your 8 backup recovery codes.', 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('btnCopyVaultRecoveryCodes')?.addEventListener('click', async () => {
+  const text = document.getElementById('vault2faRecoveryCodes')?.textContent || '';
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Copied backup recovery codes.', 'info');
+  } catch {}
+});
+
+document.getElementById('btnHideVaultRecoveryCodes')?.addEventListener('click', () => {
+  document.getElementById('vault2faRecoveryBox')?.classList.add('hidden');
+  const pre = document.getElementById('vault2faRecoveryCodes');
+  if (pre) pre.textContent = '';
+});
+
+document.getElementById('btnDisableVault2fa')?.addEventListener('click', () => {
+  openStepUpModal('disable_vault_2fa', { id: 'vault', label: 'Encrypted Vault' });
+});
+
+// --- Cross-Computer / Cross-OS Transfer Bundle Export & Import ---
+document.getElementById('transferExportForm')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const pass = document.getElementById('transferExportPass')?.value || '';
+  const confirmPass = document.getElementById('transferExportPassConfirm')?.value || '';
+  const includeHistory = Boolean(document.getElementById('transferIncludeHistory')?.checked);
+
+  if (pass.length < 8) {
+    return toast('Transfer Passphrase must be at least 8 characters long.', 'error');
+  }
+  if (pass !== confirmPass) {
+    return toast('Transfer passphrases do not match.', 'error');
+  }
+
+  pendingTransferExport = { transferPassphrase: pass, includeHistory };
+  openStepUpModal('export_transfer', { id: 'vault', label: 'Full Cross-Computer Transfer' });
+});
+
+document.getElementById('btnCopyTransferCode')?.addEventListener('click', async () => {
+  const code = document.getElementById('transferGeneratedCode')?.textContent || '';
+  if (!code || code === '------') return;
+  try {
+    await navigator.clipboard.writeText(code);
+    toast('Copied 6-digit Transfer 2FA Code.', 'info');
+  } catch {}
+});
+
+document.getElementById('btnHideTransferCode')?.addEventListener('click', () => {
+  document.getElementById('transferGeneratedCodeBox')?.classList.add('hidden');
+  const el = document.getElementById('transferGeneratedCode');
+  if (el) el.textContent = '------';
+});
+
+function wireTransferFileLabelDetection(fileInputId, labelId) {
+  document.getElementById(fileInputId)?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    const lbl = document.getElementById(labelId);
+    if (!file || !lbl) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (parsed?.twoFactorMode === 'totp') {
+        lbl.textContent = '6-Digit Vault Authenticator 2FA Code (or Backup Recovery Code)';
+      } else {
+        lbl.textContent = '6-Digit One-Time Transfer 2FA Code (shown on your old computer)';
+      }
+    } catch {
+      lbl.textContent = '6-Digit 2FA / Transfer Code (Required)';
+    }
+  });
+}
+
+wireTransferFileLabelDetection('overlayTransferFile', 'overlayTransfer2faLabel');
+wireTransferFileLabelDetection('setupTransferFile', 'setupTransfer2faLabel');
+
+async function handleTransferImportSubmit({ fileInputId, passId, codeId, newMasterId, errId, btnId }) {
+  const file = document.getElementById(fileInputId)?.files?.[0];
+  const passInp = document.getElementById(passId);
+  const codeInp = document.getElementById(codeId);
+  const newMasterInp = document.getElementById(newMasterId);
+  const errEl = errId ? document.getElementById(errId) : null;
+  const btn = document.getElementById(btnId);
+
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+  if (!file) {
+    const msg = 'Choose a .sas-transfer.enc transfer file first.';
+    if (errEl) { errEl.textContent = msg; errEl.classList.remove('hidden'); } else toast(msg, 'error');
+    return;
+  }
+
+  const bundleText = await file.text();
+  const transferPassphrase = passInp?.value || '';
+  const twoFactorCode = (codeInp?.value || '').trim();
+  const newMasterPassphrase = newMasterInp?.value || '';
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Verifying 2FA & Restoring...';
+  }
+  try {
+    const res = await api('/api/vault/transfer/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        bundle: bundleText,
+        transferPassphrase,
+        twoFactorCode,
+        newMasterPassphrase,
+      }),
+    });
+    if (passInp) passInp.value = '';
+    if (codeInp) codeInp.value = '';
+    if (newMasterInp) newMasterInp.value = '';
+    state.locked = false;
+    state.authRequired = false;
+    vaultPassphraseExpanded = false;
+    await refreshFullState();
+    connectSse();
+    const s = res.summary || {};
+    toast(
+      `Transfer complete! Restored ${s.accountCount || 0} account(s), ${s.sdaCount || 0} authenticator(s), and ${s.timedSellCount || 0} timed sell(s).`,
+      'success'
+    );
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } else {
+      toast(err.message, 'error');
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = btnId === 'btnOverlayImportTransfer' ? 'Verify 2FA & Restore Everything' : 'Import & Restore Everything';
+    }
+  }
+}
+
+document.getElementById('overlayTransferImportForm')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  handleTransferImportSubmit({
+    fileInputId: 'overlayTransferFile',
+    passId: 'overlayTransferPass',
+    codeId: 'overlayTransfer2faCode',
+    newMasterId: 'overlayTransferNewMasterPass',
+    errId: 'overlayTransferError',
+    btnId: 'btnOverlayImportTransfer',
+  });
+});
+
+document.getElementById('transferImportSetupForm')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (!window.confirm('Importing a transfer bundle will replace your current accounts, settings, and schedules on this PC. Continue?')) {
+    return;
+  }
+  handleTransferImportSubmit({
+    fileInputId: 'setupTransferFile',
+    passId: 'setupTransferPass',
+    codeId: 'setupTransfer2faCode',
+    newMasterId: 'setupTransferNewMasterPass',
+    errId: null,
+    btnId: 'btnSetupImportTransfer',
+  });
 });
 
 document.getElementById('changePassphraseForm')?.addEventListener('submit', async (e) => {
@@ -3823,6 +4231,20 @@ function openStepUpModal(actionType, account) {
     syncStepUpExportFields();
     submitBtn.textContent = 'Download Backup';
     submitBtn.className = 'btn primary';
+  } else if (actionType === 'disable_vault_2fa') {
+    titleEl.textContent = 'Disable New-Computer Vault 2FA';
+    subEl.textContent = 'Verify your Master Passphrase to disable 2FA protection on new computers.';
+    masterPassWrap?.classList.remove('hidden');
+    if (masterPassInp) masterPassInp.required = true;
+    submitBtn.textContent = 'Disable Vault 2FA';
+    submitBtn.className = 'btn danger';
+  } else if (actionType === 'export_transfer') {
+    titleEl.textContent = 'Export Encrypted Cross-Computer Transfer';
+    subEl.textContent = 'Verify your Master Passphrase to package all accounts, Built-in SDA keys, and config for another computer/OS.';
+    masterPassWrap?.classList.remove('hidden');
+    if (masterPassInp) masterPassInp.required = true;
+    submitBtn.textContent = 'Export Transfer File';
+    submitBtn.className = 'btn primary';
   } else if (actionType === 'disable') {
     titleEl.textContent = 'Remove Steam Guard Authenticator (No Password)';
     subEl.textContent = `Remove built-in Mobile Authenticator from ${state.stepUpAction.accountLabel} so you can use your phone app instead.`;
@@ -3940,6 +4362,39 @@ document.getElementById('stepUpForm')?.addEventListener('submit', async (e) => {
       closeStepUpModal();
       downloadTextFile(res.filename, res.content, res.contentType);
       toast(`Downloaded ${res.filename}`, 'success');
+    } else if (action.type === 'disable_vault_2fa') {
+      const res = await api('/api/vault/2fa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ stepUpToken }),
+      });
+      if (res.vault) state.vault = res.vault;
+      closeStepUpModal();
+      renderVaultSecuritySettings();
+      toast('Vault 2FA disabled.', 'info');
+    } else if (action.type === 'export_transfer') {
+      const opts = pendingTransferExport || {};
+      const res = await api('/api/vault/transfer/export', {
+        method: 'POST',
+        body: JSON.stringify({
+          stepUpToken,
+          transferPassphrase: opts.transferPassphrase,
+          includeHistory: opts.includeHistory !== false,
+        }),
+      });
+      pendingTransferExport = null;
+      document.getElementById('transferExportPass').value = '';
+      document.getElementById('transferExportPassConfirm').value = '';
+      closeStepUpModal();
+      downloadTextFile(res.filename, res.content, res.contentType);
+      if (res.transferCode) {
+        const codeBox = document.getElementById('transferGeneratedCodeBox');
+        const codeEl = document.getElementById('transferGeneratedCode');
+        if (codeEl) codeEl.textContent = res.transferCode;
+        codeBox?.classList.remove('hidden');
+        toast(`Downloaded ${res.filename}! Write down the 6-digit Transfer 2FA Code shown below.`, 'success');
+      } else {
+        toast(`Downloaded ${res.filename}! Your Vault Authenticator 2FA code will be required on the new PC.`, 'success');
+      }
     }
   } catch (err) {
     errEl.textContent = err.message;

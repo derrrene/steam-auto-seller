@@ -13,6 +13,7 @@ import { UpdaterService } from './services/updater.js';
 import { TimedSellManager, assertValidJobId } from './services/timedSellManager.js';
 import { SdaManager } from './services/sdaManager.js';
 import { runnerTokenStore } from './services/runnerTokenStore.js';
+import { osAuthService } from './services/osAuthService.js';
 import { STEAM_CURRENCIES } from './utils/currencies.js';
 import {
   isAllowedLocalHost,
@@ -382,7 +383,7 @@ async function bootstrap() {
     next();
   });
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '5mb' }));
   app.use(express.static(PUBLIC_DIR));
 
   // Gate for all authenticated + unlocked API endpoints
@@ -533,9 +534,13 @@ async function bootstrap() {
     }
   });
 
+  let osAuthInFlight = false;
+
   app.post('/api/vault/unlock', (req, res) => {
     try {
-      const vault = configStore.unlockVault(req.body?.passphrase);
+      const vault = configStore.unlockVault(req.body?.passphrase, {
+        twoFactorCode: req.body?.twoFactorCode || null,
+      });
       issueAuthenticatedSession(res);
       broadcast('vaultStatus', vault);
       sdaManager.syncAllEmergencyUnlinkTokens();
@@ -548,6 +553,103 @@ async function bootstrap() {
         ok: false,
         code: err.code,
         retryAfterMs: err.retryAfterMs,
+        error: safeErrMsg(err),
+        vault: configStore.getVaultStatus(),
+      });
+    }
+  });
+
+  app.post('/api/vault/unlock-os', async (_req, res) => {
+    if (osAuthInFlight) {
+      return res.status(409).json({
+        ok: false,
+        code: 'OS_AUTH_BUSY',
+        error: 'A computer sign-in prompt is already open. Complete or cancel it first.',
+        vault: configStore.getVaultStatus(),
+      });
+    }
+    osAuthInFlight = true;
+    try {
+      const statusBefore = configStore.getVaultStatus();
+      if (statusBefore.machineChanged) {
+        return res.status(403).json({
+          ok: false,
+          code: 'MACHINE_CHANGED',
+          error: 'New computer detected. Unlock with your Master Passphrase and 2FA code first to trust this computer.',
+          vault: statusBefore,
+        });
+      }
+      if (!statusBefore.osUnlockReady) {
+        return res.status(400).json({
+          ok: false,
+          code: 'OS_UNLOCK_UNAVAILABLE',
+          error: 'Computer Face / PIN unlock is not enabled yet. Unlock once with your Master Passphrase to enable it.',
+          vault: statusBefore,
+        });
+      }
+
+      const verified = await osAuthService.verifyUser('Unlock Steam Auto-Seller Vault');
+      const vault = configStore.unlockVaultWithOsAuth(verified);
+      issueAuthenticatedSession(res);
+      broadcast('vaultStatus', vault);
+      sdaManager.syncAllEmergencyUnlinkTokens();
+      steamClient.syncSteamTimeOffset().catch(() => {});
+      tryAutoReconnectActiveAccount();
+      logger.success('vault', `Vault unlocked via ${verified.method || 'OS authentication'}.`);
+      res.json({ ok: true, vault, csrfToken });
+    } catch (err) {
+      res.status(err.statusCode || 401).json({
+        ok: false,
+        code: err.code,
+        error: safeErrMsg(err),
+        vault: configStore.getVaultStatus(),
+      });
+    } finally {
+      osAuthInFlight = false;
+    }
+  });
+
+  // Cross-Computer / Cross-OS Full Encrypted Transfer Import (works on First-Run / Lock Screen OR while unlocked!)
+  // Enforces 2FA (6-digit Vault TOTP or 6-digit Transfer Code) before decrypting/committing anything.
+  app.post('/api/vault/transfer/import', async (req, res) => {
+    try {
+      const result = configStore.importTransferBundle({
+        bundle: req.body?.bundle,
+        transferPassphrase: req.body?.transferPassphrase,
+        twoFactorCode: req.body?.twoFactorCode,
+        newMasterPassphrase: req.body?.newMasterPassphrase || '',
+      });
+
+      resetActiveAccountRuntime({ clearInventoryBroadcast: true });
+      // Ensure plugin defaults merge cleanly without re-enabling transferred disabledPlugins
+      configStore.ensurePluginDefaults(pluginManager.getAll());
+      autoSeller.syncSchedule();
+      sdaManager.syncAllEmergencyUnlinkTokens();
+      steamClient.syncSteamTimeOffset().catch(() => {});
+      timedSellManager.syncAllWindowsTasks().catch(() => {});
+
+      issueAuthenticatedSession(res);
+      broadcast('vaultStatus', result.vault);
+      broadcast('configUpdated', configStore.getConfig());
+      broadcast('accountsUpdated', configStore.getAllSafeAccounts());
+      broadcast('timedSells', timedSellManager.getState());
+
+      logger.success(
+        'vault',
+        `Imported cross-computer transfer (${result.summary.accountCount} account(s), ${result.summary.sdaCount} authenticator(s), ${result.summary.timedSellCount} timed sell(s)) from ${result.summary.sourcePlatform}.`
+      );
+      tryAutoReconnectActiveAccount();
+
+      res.json({
+        ok: true,
+        vault: result.vault,
+        summary: result.summary,
+        csrfToken,
+      });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
         error: safeErrMsg(err),
         vault: configStore.getVaultStatus(),
       });
@@ -683,6 +785,73 @@ async function bootstrap() {
         retryAfterMs: err.retryAfterMs,
         error: safeErrMsg(err),
       });
+    }
+  });
+
+  app.post('/api/vault/os-unlock', requireUnlockedSession, (req, res) => {
+    try {
+      const vault = configStore.setOsUnlockEnabled(Boolean(req.body?.enabled));
+      broadcast('vaultStatus', vault);
+      broadcast('configUpdated', configStore.getConfig());
+      logger.info('vault', `OS Biometric / PIN Quick-Unlock ${vault.osUnlockEnabled ? 'enabled' : 'disabled'}.`);
+      res.json({ ok: true, vault });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        error: safeErrMsg(err),
+        vault: configStore.getVaultStatus(),
+      });
+    }
+  });
+
+  app.post('/api/vault/2fa/start', requireUnlockedSession, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    try {
+      const setup = configStore.beginVault2faSetup();
+      res.json({ ok: true, ...setup });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({ ok: false, error: safeErrMsg(err) });
+    }
+  });
+
+  app.post('/api/vault/2fa/confirm', requireUnlockedSession, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    try {
+      const result = configStore.confirmVault2faSetup(req.body?.code);
+      broadcast('vaultStatus', result.vault);
+      logger.success('vault', 'Enabled Vault 2FA (required when unlocking on a new computer).');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({ ok: false, error: safeErrMsg(err) });
+    }
+  });
+
+  app.post('/api/vault/2fa/disable', requireUnlockedSession, (req, res) => {
+    try {
+      const result = configStore.disableVault2fa({ stepUpToken: req.body?.stepUpToken });
+      broadcast('vaultStatus', result.vault);
+      logger.warn('vault', 'Disabled Vault 2FA.');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({ ok: false, code: err.code, error: safeErrMsg(err) });
+    }
+  });
+
+  app.post('/api/vault/transfer/export', requireUnlockedSession, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    try {
+      const result = configStore.exportTransferBundle({
+        stepUpToken: req.body?.stepUpToken,
+        transferPassphrase: req.body?.transferPassphrase,
+        includeHistory: req.body?.includeHistory !== false,
+      });
+      logger.info(
+        'vault',
+        `Exported encrypted transfer bundle (${result.summary.accountCount} account(s), 2FA mode: ${result.twoFactorMode}).`
+      );
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({ ok: false, code: err.code, error: safeErrMsg(err) });
     }
   });
 

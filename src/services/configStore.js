@@ -6,12 +6,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCurrencyInfo } from '../utils/currencies.js';
 import { logger } from './logger.js';
+import {
+  buildTotpOtpAuthUri,
+  generateRecoveryCodes,
+  generateSixDigitTransferCode,
+  generateTotpSecretBase32,
+  getMachineFingerprint,
+  hashRecoveryCode,
+  osAuthService as defaultOsAuthService,
+  verifyTotpCode,
+} from './osAuthService.js';
+import { runnerTokenStore as defaultRunnerTokenStore } from './runnerTokenStore.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.resolve(__dirname, '../../data');
 
 const VAULT_AAD = 'sas-vault-v3';
 const VAULT_SLOT_AAD = 'sas-vault-v3-slot-passphrase';
+const TRANSFER_AAD = 'sas-transfer-v1';
 const DEFAULT_SCRYPT_PARAMS = Object.freeze({
   alg: 'scrypt',
   N: 131072,
@@ -64,6 +76,7 @@ export const DEFAULT_CONFIG = {
     priceLookupDelayMs: 3200,
     priceCacheTtlMinutes: 30,
     vaultAutoLockMinutes: 15,
+    osUnlockEnabled: true,
   },
   confirmation: {
     autoConfirmEnabled: true,
@@ -524,7 +537,13 @@ export function normalizeTimedSellJob(raw = {}) {
 }
 
 export class ConfigStore {
-  constructor({ dataDir = DATA_DIR, scryptParams = DEFAULT_SCRYPT_PARAMS } = {}) {
+  constructor({
+    dataDir = DATA_DIR,
+    scryptParams = DEFAULT_SCRYPT_PARAMS,
+    runnerTokenStore = defaultRunnerTokenStore,
+    osAuthService = defaultOsAuthService,
+    machineFingerprint = null,
+  } = {}) {
     this.dataDir = dataDir;
     this.CONFIG_PATH = path.join(this.dataDir, 'config.json');
     this.VAULT_PATH = path.join(this.dataDir, 'vault.json');
@@ -532,6 +551,10 @@ export class ConfigStore {
     this.SECRETS_PATH = path.join(this.dataDir, 'secrets.json');
     this.KEY_PATH = path.join(this.dataDir, '.key');
     this.HISTORY_PATH = path.join(this.dataDir, 'history.json');
+
+    this._runnerTokenStore = runnerTokenStore;
+    this._osAuthService = osAuthService;
+    this._currentMachineId = machineFingerprint || getMachineFingerprint();
 
     this._scryptParams = {
       alg: 'scrypt',
@@ -550,6 +573,10 @@ export class ConfigStore {
     this._dek = null;
     this._kdfMeta = null;
     this._keySlots = [];
+    this._vaultId = null;
+    this._trustedMachineId = null;
+    this._diskTwoFactorEnabled = false;
+    this._pendingTotpSecret = null;
     this.vault = this._makeEmptyVault();
     this.vaultState = 'needs_setup'; // 'needs_setup' | 'needs_migration' | 'locked' | 'unlocked' | 'corrupt'
     this.vaultError = null;
@@ -621,6 +648,12 @@ export class ConfigStore {
           this.vaultError = `Vault file is corrupt: ${check.reason}`;
           return this.vaultState;
         }
+        this._vaultId = typeof raw.vaultId === 'string' && raw.vaultId.trim() ? raw.vaultId.trim() : null;
+        this._trustedMachineId =
+          typeof raw.trustedMachineId === 'string' && raw.trustedMachineId.trim()
+            ? raw.trustedMachineId.trim()
+            : null;
+        this._diskTwoFactorEnabled = Boolean(raw.twoFactorEnabled);
         this.vaultState = 'locked';
         return this.vaultState;
       } catch (err) {
@@ -710,6 +743,9 @@ export class ConfigStore {
         }
       }
     }
+    if (this.vault?.security?.totpSecret) {
+      sensitive.push(this.vault.security.totpSecret);
+    }
     logger.addRedactedValues(sensitive);
   }
 
@@ -786,11 +822,33 @@ export class ConfigStore {
     }
   }
 
+  _makeEmptySecurity() {
+    return {
+      totpEnabled: false,
+      totpSecret: '',
+      totpEnrolledAt: null,
+      recoveryCodeHashes: [],
+    };
+  }
+
+  _normalizeSecurity(rawSec) {
+    const base = this._makeEmptySecurity();
+    if (!isPlainObject(rawSec)) return base;
+    base.totpEnabled = Boolean(rawSec.totpEnabled && typeof rawSec.totpSecret === 'string' && rawSec.totpSecret.trim());
+    base.totpSecret = base.totpEnabled ? String(rawSec.totpSecret).trim() : '';
+    base.totpEnrolledAt = typeof rawSec.totpEnrolledAt === 'string' ? rawSec.totpEnrolledAt : null;
+    base.recoveryCodeHashes = Array.isArray(rawSec.recoveryCodeHashes)
+      ? rawSec.recoveryCodeHashes.filter((h) => typeof h === 'string' && /^[0-9a-f]{64}$/i.test(h))
+      : [];
+    return base;
+  }
+
   _makeEmptyVault() {
     return {
       version: 3,
       activeAccountId: null,
       accounts: [],
+      security: this._makeEmptySecurity(),
     };
   }
 
@@ -826,7 +884,8 @@ export class ConfigStore {
       if (accounts.length > 0 && !accounts.some((a) => a.id === activeAccountId)) {
         activeAccountId = accounts[0].id;
       }
-      return { version: 3, activeAccountId, accounts };
+      const security = this._normalizeSecurity(raw.security);
+      return { version: 3, activeAccountId, accounts, security };
     }
 
     // Legacy v1 single-account secrets object -> migrate cleanly
@@ -843,13 +902,14 @@ export class ConfigStore {
         version: 3,
         activeAccountId: migratedAcc.id,
         accounts: [migratedAcc],
+        security: this._makeEmptySecurity(),
       };
     }
 
     return this._makeEmptyVault();
   }
 
-  _buildVaultV3Envelope(vaultObj, dekBuf, kdfMeta, keySlots) {
+  _buildVaultV3Envelope(vaultObj, dekBuf, kdfMeta, keySlots, meta = {}) {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', dekBuf, iv, { authTagLength: 16 });
     cipher.setAAD(Buffer.from(VAULT_AAD, 'utf8'));
@@ -858,8 +918,15 @@ export class ConfigStore {
     const tag = cipher.getAuthTag();
     plaintext.fill(0);
 
+    const vaultId = meta.vaultId || this._vaultId || crypto.randomUUID();
+    const trustedMachineId = meta.trustedMachineId || this._trustedMachineId || this._currentMachineId;
+    const twoFactorEnabled = Boolean(vaultObj?.security?.totpEnabled);
+
     return {
       version: 3,
+      vaultId,
+      trustedMachineId,
+      twoFactorEnabled,
       kdf: {
         alg: 'scrypt',
         N: kdfMeta.N,
@@ -920,11 +987,90 @@ export class ConfigStore {
 
   // --- Vault v3 Lifecycle API ---
 
+  _isMachineChanged() {
+    return Boolean(this._trustedMachineId && this._trustedMachineId !== this._currentMachineId);
+  }
+
+  _syncOsQuickUnlockSlot() {
+    if (!this.isVaultUnlocked() || !this._vaultId) return false;
+    const osEnabled = this.config.general.osUnlockEnabled !== false;
+    if (!osEnabled) {
+      this._runnerTokenStore?.deleteOsUnlockDek?.(this._vaultId);
+      return false;
+    }
+    const osSupport = this._osAuthService?.getSupportInfo?.();
+    if (!osSupport?.supported || !this._runnerTokenStore?.isSupported?.()) {
+      return false;
+    }
+    try {
+      const res = this._runnerTokenStore.saveOsUnlockDek({
+        dekBuf: this._dek,
+        vaultId: this._vaultId,
+        machineFingerprint: this._currentMachineId,
+      });
+      return Boolean(res?.saved);
+    } catch (err) {
+      logger.warn('vault', `Could not save OS Quick-Unlock slot: ${err.message}`);
+      return false;
+    }
+  }
+
+  setOsUnlockEnabled(enabled) {
+    this._requireUnlockedVault();
+    const flag = Boolean(enabled);
+    this.updateConfig({ general: { osUnlockEnabled: flag } });
+    if (flag) {
+      const ok = this._syncOsQuickUnlockSlot();
+      if (!ok) {
+        throw new Error('OS Biometric / PIN Quick-Unlock is not supported on this computer.');
+      }
+    } else {
+      this._runnerTokenStore?.deleteOsUnlockDek?.(this._vaultId);
+    }
+    return this.getVaultStatus();
+  }
+
   getVaultStatus() {
     const now = Date.now();
+    const machineChanged = this._isMachineChanged();
+    const twoFactorEnabled = this.isVaultUnlocked()
+      ? Boolean(this.vault?.security?.totpEnabled)
+      : Boolean(this._diskTwoFactorEnabled);
+    const osAuthSupport = this._osAuthService?.getSupportInfo?.() || {
+      supported: false,
+      method: 'none',
+      label: 'Unavailable',
+    };
+    const osUnlockEnabled = this.config.general.osUnlockEnabled !== false;
+    const hasOsSlot = Boolean(
+      this._vaultId &&
+        this._runnerTokenStore?.hasOsUnlockDek?.({
+          expectedVaultId: this._vaultId,
+          expectedMachineFingerprint: this._currentMachineId,
+        })
+    );
+    const osUnlockReady = Boolean(
+      this.vaultState === 'locked' &&
+        !machineChanged &&
+        osUnlockEnabled &&
+        osAuthSupport.supported &&
+        hasOsSlot
+    );
+
     return {
       state: this.vaultState,
       unlocked: this.isVaultUnlocked(),
+      vaultId: this._vaultId,
+      machineChanged,
+      twoFactorEnabled,
+      requires2faOnUnlock: Boolean(machineChanged && twoFactorEnabled),
+      recoveryCodesRemaining: this.isVaultUnlocked()
+        ? (this.vault?.security?.recoveryCodeHashes?.length || 0)
+        : 0,
+      osUnlockEnabled,
+      osUnlockConfigured: hasOsSlot,
+      osUnlockReady,
+      osAuthSupport,
       hasLegacySecrets: this._hasLegacySecrets(),
       hasBackup: this._hasValidVaultBackup(),
       autoLockMinutes: this.config.general.vaultAutoLockMinutes,
@@ -1037,6 +1183,7 @@ export class ConfigStore {
 
     const saltBuf = crypto.randomBytes(32);
     const dekBuf = crypto.randomBytes(32);
+    const vaultId = crypto.randomUUID();
     const kdfMeta = {
       alg: 'scrypt',
       N: this._scryptParams.N,
@@ -1051,7 +1198,10 @@ export class ConfigStore {
       kekBuf = deriveScryptKek(passphrase, saltBuf, kdfMeta);
       const slot = wrapDekWithKek(dekBuf, kekBuf);
       const keySlots = [slot];
-      const envelope = this._buildVaultV3Envelope(initialVault, dekBuf, kdfMeta, keySlots);
+      const envelope = this._buildVaultV3Envelope(initialVault, dekBuf, kdfMeta, keySlots, {
+        vaultId,
+        trustedMachineId: this._currentMachineId,
+      });
 
       this._writeVaultEnvelopeWithRollingBackup(envelope);
 
@@ -1081,6 +1231,9 @@ export class ConfigStore {
       this._dek = dekBuf;
       this._kdfMeta = kdfMeta;
       this._keySlots = keySlots;
+      this._vaultId = vaultId;
+      this._trustedMachineId = this._currentMachineId;
+      this._diskTwoFactorEnabled = Boolean(initialVault?.security?.totpEnabled);
       this.vault = initialVault;
       this.vaultState = 'unlocked';
       this.vaultError = null;
@@ -1088,6 +1241,7 @@ export class ConfigStore {
       this._lockedUntilMs = 0;
       this.touchVaultActivity();
       this._syncLoggerRedaction();
+      this._syncOsQuickUnlockSlot();
 
       return this.getVaultStatus();
     } catch (err) {
@@ -1098,7 +1252,38 @@ export class ConfigStore {
     }
   }
 
-  unlockVault(passphrase) {
+  _verifyVaultTwoFactorCode(securityObj, providedCode) {
+    if (!securityObj?.totpEnabled || !securityObj?.totpSecret) {
+      return { ok: true, usedRecoveryCode: false };
+    }
+    const raw = String(providedCode ?? '').trim();
+    if (!raw) {
+      return { ok: false, missing: true, usedRecoveryCode: false };
+    }
+    if (verifyTotpCode(securityObj.totpSecret, raw)) {
+      return { ok: true, usedRecoveryCode: false };
+    }
+    const candidateHash = hashRecoveryCode(raw);
+    if (candidateHash && Array.isArray(securityObj.recoveryCodeHashes)) {
+      const idx = securityObj.recoveryCodeHashes.findIndex((h) => {
+        try {
+          return (
+            h.length === candidateHash.length &&
+            crypto.timingSafeEqual(Buffer.from(h, 'utf8'), Buffer.from(candidateHash, 'utf8'))
+          );
+        } catch {
+          return false;
+        }
+      });
+      if (idx >= 0) {
+        securityObj.recoveryCodeHashes.splice(idx, 1);
+        return { ok: true, usedRecoveryCode: true };
+      }
+    }
+    return { ok: false, missing: false, usedRecoveryCode: false };
+  }
+
+  unlockVault(passphrase, { twoFactorCode = null } = {}) {
     if (this.vaultState === 'corrupt') {
       throw makeLockedError(
         this.vaultError || 'Vault is corrupt. Restore from backup first.',
@@ -1150,6 +1335,38 @@ export class ConfigStore {
       const payload = this._decryptVaultV3Cipher(diskRaw.cipher, dekBuf);
       const normalized = this._normalizeVault(payload);
 
+      const diskTrustedMachine =
+        typeof diskRaw.trustedMachineId === 'string' && diskRaw.trustedMachineId.trim()
+          ? diskRaw.trustedMachineId.trim()
+          : null;
+      const machineChanged = Boolean(diskTrustedMachine && diskTrustedMachine !== this._currentMachineId);
+      let needsEnvelopeUpdate = !diskRaw.vaultId || !diskTrustedMachine;
+
+      // Enforce mandatory 2FA when opening the vault on a DIFFERENT computer!
+      if (machineChanged && normalized.security?.totpEnabled) {
+        const tfCheck = this._verifyVaultTwoFactorCode(normalized.security, twoFactorCode);
+        if (!tfCheck.ok) {
+          this._trustedMachineId = diskTrustedMachine;
+          this._diskTwoFactorEnabled = true;
+          if (tfCheck.missing) {
+            throw makeLockedError(
+              'New computer detected. Enter your 6-digit Vault 2FA code (or a backup recovery code) to authorize this computer.',
+              'TWO_FACTOR_REQUIRED',
+              403
+            );
+          }
+          this._recordFailedPassphraseAttempt();
+          throw makeLockedError(
+            'Invalid Vault 2FA code. Check your Authenticator app (or use a recovery code) and try again.',
+            'INVALID_TWO_FACTOR_CODE',
+            403
+          );
+        }
+        needsEnvelopeUpdate = true;
+      } else if (machineChanged) {
+        needsEnvelopeUpdate = true;
+      }
+
       if (Buffer.isBuffer(this._dek)) {
         this._dek.fill(0);
       }
@@ -1157,6 +1374,12 @@ export class ConfigStore {
       dekBuf = null; // ownership transferred
       this._kdfMeta = structuredClone(diskRaw.kdf);
       this._keySlots = structuredClone(diskRaw.keySlots);
+      this._vaultId =
+        typeof diskRaw.vaultId === 'string' && diskRaw.vaultId.trim()
+          ? diskRaw.vaultId.trim()
+          : crypto.randomUUID();
+      this._trustedMachineId = this._currentMachineId;
+      this._diskTwoFactorEnabled = Boolean(normalized.security?.totpEnabled);
       this.vault = normalized;
       this.vaultState = 'unlocked';
       this.vaultError = null;
@@ -1167,12 +1390,117 @@ export class ConfigStore {
       logger.addRedactedValues([passphrase]);
       this._syncLoggerRedaction();
 
+      if (needsEnvelopeUpdate) {
+        this._saveVault(this.vault);
+      }
+      this._syncOsQuickUnlockSlot();
+
       return this.getVaultStatus();
-    } catch {
+    } catch (err) {
+      if (err?.code === 'TWO_FACTOR_REQUIRED' || err?.code === 'INVALID_TWO_FACTOR_CODE') {
+        throw err;
+      }
       this._recordFailedPassphraseAttempt();
       throw new Error('Incorrect Master Passphrase.');
     } finally {
       if (Buffer.isBuffer(kekBuf)) kekBuf.fill(0);
+      if (Buffer.isBuffer(dekBuf)) dekBuf.fill(0);
+    }
+  }
+
+  /**
+   * Unlock Vault via OS Biometric / PIN / System Password (Windows Hello / CredUI / Linux Polkit).
+   * STRICTLY requires verifiedOsResult.verified === true AND matching trustedMachineId!
+   */
+  unlockVaultWithOsAuth(verifiedOsResult) {
+    if (this.vaultState === 'corrupt') {
+      throw makeLockedError(this.vaultError || 'Vault is corrupt.', 'VAULT_CORRUPT', 500);
+    }
+    if (this.vaultState === 'needs_setup' || this.vaultState === 'needs_migration') {
+      throw makeLockedError('Vault has not been initialized yet.', 'VAULT_SETUP_REQUIRED', 423);
+    }
+    if (!verifiedOsResult || verifiedOsResult.verified !== true) {
+      throw makeLockedError(
+        verifiedOsResult?.error || 'Computer sign-in verification did not succeed.',
+        'OS_AUTH_FAILED',
+        401
+      );
+    }
+    if (this.config.general.osUnlockEnabled === false) {
+      throw makeLockedError('OS Quick-Unlock is disabled in settings. Use your Master Passphrase.', 'OS_UNLOCK_DISABLED', 403);
+    }
+
+    let diskRaw;
+    try {
+      diskRaw = JSON.parse(fs.readFileSync(this.VAULT_PATH, 'utf8'));
+    } catch (err) {
+      this._preserveCorruptFile(this.VAULT_PATH);
+      this.vaultState = 'corrupt';
+      this.vaultError = `Vault file could not be read: ${logger.redactText(err.message)}`;
+      throw makeLockedError(this.vaultError, 'VAULT_CORRUPT', 500);
+    }
+
+    const check = validateVaultV3Envelope(diskRaw);
+    if (!check.valid) {
+      this._preserveCorruptFile(this.VAULT_PATH);
+      this.vaultState = 'corrupt';
+      this.vaultError = `Vault file is corrupt: ${check.reason}`;
+      throw makeLockedError(this.vaultError, 'VAULT_CORRUPT', 500);
+    }
+
+    const diskVaultId = typeof diskRaw.vaultId === 'string' ? diskRaw.vaultId.trim() : '';
+    const diskTrustedMachine = typeof diskRaw.trustedMachineId === 'string' ? diskRaw.trustedMachineId.trim() : '';
+
+    if (!diskVaultId || !diskTrustedMachine || diskTrustedMachine !== this._currentMachineId) {
+      throw makeLockedError(
+        'New computer detected. Unlock with your Master Passphrase and 2FA code first to authorize this computer.',
+        'MACHINE_CHANGED',
+        403
+      );
+    }
+
+    let dekBuf = this._runnerTokenStore?.loadOsUnlockDek?.({
+      expectedVaultId: diskVaultId,
+      expectedMachineFingerprint: this._currentMachineId,
+    });
+    if (!Buffer.isBuffer(dekBuf) || dekBuf.length !== 32) {
+      throw makeLockedError(
+        'Windows Hello / OS Quick-Unlock is not enrolled on this computer yet. Unlock once with your Master Passphrase to enable it.',
+        'OS_SLOT_MISSING',
+        401
+      );
+    }
+
+    try {
+      const payload = this._decryptVaultV3Cipher(diskRaw.cipher, dekBuf);
+      const normalized = this._normalizeVault(payload);
+
+      if (Buffer.isBuffer(this._dek)) {
+        this._dek.fill(0);
+      }
+      this._dek = dekBuf;
+      dekBuf = null;
+      this._kdfMeta = structuredClone(diskRaw.kdf);
+      this._keySlots = structuredClone(diskRaw.keySlots);
+      this._vaultId = diskVaultId;
+      this._trustedMachineId = this._currentMachineId;
+      this._diskTwoFactorEnabled = Boolean(normalized.security?.totpEnabled);
+      this.vault = normalized;
+      this.vaultState = 'unlocked';
+      this.vaultError = null;
+      this._failedAttempts = 0;
+      this._lockedUntilMs = 0;
+      this.touchVaultActivity();
+      this._syncLoggerRedaction();
+
+      return this.getVaultStatus();
+    } catch {
+      throw makeLockedError(
+        'Stored OS Quick-Unlock key could not decrypt the vault. Unlock with your Master Passphrase instead.',
+        'OS_SLOT_INVALID',
+        401
+      );
+    } finally {
       if (Buffer.isBuffer(dekBuf)) dekBuf.fill(0);
     }
   }
@@ -1194,6 +1522,11 @@ export class ConfigStore {
         acc.archivedAuthenticators = [];
       }
     }
+    if (this.vault?.security) {
+      this.vault.security.totpSecret = '';
+      this.vault.security.recoveryCodeHashes = [];
+    }
+    this._pendingTotpSecret = null;
     this.vault = this._makeEmptyVault();
     this._stepUpTokens.clear();
 
@@ -1414,6 +1747,340 @@ export class ConfigStore {
     return decryptSecretsPayload(envelope, this._dek, expectedAad);
   }
 
+  // --- Vault 2FA (TOTP Authenticator App + Recovery Codes for New-Computer Protection) ---
+
+  beginVault2faSetup() {
+    this._requireUnlockedVault();
+    const secretBase32 = generateTotpSecretBase32(20);
+    this._pendingTotpSecret = secretBase32;
+    logger.addRedactedValues([secretBase32]);
+    const label = this.vault.accounts[0]?.username || 'Vault';
+    return {
+      secretBase32,
+      otpauthUri: buildTotpOtpAuthUri({
+        secretBase32,
+        accountLabel: label,
+        issuer: 'Steam Auto-Seller',
+      }),
+    };
+  }
+
+  confirmVault2faSetup(code) {
+    this._requireUnlockedVault();
+    if (!this._pendingTotpSecret) {
+      throw new Error('No pending Vault 2FA setup found. Click Enable 2FA first.');
+    }
+    if (!verifyTotpCode(this._pendingTotpSecret, code)) {
+      throw new Error('Invalid 6-digit authenticator code. Verify your phone clock and try again.');
+    }
+
+    const recoveryCodes = generateRecoveryCodes(8);
+    const recoveryCodeHashes = recoveryCodes.map((c) => hashRecoveryCode(c));
+
+    this.vault.security = {
+      totpEnabled: true,
+      totpSecret: this._pendingTotpSecret,
+      totpEnrolledAt: new Date().toISOString(),
+      recoveryCodeHashes,
+    };
+    this._pendingTotpSecret = null;
+    this._diskTwoFactorEnabled = true;
+    this._saveVault(this.vault);
+    this._syncLoggerRedaction();
+
+    return {
+      enabled: true,
+      recoveryCodes,
+      vault: this.getVaultStatus(),
+    };
+  }
+
+  disableVault2fa({ stepUpToken }) {
+    this._requireUnlockedVault();
+    if (!this.consumeStepUpToken(stepUpToken)) {
+      throw makeLockedError('Step-up Master Passphrase verification is required.', 'STEP_UP_REQUIRED', 403);
+    }
+    this.vault.security = this._makeEmptySecurity();
+    this._pendingTotpSecret = null;
+    this._diskTwoFactorEnabled = false;
+    this._saveVault(this.vault);
+    return {
+      enabled: false,
+      vault: this.getVaultStatus(),
+    };
+  }
+
+  // --- Cross-Computer / Cross-OS Full Encrypted Transfer Bundle (.sas-transfer.enc) ---
+
+  exportTransferBundle({ stepUpToken, transferPassphrase, includeHistory = true } = {}) {
+    this._requireUnlockedVault();
+    if (!this.consumeStepUpToken(stepUpToken)) {
+      throw makeLockedError('Step-up Master Passphrase verification is required.', 'STEP_UP_REQUIRED', 403);
+    }
+    this._validateNewPassphrase(transferPassphrase);
+    logger.addRedactedValues([transferPassphrase]);
+
+    const hasVaultTotp = Boolean(this.vault?.security?.totpEnabled && this.vault?.security?.totpSecret);
+    const twoFactorMode = hasVaultTotp ? 'totp' : 'transfer_code';
+    const transferCode = hasVaultTotp ? null : generateSixDigitTransferCode();
+    if (transferCode) {
+      logger.addRedactedValues([transferCode]);
+    }
+
+    const salt = crypto.randomBytes(32);
+    const iv = crypto.randomBytes(12);
+    const kdfParams = {
+      alg: 'scrypt',
+      N: this._scryptParams.N,
+      r: this._scryptParams.r,
+      p: this._scryptParams.p,
+      maxmem: this._scryptParams.maxmem,
+      salt: salt.toString('base64'),
+    };
+
+    // For transfer_code mode, cryptographically bind the 6-digit Transfer Code into scrypt key derivation!
+    // Without the 6-digit code shown on the old PC, the bundle is mathematically undecryptable on the new PC.
+    const kdfInput =
+      twoFactorMode === 'transfer_code' ? `${transferPassphrase}\0${transferCode}` : transferPassphrase;
+
+    const payloadObj = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      sourcePlatform: process.platform,
+      vault: structuredClone(this.vault),
+      config: structuredClone(this.config),
+      history: includeHistory ? structuredClone(this.history) : null,
+    };
+
+    const key = deriveScryptKek(kdfInput, salt, kdfParams);
+    const plaintext = Buffer.from(JSON.stringify(payloadObj), 'utf8');
+    try {
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+      cipher.setAAD(Buffer.from(TRANSFER_AAD, 'utf8'));
+      const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+      const tag = cipher.getAuthTag();
+
+      const sdaCount = this.vault.accounts.filter((a) => Boolean(a.sharedSecret)).length;
+      const summary = {
+        accountCount: this.vault.accounts.length,
+        sdaCount,
+        timedSellCount: (this.config.timedSells || []).length,
+        sourcePlatform: process.platform,
+        includeHistory: Boolean(includeHistory),
+        twoFactorMode,
+      };
+
+      const bundleObj = {
+        format: 'sas-transfer-bundle',
+        version: 1,
+        exportedAt: payloadObj.exportedAt,
+        sourcePlatform: process.platform,
+        twoFactorMode, // 'totp' | 'transfer_code'
+        kdf: kdfParams,
+        cipher: {
+          alg: 'aes-256-gcm',
+          iv: iv.toString('base64'),
+          tag: tag.toString('base64'),
+          aad: TRANSFER_AAD,
+          data: encrypted.toString('base64'),
+        },
+      };
+
+      const dateTag = new Date().toISOString().slice(0, 10);
+      return {
+        filename: `steam-auto-seller-transfer-${dateTag}.sas-transfer.enc`,
+        contentType: 'application/json; charset=utf-8',
+        content: JSON.stringify(bundleObj, null, 2),
+        twoFactorMode,
+        transferCode,
+        summary,
+      };
+    } finally {
+      key.fill(0);
+      plaintext.fill(0);
+    }
+  }
+
+  importTransferBundle({ bundle, transferPassphrase, twoFactorCode, newMasterPassphrase = '' } = {}) {
+    let parsedBundle;
+    try {
+      parsedBundle = typeof bundle === 'string' ? JSON.parse(bundle) : bundle;
+    } catch {
+      throw new Error('Transfer file is not valid JSON.');
+    }
+
+    if (
+      !isPlainObject(parsedBundle) ||
+      parsedBundle.format !== 'sas-transfer-bundle' ||
+      parsedBundle.version !== 1
+    ) {
+      throw new Error('Invalid transfer bundle format (expected .sas-transfer.enc).');
+    }
+    if (
+      !isPlainObject(parsedBundle.kdf) ||
+      parsedBundle.kdf.alg !== 'scrypt' ||
+      !isPlainObject(parsedBundle.cipher) ||
+      parsedBundle.cipher.alg !== 'aes-256-gcm'
+    ) {
+      throw new Error('Unsupported transfer bundle encryption parameters.');
+    }
+    if (typeof transferPassphrase !== 'string' || !transferPassphrase) {
+      throw new Error('Transfer passphrase is required.');
+    }
+
+    const twoFactorMode = parsedBundle.twoFactorMode === 'totp' ? 'totp' : 'transfer_code';
+    const cleanCode = String(twoFactorCode ?? '').trim();
+    if (!cleanCode) {
+      throw makeLockedError(
+        twoFactorMode === 'totp'
+          ? 'Enter your 6-digit Vault Authenticator 2FA code (or a backup recovery code) to unlock this transfer on a new computer.'
+          : 'Enter the 6-digit Transfer 2FA Code displayed on your old computer to decrypt and unlock this transfer.',
+        'TWO_FACTOR_REQUIRED',
+        403
+      );
+    }
+
+    const salt = Buffer.from(String(parsedBundle.kdf.salt || ''), 'base64');
+    const iv = Buffer.from(String(parsedBundle.cipher.iv || ''), 'base64');
+    const tag = Buffer.from(String(parsedBundle.cipher.tag || ''), 'base64');
+    const data = Buffer.from(String(parsedBundle.cipher.data || ''), 'base64');
+    if (salt.length !== 32 || iv.length !== 12 || tag.length !== 16) {
+      throw new Error('Transfer bundle cryptographic header is corrupt.');
+    }
+
+    const kdfInput =
+      twoFactorMode === 'transfer_code'
+        ? `${transferPassphrase}\0${cleanCode.replace(/\s+/g, '')}`
+        : transferPassphrase;
+
+    let key = null;
+    let plaintext = null;
+    let decrypted;
+    try {
+      key = deriveScryptKek(kdfInput, salt, parsedBundle.kdf);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+      decipher.setAAD(Buffer.from(TRANSFER_AAD, 'utf8'));
+      decipher.setAuthTag(tag);
+      plaintext = Buffer.concat([decipher.update(data), decipher.final()]);
+      decrypted = JSON.parse(plaintext.toString('utf8'));
+    } catch {
+      throw makeLockedError(
+        twoFactorMode === 'transfer_code'
+          ? 'Incorrect Transfer Passphrase or 6-digit Transfer 2FA Code.'
+          : 'Incorrect Transfer Passphrase.',
+        'TRANSFER_DECRYPT_FAILED',
+        403
+      );
+    } finally {
+      if (Buffer.isBuffer(key)) key.fill(0);
+      if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
+    }
+
+    if (!isPlainObject(decrypted) || !isPlainObject(decrypted.vault)) {
+      throw new Error('Transfer bundle payload is missing vault data.');
+    }
+
+    const importedVault = this._normalizeVault(decrypted.vault);
+
+    // If Vault TOTP 2FA was enabled on the source computer, verify the live 6-digit TOTP (or recovery code) BEFORE committing!
+    if (twoFactorMode === 'totp' && importedVault.security?.totpEnabled) {
+      const tfCheck = this._verifyVaultTwoFactorCode(importedVault.security, cleanCode);
+      if (!tfCheck.ok) {
+        throw makeLockedError(
+          'Invalid 6-digit Vault 2FA code (or backup recovery code). Transfer aborted.',
+          'INVALID_TWO_FACTOR_CODE',
+          403
+        );
+      }
+    }
+
+    const finalMasterPass =
+      typeof newMasterPassphrase === 'string' && newMasterPassphrase.length > 0
+        ? newMasterPassphrase
+        : transferPassphrase;
+    this._validateNewPassphrase(finalMasterPass);
+    logger.addRedactedValues([transferPassphrase, finalMasterPass]);
+
+    // Build brand-new Vault v3 bound to THIS new computer's machineFingerprint!
+    const newSalt = crypto.randomBytes(32);
+    const newDek = crypto.randomBytes(32);
+    const newVaultId = crypto.randomUUID();
+    const newKdfMeta = {
+      alg: 'scrypt',
+      N: this._scryptParams.N,
+      r: this._scryptParams.r,
+      p: this._scryptParams.p,
+      maxmem: this._scryptParams.maxmem,
+      salt: newSalt.toString('base64'),
+    };
+
+    let newKek = null;
+    try {
+      newKek = deriveScryptKek(finalMasterPass, newSalt, newKdfMeta);
+      const slot = wrapDekWithKek(newDek, newKek);
+      const keySlots = [slot];
+      const envelope = this._buildVaultV3Envelope(importedVault, newDek, newKdfMeta, keySlots, {
+        vaultId: newVaultId,
+        trustedMachineId: this._currentMachineId,
+      });
+
+      this._writeVaultEnvelopeWithRollingBackup(envelope);
+      // Clean any legacy plaintext files if importing onto an older install
+      shredAndUnlinkFile(this.KEY_PATH);
+      shredAndUnlinkFile(this.SECRETS_PATH);
+
+      if (Buffer.isBuffer(this._dek)) {
+        this._dek.fill(0);
+      }
+      this._dek = newDek;
+      this._kdfMeta = newKdfMeta;
+      this._keySlots = keySlots;
+      this._vaultId = newVaultId;
+      this._trustedMachineId = this._currentMachineId;
+      this._diskTwoFactorEnabled = Boolean(importedVault.security?.totpEnabled);
+      this.vault = importedVault;
+      this.vaultState = 'unlocked';
+      this.vaultError = null;
+      this._failedAttempts = 0;
+      this._lockedUntilMs = 0;
+      this.touchVaultActivity();
+      this._syncLoggerRedaction();
+
+      // Restore sanitized config.json (plugin rules, disabled plugins, timed sells, caps)
+      if (isPlainObject(decrypted.config)) {
+        const sanitizedCfg = this._sanitizeConfigCandidate(deepMerge(DEFAULT_CONFIG, decrypted.config));
+        this._saveJson(this.CONFIG_PATH, sanitizedCfg);
+        this.config = sanitizedCfg;
+      }
+
+      // Restore history.json if included
+      if (isPlainObject(decrypted.history) && Array.isArray(decrypted.history.listings)) {
+        this._saveJson(this.HISTORY_PATH, decrypted.history);
+        this.history = structuredClone(decrypted.history);
+      }
+
+      // Enroll OS Quick-Unlock (Windows Hello / PIN / Linux auth) on this new computer automatically!
+      this._syncOsQuickUnlockSlot();
+
+      return {
+        vault: this.getVaultStatus(),
+        config: this.getConfig(),
+        summary: {
+          accountCount: importedVault.accounts.length,
+          sdaCount: importedVault.accounts.filter((a) => Boolean(a.sharedSecret)).length,
+          timedSellCount: (this.config.timedSells || []).length,
+          sourcePlatform: decrypted.sourcePlatform || parsedBundle.sourcePlatform || 'unknown',
+          targetPlatform: process.platform,
+        },
+      };
+    } catch (err) {
+      newDek.fill(0);
+      throw err;
+    } finally {
+      if (Buffer.isBuffer(newKek)) newKek.fill(0);
+    }
+  }
+
   // --- Config Sanitization & Updates ---
 
   _sanitizeConfigCandidate(candidate) {
@@ -1453,6 +2120,7 @@ export class ConfigStore {
     g.priceLookupDelayMs = Math.round(clampNum(g.priceLookupDelayMs, 1000, 60000, 3200));
     g.priceCacheTtlMinutes = clampNum(g.priceCacheTtlMinutes, 1, 1440, 30);
     g.vaultAutoLockMinutes = Math.round(clampNum(g.vaultAutoLockMinutes, 0, 1440, 15));
+    g.osUnlockEnabled = g.osUnlockEnabled !== false;
 
     const c = clean.confirmation;
     c.autoConfirmEnabled = Boolean(c.autoConfirmEnabled);
