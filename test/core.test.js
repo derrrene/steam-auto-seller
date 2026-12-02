@@ -72,6 +72,8 @@ import {
 import cs2Plugin from '../plugins/cs2/index.js';
 import steamItemsPlugin from '../plugins/steam-items/index.js';
 import bananaPlugin from '../plugins/banana/index.js';
+import bongoCatPlugin from '../plugins/bongo-cat/index.js';
+import { pluginManager } from '../src/plugins/pluginManager.js';
 
 test('Steam fee math: minimum $0.03 buyer pays gives $0.01 seller receives', () => {
   const res = calculateSellerPriceFromBuyer(3, 0.10);
@@ -1818,4 +1820,50 @@ test('Sell failure reporting: AutoSeller surfaces failedCount/errors and SteamCl
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Bongo Cat plugin: parses AppID 3419430 quality/itemslot/event tags, sells duplicate commons, and protects events & legendaries', async () => {
+  const loaded = await pluginManager.loadAll();
+  assert.ok(loaded.some((p) => p.id === 'bongo_cat' && p.appId === 3419430 && p.contextId === 2));
+
+  const cfg = bongoCatPlugin.defaultConfig;
+  const demoItems = bongoCatPlugin.getDemoInventory().map((r) => bongoCatPlugin.parseItem(r));
+
+  const beanie = demoItems.find((i) => i.name === 'Beanie');
+  assert.equal(beanie.rarity, 'Common');
+  assert.equal(beanie.category, 'Hat');
+  assert.equal(beanie.amount, 4);
+  const beanieMatch = bongoCatPlugin.matchesCriteria(beanie, cfg, {
+    seenUnitsBefore: 0,
+    stackAmount: 4,
+    totalCopies: 4,
+  });
+  assert.equal(beanieMatch.matched, true);
+  assert.equal(beanieMatch.sellableAmount, 3); // Keep 1, sell 3
+
+  const singleEmoji = demoItems.find((i) => i.name === 'Heart Eyes');
+  assert.equal(singleEmoji.category, 'Emoji');
+  const singleMatch = bongoCatPlugin.matchesCriteria(singleEmoji, cfg, {
+    seenUnitsBefore: 0,
+    stackAmount: 1,
+    totalCopies: 1,
+  });
+  assert.equal(singleMatch.matched, false);
+
+  const crown = demoItems.find((i) => i.name === 'Royal Crown');
+  assert.equal(crown.rarity, 'Legendary');
+  assert.equal(
+    bongoCatPlugin.matchesCriteria(crown, cfg, { seenUnitsBefore: 0, stackAmount: 2, totalCopies: 2 }).matched,
+    false
+  );
+
+  const pumpkin = demoItems.find((i) => i.name === 'Pumpkin Hat');
+  assert.equal(pumpkin.event, 'Halloween 2025');
+  const eventMatch = bongoCatPlugin.matchesCriteria(pumpkin, cfg, {
+    seenUnitsBefore: 0,
+    stackAmount: 3,
+    totalCopies: 3,
+  });
+  assert.equal(eventMatch.matched, false);
+  assert.match(eventMatch.reasons[0], /Event item/i);
 });
