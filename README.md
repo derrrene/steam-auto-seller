@@ -12,10 +12,11 @@ A local Node.js tool with a web UI for automatically listing Steam inventory ite
   - **Banana (`plugins/banana`)** — sells extra common/uncommon duplicates while keeping 1 copy of each banana and skipping rare names (`Golden`, `Diamond`, etc.).
 - **Automatic wallet currency & balance** — automatically detects your Steam Wallet currency (USD, CAD, EUR, GBP, PLN, BRL, JPY, etc.) and live balance when signed in, and displays all prices, charts, and caps across the dashboard in your account's currency.
 - **Pricing** — pulls Steam Market price history and defaults to the max price from the past 7 days (`week_max`). Also supports 7-day average, median, lowest listing, or undercutting by `0.01`. Calculates Steam's 5% + 10% fees so you see both the listing price and what you actually receive.
-- **Inventory & price charts** — browse all items across your games (both matched and protected), filter/sort by game, price, or 7-day change, batch-fetch prices with live progress, and click any item to open an interactive historical price and volume chart (`7D`, `30D`, `90D`, `1Y`, `All`).
+- **Optional rule-based Auto-Sell** — toggle **Rule Auto-Sell** ON or OFF from the top bar anytime. Turn it off if you only want to browse prices/charts, sell directly from your inventory, or run fixed-price timed sells.
+- **Inventory, direct multi-select selling & persistent price cache** — browse all items across your games (with true stack counts), check one or more items to sell directly from the Inventory tab with an "Are you sure?" quantity/price confirmation modal, and click any item for an interactive historical price and volume chart (`7D`, `30D`, `90D`, `1Y`, `All`). Fetched prices and trends are saved locally per account in `data/price-cache.json` while you own the item and automatically deleted once you sell all copies.
 - **Mobile confirmations with a price cap** — if you import your `.maFile` (`shared_secret` and `identity_secret`), market listings at or below your cap (default `$1.00`) are confirmed automatically. Anything over the cap — and all trade offers — stay in the **Confirmations** tab for manual approval (or phone approval).
 - **Multiple Steam accounts** — add and switch between multiple Steam accounts right from the sidebar or Setup tab (all encrypted locally in `data/secrets.json`), or run a Timed Sell across all saved accounts sequentially.
-- **Timed Sell schedules (auto-start & auto-shutdown)** — schedule jobs like *"sell up to 100 Bananas at 11:00 AM daily"* in the **Timed Sells** tab. Registers a Windows Task Scheduler job to wake `SteamAutoSeller.exe` early (e.g. `10:55 AM`), connect, sell at `11:00 AM`, confirm under your safety cap, and automatically shut the server back off when done.
+- **Timed Sell schedules (auto-start & auto-shutdown)** — schedule either rule-based plugin sells or **Specific Item** sells at a fixed price (e.g. *"sell 100 normal `Banana` at `$0.03` at 11:00 AM daily"*, even with Rule Auto-Sell off). Registers a Windows Task Scheduler job to wake `SteamAutoSeller.exe` early (e.g. `10:55 AM`), connect, sell at `11:00 AM`, confirm under your safety cap, and automatically shut the server back off when done.
 - **Dry-Run and Demo modes** — Dry-Run is on by default so nothing gets listed until you turn it off. Demo mode loads fake inventory items so you can test the filters without logging into Steam.
 - **Updates** — use the **Check for Updates** button in the sidebar to check GitHub manually. The app does not check for updates automatically unless a Steam interface/API error occurs (in case Steam changed an endpoint and a fix is available).
 
@@ -40,6 +41,10 @@ This downloads the repo to `C:\Users\<YourName>\Steam-Auto-Seller`, installs Nod
 1. Download the ZIP from GitHub (or run `git clone https://github.com/derrrene/steam-auto-seller.git`).
 2. Double-click `install.bat` to install dependencies, build the tray app, and create the Desktop & Start Menu icon.
 3. Double-click the **Steam Auto-Seller** icon on your Desktop anytime to launch it (or run `npm start` if you want terminal logs).
+
+### Uninstall (Windows)
+
+Remove via **Windows Settings → Installed Apps → Steam Auto-Seller**, the **Uninstall Steam Auto-Seller** Start Menu shortcut, or by double-clicking `uninstall.bat` in the install folder. The uninstaller stops the app, deletes scheduled tasks, shortcuts, registry entry, and app files, and lets you choose whether to keep your settings and encrypted accounts (backed up so reinstalling restores them automatically) or delete everything.
 
 ## Usage
 

@@ -76,6 +76,31 @@ function Install-SteamAutoSeller {
         }
     }
 
+    # 1b. Auto-restore saved settings & encrypted accounts if a prior uninstall backed them up
+    $backupDir = Join-Path $env:LOCALAPPDATA 'SteamAutoSeller-Backup'
+    if (Test-Path $backupDir) {
+        $restoreFiles = @('config.json', 'secrets.json', '.key', 'history.json')
+        $dataTarget = Join-Path $targetDir 'data'
+        $restoredCount = 0
+        foreach ($fname in $restoreFiles) {
+            $bFile = Join-Path $backupDir $fname
+            if (Test-Path $bFile) {
+                if (-not (Test-Path $dataTarget)) {
+                    New-Item -ItemType Directory -Path $dataTarget -Force | Out-Null
+                }
+                $destFile = Join-Path $dataTarget $fname
+                if (-not (Test-Path $destFile)) {
+                    Copy-Item -LiteralPath $bFile -Destination $destFile -Force
+                    $restoredCount += 1
+                }
+            }
+        }
+        if ($restoredCount -gt 0) {
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "Restored $restoredCount saved settings/account file(s) from previous uninstall backup." -ForegroundColor Green
+        }
+    }
+
     # 2. Check for Node.js LTS
     Write-Step "Checking for Node.js..."
     Refresh-SessionPath
@@ -181,8 +206,53 @@ function Install-SteamAutoSeller {
                 $shortcut.Save()
                 Write-Host "Created icon shortcut: $scPath" -ForegroundColor Green
             }
+
+            # Start Menu Uninstall shortcut
+            $uninstallPs1 = Join-Path $targetDir 'uninstall.ps1'
+            if (Test-Path $uninstallPs1) {
+                $unScPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'Uninstall Steam Auto-Seller.lnk'
+                $unSc = $shell.CreateShortcut($unScPath)
+                $unSc.TargetPath = 'powershell.exe'
+                $unSc.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uninstallPs1`""
+                $unSc.WorkingDirectory = $env:TEMP
+                $unSc.Description = 'Uninstall Steam Auto-Seller'
+                $unSc.IconLocation = 'shell32.dll,31'
+                $unSc.Save()
+                Write-Host "Created uninstall shortcut: $unScPath" -ForegroundColor Green
+            }
         } catch {
             Write-Host "Skipped app shortcut: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+
+    # 6. Register in Windows Installed Apps (Current User - no admin needed)
+    $uninstallScript = Join-Path $targetDir 'uninstall.ps1'
+    if (Test-Path $uninstallScript) {
+        try {
+            $appVer = '1.0.0'
+            $pkgFile = Join-Path $targetDir 'package.json'
+            if (Test-Path $pkgFile) {
+                $pkgJson = Get-Content -LiteralPath $pkgFile -Raw | ConvertFrom-Json
+                if ($pkgJson.version) { $appVer = [string]$pkgJson.version }
+            }
+            $regPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SteamAutoSeller'
+            if (-not (Test-Path $regPath)) {
+                New-Item -Path $regPath -Force | Out-Null
+            }
+            $iconRef = if ($builtExe -and (Test-Path $exePath)) { "$exePath,0" } elseif (Test-Path $iconFile) { "$iconFile,0" } else { '' }
+            Set-ItemProperty -Path $regPath -Name 'DisplayName' -Value 'Steam Auto-Seller'
+            Set-ItemProperty -Path $regPath -Name 'DisplayVersion' -Value $appVer
+            Set-ItemProperty -Path $regPath -Name 'Publisher' -Value 'Steam Auto-Seller'
+            Set-ItemProperty -Path $regPath -Name 'InstallLocation' -Value $targetDir
+            if ($iconRef) {
+                Set-ItemProperty -Path $regPath -Name 'DisplayIcon' -Value $iconRef
+            }
+            Set-ItemProperty -Path $regPath -Name 'UninstallString' -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uninstallScript`""
+            Set-ItemProperty -Path $regPath -Name 'NoModify' -Type DWord -Value 1
+            Set-ItemProperty -Path $regPath -Name 'NoRepair' -Type DWord -Value 1
+            Write-Host "Registered in Windows Installed Apps (Add or Remove Programs)." -ForegroundColor Green
+        } catch {
+            Write-Host "Skipped Installed Apps registration: $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
 

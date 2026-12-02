@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -20,7 +23,9 @@ import {
   computeTargetListingPrice,
   parseRawHistoryPoints,
   parseSteamHistoryDate,
+  PricingEngine,
 } from '../src/services/pricingEngine.js';
+import { AutoSellerService } from '../src/services/autoSeller.js';
 import { extractPriceFromConfirmation } from '../src/services/confirmationManager.js';
 import { encryptSecretsPayload, decryptSecretsPayload, normalizeTimedSellJob } from '../src/services/configStore.js';
 import {
@@ -331,4 +336,174 @@ test('Timed sell warmup math and Windows Task Scheduler arguments', () => {
   // Tuesday = weekday, Sunday = weekend
   assert.equal(matchesJobDay('weekdays', new Date(2026, 11, 1, 11, 0)), true);
   assert.equal(matchesJobDay('weekends', new Date(2026, 11, 1, 11, 0)), false);
+
+  const specificJob = normalizeTimedSellJob({
+    name: '100 Normal Bananas at 0.03',
+    mode: 'specific_item',
+    pluginId: 'banana',
+    targetItemName: 'Banana',
+    pricingMode: 'fixed',
+    fixedPriceUsd: 0.03,
+    keepAtLeast: 0,
+    maxItems: 100,
+    sellTime: '11:00',
+  });
+  assert.equal(specificJob.mode, 'specific_item');
+  assert.equal(specificJob.targetItemName, 'Banana');
+  assert.equal(specificJob.pricingMode, 'fixed');
+  assert.equal(specificJob.fixedPriceUsd, 0.03);
+  assert.equal(specificJob.keepAtLeast, 0);
+});
+
+test('PricingEngine persists per-account prices & trends to disk and deletes sold-out items', async () => {
+  const tmpFile = path.join(os.tmpdir(), `sas-price-cache-test-${Date.now()}.json`);
+  try {
+    let activeAcc = 'acc-a';
+    const fakeConfigStore = {
+      getConfig: () => ({
+        general: { demoMode: false, currency: 1, priceCacheTtlMinutes: 30, priceLookupDelayMs: 1 },
+        pricing: { lookbackDays: 7 },
+      }),
+      getActiveAccountId: () => activeAcc,
+    };
+    const fakeSteam = {
+      get activeAccountId() {
+        return activeAcc;
+      },
+      isLoggedIn: () => true,
+      fetchPriceHistory: async (_appId, name) => ({
+        success: true,
+        prices: [
+          ['Nov 28 2026 01: +0', name === 'Banana' ? 0.03 : 0.12, '50'],
+          ['Nov 30 2026 01: +0', name === 'Banana' ? 0.04 : 0.15, '60'],
+        ],
+      }),
+      fetchPriceOverview: async (_appId, name) => ({
+        success: true,
+        lowest_price: name === 'Banana' ? '$0.03' : '$0.14',
+        median_price: name === 'Banana' ? '$0.03' : '$0.13',
+        volume: '1,200',
+      }),
+    };
+
+    const pe1 = new PricingEngine(fakeSteam, fakeConfigStore, { cacheFilePath: tmpFile });
+    await pe1.getMarketData(2923300, 'Banana');
+    await pe1.getMarketData(2923300, 'SoldOutNana');
+    activeAcc = 'acc-b';
+    await pe1.getMarketData(2923300, 'AltOnlyNana');
+    pe1.flushToDisk();
+
+    // Reload from disk in a fresh instance (simulating app restart)
+    activeAcc = 'acc-a';
+    const pe2 = new PricingEngine(fakeSteam, fakeConfigStore, { cacheFilePath: tmpFile });
+    const restoredBanana = pe2.getCachedSummary(2923300, 'Banana');
+    assert.ok(restoredBanana);
+    assert.equal(restoredBanana.overview.lowestPrice, 0.03);
+    assert.equal(restoredBanana.hasFullHistory, true);
+    assert.ok(pe2.getCachedSummary(2923300, 'SoldOutNana'));
+
+    // Prune acc-a after selling out SoldOutNana (only Banana remains owned)
+    const pruned = pe2.pruneUnownedItems({
+      accountKey: 'acc-a',
+      loadedAppIds: [2923300],
+      ownedKeys: new Set(['2923300:Banana']),
+    });
+    assert.equal(pruned.removedCount, 1);
+    assert.equal(pe2.getCachedSummary(2923300, 'SoldOutNana'), null);
+    assert.ok(pe2.getCachedSummary(2923300, 'Banana'));
+
+    // Account B's saved cache must remain untouched!
+    activeAcc = 'acc-b';
+    assert.ok(pe2.getCachedSummary(2923300, 'AltOnlyNana'));
+
+    // Verify disk file reflects the deletion after reload
+    const pe3 = new PricingEngine(fakeSteam, fakeConfigStore, { cacheFilePath: tmpFile });
+    activeAcc = 'acc-a';
+    assert.equal(pe3.getCachedSummary(2923300, 'SoldOutNana'), null);
+    assert.ok(pe3.getCachedSummary(2923300, 'Banana'));
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+});
+
+test('AutoSeller supports specific-item fixed-price sells (even with Auto-Sell OFF) and multi-stack direct inventory sell', async () => {
+  const recorded = [];
+  const fakeConfigStore = {
+    getConfig: () => ({
+      general: {
+        dryRun: true,
+        demoMode: false,
+        autoSellEnabled: false,
+        currency: 1,
+        maxListingsPerRun: 25,
+        listingDelayMs: 500,
+      },
+      confirmation: { autoConfirmEnabled: true, autoConfirmMaxUsd: 1.0 },
+      pricing: { defaultStrategy: 'week_max', lookbackDays: 7, undercutCents: 1, minBuyerPriceUsd: 0.03 },
+      plugins: { banana: { ...bananaPlugin.defaultConfig, enabled: false } },
+    }),
+    recordListing: (entry) => {
+      recorded.push(entry);
+      return entry;
+    },
+  };
+  const fakeSteam = {
+    isLoggedIn: () => true,
+    getInventory: async () => [
+      { assetid: 's1', name: 'Banana', market_hash_name: 'Banana', amount: '100', marketable: 1 },
+      { assetid: 's2', name: 'Banana', market_hash_name: 'Banana', amount: '50', marketable: 1 },
+      { assetid: 's3', name: 'Golden Banana', market_hash_name: 'Golden Banana', amount: '1', marketable: 1 },
+    ],
+  };
+  const fakePluginManager = {
+    get: (id) => (id === 'banana' ? bananaPlugin : null),
+    getAll: () => [bananaPlugin],
+  };
+  const fakePricing = {
+    getCachedSummary: () => null,
+    pruneUnownedItems: () => ({ removedCount: 0, removedNames: [] }),
+    deleteItem: () => false,
+  };
+  const fakeConf = { registerExpectedListing: () => {} };
+
+  const seller = new AutoSellerService({
+    steamClient: fakeSteam,
+    pricingEngine: fakePricing,
+    confirmationManager: fakeConf,
+    pluginManager: fakePluginManager,
+    configStore: fakeConfigStore,
+  });
+
+  // 1. Specific-item timed sell prep works even with autoSellEnabled=false & plugin disabled
+  const prepared = await seller.prepareSpecificItemListings({
+    pluginId: 'banana',
+    targetItemName: 'Banana',
+    pricingMode: 'fixed',
+    fixedPriceUsd: 0.03,
+    keepAtLeast: 0,
+  });
+  assert.equal(prepared.length, 2);
+  assert.equal(prepared[0].sellableAmount, 100);
+  assert.equal(prepared[1].sellableAmount, 50);
+  assert.equal(prepared[0].pricing.buyerPaysUsd, 0.03);
+  assert.equal(prepared[0].pricing.sellerReceivesUsd, 0.01);
+
+  // 2. Direct sell from inventory splits 120 units cleanly across stacks (100 + 20)
+  await seller.loadFullInventory(['banana']);
+  const directRes = await seller.sellFromInventory([
+    {
+      pluginId: 'banana',
+      appId: 2923300,
+      marketHashName: 'Banana',
+      quantity: 120,
+      pricingMode: 'fixed',
+      fixedPriceUsd: 0.03,
+    },
+  ]);
+  assert.equal(directRes.processedCount, 120);
+  assert.equal(directRes.listingsSubmitted, 2);
+  assert.equal(recorded[0].amount, 100);
+  assert.equal(recorded[1].amount, 20);
+  assert.equal(recorded[0].buyerPaysUsd, 3.0);
+  assert.equal(recorded[0].sellerReceivesUsd, 1.0);
 });

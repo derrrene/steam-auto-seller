@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { computeTargetListingPrice } from './pricingEngine.js';
 import { formatCurrencyAmount, getCurrencyInfo } from '../utils/currencies.js';
+import { calculateSellerPriceFromBuyer, usdToCents } from '../utils/steamFees.js';
 import { logger } from './logger.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -34,6 +35,7 @@ export class AutoSellerService extends EventEmitter {
       isFetchingPrices: this.isFetchingPrices,
       dryRun: config.general.dryRun,
       demoMode: config.general.demoMode,
+      autoSellEnabled: config.general.autoSellEnabled !== false,
       autoScheduleEnabled: config.general.autoScheduleEnabled,
       scheduleIntervalMinutes: config.general.scheduleIntervalMinutes,
       nextScheduledRunAt: this.nextScheduledRunAt,
@@ -43,17 +45,19 @@ export class AutoSellerService extends EventEmitter {
   }
 
   syncSchedule() {
-    const { autoScheduleEnabled, scheduleIntervalMinutes } = this.configStore.getConfig().general;
+    const { autoSellEnabled, autoScheduleEnabled, scheduleIntervalMinutes } =
+      this.configStore.getConfig().general;
     if (this.scheduleTimer) {
       clearInterval(this.scheduleTimer);
       this.scheduleTimer = null;
       this.nextScheduledRunAt = null;
     }
 
-    if (autoScheduleEnabled) {
+    if (autoSellEnabled !== false && autoScheduleEnabled) {
       const intervalMs = Math.max(5, Number(scheduleIntervalMinutes || 30)) * 60 * 1000;
       this.nextScheduledRunAt = new Date(Date.now() + intervalMs).toISOString();
       this.scheduleTimer = setInterval(async () => {
+        if (this.configStore.getConfig().general.autoSellEnabled === false) return;
         this.nextScheduledRunAt = new Date(Date.now() + intervalMs).toISOString();
         try {
           logger.info('scheduler', 'Running scheduled inventory scan & auto-sell...');
@@ -69,7 +73,10 @@ export class AutoSellerService extends EventEmitter {
       }, intervalMs);
       logger.info('scheduler', `Auto-schedule enabled: runs every ${scheduleIntervalMinutes} minutes.`);
     } else {
-      logger.info('scheduler', 'Auto-schedule disabled.');
+      logger.info(
+        'scheduler',
+        autoSellEnabled === false ? 'Auto-schedule paused (Rule Auto-Sell is OFF).' : 'Auto-schedule disabled.'
+      );
     }
     this.emit('status', this.getStatus());
   }
@@ -133,6 +140,7 @@ export class AutoSellerService extends EventEmitter {
 
     const items = [];
     const errors = [];
+    const loadedAppIds = [];
 
     logger.info(
       'scanner',
@@ -151,6 +159,7 @@ export class AutoSellerService extends EventEmitter {
         } else {
           rawItems = await this.steamClient.getInventory(plugin.appId, plugin.contextId);
         }
+        loadedAppIds.push(plugin.appId);
       } catch (err) {
         errors.push(`${plugin.name}: ${err.message}`);
         logger.error('scanner', `Failed to load inventory for ${plugin.name}: ${err.message}`);
@@ -235,6 +244,15 @@ export class AutoSellerService extends EventEmitter {
     }
 
     const uniqueKeys = new Set(items.map((i) => `${i.appId}:${i.marketHashName}`));
+
+    // Delete saved price & trend history for items this account no longer owns in cleanly loaded games
+    if (!config.general.demoMode && loadedAppIds.length > 0) {
+      this.pricingEngine.pruneUnownedItems({
+        loadedAppIds,
+        ownedKeys: uniqueKeys,
+      });
+    }
+
     const pricedUnique = new Set(
       items.filter((i) => i.pricing || i.marketSummary).map((i) => `${i.appId}:${i.marketHashName}`)
     );
@@ -838,6 +856,13 @@ export class AutoSellerService extends EventEmitter {
         await this.confirmationManager.checkAndProcess().catch(() => {});
       }
 
+      if (!dryRun && !demoMode) {
+        const succeeded = results.filter((r) => r.status === 'listed' || r.status === 'pending_confirmation');
+        if (succeeded.length > 0) {
+          this._applyLiveSalesToInventory(succeeded);
+        }
+      }
+
       return {
         dryRun,
         demoMode,
@@ -850,5 +875,306 @@ export class AutoSellerService extends EventEmitter {
       this.stopRequested = false;
       this.emit('status', this.getStatus());
     }
+  }
+
+  /**
+   * Update local cached inventory quantities after LIVE listings succeed,
+   * and immediately delete saved price/trend history for any item now at 0 owned.
+   */
+  _applyLiveSalesToInventory(soldRecords) {
+    if (!this.lastFullInventory || !Array.isArray(this.lastFullInventory.items)) return;
+
+    const soldByAsset = new Map();
+    const touchedItems = new Map();
+    for (const rec of soldRecords) {
+      const aid = String(rec.assetId || '');
+      const qty = Math.max(1, Number(rec.amount || 1));
+      if (aid) {
+        soldByAsset.set(aid, (soldByAsset.get(aid) || 0) + qty);
+      }
+    }
+
+    const nextItems = [];
+    for (const item of this.lastFullInventory.items) {
+      const soldQty = soldByAsset.get(String(item.assetId)) || 0;
+      if (soldQty > 0) {
+        const key = `${item.appId}:${item.marketHashName}`;
+        touchedItems.set(key, { appId: item.appId, marketHashName: item.marketHashName });
+        const remaining = Math.max(0, Number(item.amount || 1) - soldQty);
+        if (remaining > 0) {
+          nextItems.push({
+            ...item,
+            amount: remaining,
+            sellableAmount: Math.min(remaining, Number(item.sellableAmount || 0)),
+          });
+        }
+      } else {
+        nextItems.push(item);
+      }
+    }
+
+    // Prune saved price & trend history for any sold item that now has 0 copies left
+    for (const [key, meta] of touchedItems.entries()) {
+      const stillOwned = nextItems.some((i) => `${i.appId}:${i.marketHashName}` === key && (i.amount || 1) > 0);
+      if (!stillOwned) {
+        if (this.pricingEngine.deleteItem(meta.appId, meta.marketHashName)) {
+          logger.info(
+            'pricing',
+            `Sold all "${meta.marketHashName}" — deleted its saved price & trend history.`
+          );
+        }
+      }
+    }
+
+    const uniqueKeys = new Set(nextItems.map((i) => `${i.appId}:${i.marketHashName}`));
+    const pricedUnique = new Set(
+      nextItems.filter((i) => i.pricing || i.marketSummary).map((i) => `${i.appId}:${i.marketHashName}`)
+    );
+    this.lastFullInventory = {
+      ...this.lastFullInventory,
+      items: nextItems,
+      summary: {
+        totalItems: nextItems.reduce((sum, i) => sum + (i.amount || 1), 0),
+        totalSlots: nextItems.length,
+        uniqueItems: uniqueKeys.size,
+        marketableCount: nextItems.filter((i) => i.marketable).reduce((sum, i) => sum + (i.amount || 1), 0),
+        pricedUniqueCount: pricedUnique.size,
+        matchedRuleCount: nextItems.reduce((sum, i) => sum + (i.sellableAmount || 0), 0),
+      },
+    };
+    this.emit('inventoryUpdated', this.lastFullInventory);
+  }
+
+  /**
+   * Build confirmation plan metadata for a buyer price.
+   */
+  _buildConfirmationPlan(buyerPaysUsd) {
+    const config = this.configStore.getConfig();
+    const curInfo = getCurrencyInfo(config.general.currency || 1);
+    const autoConfirmEnabled = Boolean(config.confirmation.autoConfirmEnabled);
+    const confirmCap = Number(config.confirmation.autoConfirmMaxUsd || 1.0);
+    const willAutoConfirm = autoConfirmEnabled && buyerPaysUsd <= confirmCap;
+    return willAutoConfirm
+      ? {
+          mode: 'auto_confirm',
+          label: `Auto-Confirm (<= ${formatCurrencyAmount(confirmCap, curInfo)})`,
+        }
+      : {
+          mode: 'hold_for_review',
+          label: autoConfirmEnabled
+            ? `Hold for Review (> ${formatCurrencyAmount(confirmCap, curInfo)} cap)`
+            : 'Manual Confirm (Auto-confirm OFF)',
+        };
+  }
+
+  /**
+   * Prepare listings for a Specific-Item Timed Sell (works even when rule-based Auto-Sell is OFF).
+   */
+  async prepareSpecificItemListings({
+    pluginId = 'banana',
+    targetItemName = '',
+    pricingMode = 'fixed',
+    fixedPriceUsd = 0.03,
+    keepAtLeast = 0,
+  } = {}) {
+    const cleanName = String(targetItemName || '').trim();
+    if (!cleanName) {
+      throw new Error('Target item name is required for Specific Item mode.');
+    }
+    const config = this.configStore.getConfig();
+    if (!config.general.demoMode && !this.steamClient.isLoggedIn()) {
+      throw new Error('Not logged into Steam. Connect your account or turn on Demo Inventory.');
+    }
+
+    const allPlugins = this.pluginManager.getAll();
+    const targetPlugins =
+      pluginId && pluginId !== 'all'
+        ? allPlugins.filter((p) => p.id === pluginId)
+        : allPlugins;
+
+    if (targetPlugins.length === 0) {
+      throw new Error(`Game plugin "${pluginId}" not found.`);
+    }
+
+    const curInfo = getCurrencyInfo(config.general.currency || 1);
+    const wantedLower = cleanName.toLowerCase();
+    const prepared = [];
+
+    for (const plugin of targetPlugins) {
+      let rawItems = [];
+      if (config.general.demoMode) {
+        rawItems = typeof plugin.getDemoInventory === 'function' ? plugin.getDemoInventory() : [];
+      } else {
+        rawItems = await this.steamClient.getInventory(plugin.appId, plugin.contextId);
+      }
+
+      const parsed = rawItems
+        .map((r) => plugin.parseItem(r))
+        .filter((i) => i.marketable && i.marketHashName.toLowerCase() === wantedLower);
+
+      if (parsed.length === 0) continue;
+
+      const totalOwned = parsed.reduce((sum, i) => sum + Math.max(1, Number(i.amount || 1)), 0);
+      const keep = Math.max(0, Math.round(Number(keepAtLeast || 0)));
+      if (totalOwned <= keep) continue;
+
+      const feeRate = plugin.publisherFeeRate ?? 0.10;
+      let pricing = null;
+
+      if (pricingMode === 'fixed') {
+        const clamped = Math.max(0.03, Number(fixedPriceUsd || 0.03));
+        const breakdown = calculateSellerPriceFromBuyer(usdToCents(clamped), feeRate);
+        pricing = {
+          strategy: 'fixed',
+          basisLabel: `Fixed ${formatCurrencyAmount(breakdown.buyerPaysUsd, curInfo)}`,
+          ...breakdown,
+        };
+      } else {
+        const pluginConfig = config.plugins[plugin.id] || plugin.defaultConfig || {};
+        const strategy = pluginConfig.pricingStrategy || config.pricing.defaultStrategy || 'week_max';
+        const lookbackDays = pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7;
+        const marketData = await this.pricingEngine.getMarketData(plugin.appId, parsed[0].marketHashName, {
+          needHistory: strategy.startsWith('week_'),
+          needOverview: true,
+          demoPriceHint: parsed[0].demoPriceHint || null,
+          lookbackDays,
+        });
+        pricing = computeTargetListingPrice(
+          marketData,
+          {
+            strategy,
+            lookbackDays,
+            trimOutliers: pluginConfig.trimOutliers ?? config.pricing.trimOutliers ?? false,
+            undercutCents: config.pricing.undercutCents ?? 1,
+            minBuyerPriceUsd: pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? 0.03,
+          },
+          feeRate
+        );
+      }
+
+      if (!pricing) continue;
+
+      let unitsSeen = 0;
+      for (const item of parsed) {
+        const amt = Math.max(1, Number(item.amount || 1));
+        const keepInStack = Math.max(0, keep - unitsSeen);
+        unitsSeen += amt;
+        const sellableAmount = Math.max(0, amt - keepInStack);
+        if (sellableAmount <= 0) continue;
+
+        prepared.push({
+          ...item,
+          amount: amt,
+          sellableAmount,
+          pluginId: plugin.id,
+          gameName: plugin.name,
+          gameShortName: plugin.shortName || plugin.name,
+          gameIcon: plugin.icon || 'APP',
+          pricing,
+          confirmationPlan: this._buildConfirmationPlan(pricing.buyerPaysUsd),
+        });
+      }
+    }
+
+    return prepared;
+  }
+
+  /**
+   * Directly sell 1 or more selected items from the Inventory & Charts tab
+   * with per-item quantity and fixed / 7d-max / lowest pricing.
+   */
+  async sellFromInventory(requests = []) {
+    if (!Array.isArray(requests) || requests.length === 0) {
+      throw new Error('Select at least one item to sell.');
+    }
+
+    const config = this.configStore.getConfig();
+    if (!config.general.dryRun && !config.general.demoMode && !this.steamClient.isLoggedIn()) {
+      throw new Error('Connect to Steam (or turn on Dry-Run / Demo Mode) before selling.');
+    }
+
+    if (!this.lastFullInventory || !Array.isArray(this.lastFullInventory.items) || this.lastFullInventory.items.length === 0) {
+      await this.loadFullInventory();
+    }
+
+    const invItems = this.lastFullInventory?.items || [];
+    const curInfo = getCurrencyInfo(config.general.currency || 1);
+    const prepared = [];
+    let totalRequestedUnits = 0;
+
+    for (const req of requests) {
+      const appId = Number(req.appId);
+      const marketHashName = String(req.marketHashName || '').trim();
+      const desiredQty = Math.max(1, Math.round(Number(req.quantity || 1)));
+      if (!appId || !marketHashName) continue;
+
+      const matchingStacks = invItems.filter(
+        (i) => i.marketable && Number(i.appId) === appId && i.marketHashName === marketHashName
+      );
+      if (matchingStacks.length === 0) {
+        throw new Error(`"${marketHashName}" is not marketable or no longer in your loaded inventory.`);
+      }
+
+      const first = matchingStacks[0];
+      const plugin = this.pluginManager.get(first.pluginId);
+      const feeRate = plugin?.publisherFeeRate ?? first.publisherFeeRate ?? 0.10;
+      const pricingMode = String(req.pricingMode || 'fixed');
+      let pricing = null;
+
+      if (pricingMode === 'fixed') {
+        const buyerPrice = Math.max(0.03, Number(req.fixedPriceUsd || 0.03));
+        const breakdown = calculateSellerPriceFromBuyer(usdToCents(buyerPrice), feeRate);
+        pricing = {
+          strategy: 'fixed',
+          basisLabel: `Fixed ${formatCurrencyAmount(breakdown.buyerPaysUsd, curInfo)}`,
+          ...breakdown,
+        };
+      } else {
+        const strategy = pricingMode === 'lowest_match' ? 'lowest_match' : 'week_max';
+        const lookbackDays = config.pricing.lookbackDays ?? 7;
+        const marketData = await this.pricingEngine.getMarketData(appId, marketHashName, {
+          needHistory: strategy.startsWith('week_'),
+          needOverview: true,
+          demoPriceHint: first.demoPriceHint || null,
+          lookbackDays,
+        });
+        pricing = computeTargetListingPrice(
+          marketData,
+          {
+            strategy,
+            lookbackDays,
+            trimOutliers: false,
+            undercutCents: config.pricing.undercutCents ?? 1,
+            minBuyerPriceUsd: 0.03,
+          },
+          feeRate
+        );
+        if (!pricing) {
+          throw new Error(`Could not fetch Steam price for "${marketHashName}". Pick a fixed price instead.`);
+        }
+      }
+
+      let remainingForReq = desiredQty;
+      for (const stack of matchingStacks) {
+        if (remainingForReq <= 0) break;
+        const avail = Math.max(1, Number(stack.amount || 1));
+        const take = Math.min(avail, remainingForReq);
+        prepared.push({
+          ...stack,
+          amount: avail,
+          sellableAmount: take,
+          pricing,
+          confirmationPlan: this._buildConfirmationPlan(pricing.buyerPaysUsd),
+        });
+        remainingForReq -= take;
+        totalRequestedUnits += take;
+      }
+    }
+
+    if (prepared.length === 0) {
+      throw new Error('No sellable stacks matched your selection.');
+    }
+
+    return this.sellItems(prepared, { maxItemsOverride: totalRequestedUnits });
   }
 }

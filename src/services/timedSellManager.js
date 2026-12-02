@@ -371,18 +371,46 @@ export class TimedSellManager extends EventEmitter {
           }
 
           this.activeRun.phase = 'scanning';
-          this.activeRun.progressText = `Scanning ${job.pluginId === 'all' ? 'all enabled games' : job.pluginId} for ${acc.label}...`;
-          this._emitState();
+          let toSell = [];
 
-          const scan = await this.autoSeller.scanInventory(pluginIds);
-          if (scan.matched.length === 0) {
-            accountSummaries.push(`${acc.label}: 0 matched`);
-            continue;
+          if (job.mode === 'specific_item') {
+            this.activeRun.progressText = `Finding "${job.targetItemName}" for ${acc.label}...`;
+            this._emitState();
+            toSell = await this.autoSeller.prepareSpecificItemListings({
+              pluginId: job.pluginId,
+              targetItemName: job.targetItemName,
+              pricingMode: job.pricingMode,
+              fixedPriceUsd: job.fixedPriceUsd,
+              keepAtLeast: job.keepAtLeast,
+            });
+            if (toSell.length === 0) {
+              accountSummaries.push(`${acc.label}: 0 "${job.targetItemName}" available`);
+              continue;
+            }
+          } else {
+            this.activeRun.progressText = `Scanning ${
+              job.pluginId === 'all' ? 'all enabled games' : job.pluginId
+            } for ${acc.label}...`;
+            this._emitState();
+
+            const scan = await this.autoSeller.scanInventory(pluginIds);
+            if (scan.matched.length === 0) {
+              accountSummaries.push(`${acc.label}: 0 matched`);
+              continue;
+            }
+            toSell = scan.matched;
           }
 
-          const toSell = scan.matched.slice(0, remainingQuota);
+          const totalAvailableUnits = toSell.reduce(
+            (sum, s) => sum + Math.max(1, Number(s.sellableAmount ?? s.amount ?? 1)),
+            0
+          );
+          const plannedUnits = Math.min(remainingQuota, totalAvailableUnits);
+
           this.activeRun.phase = 'selling';
-          this.activeRun.progressText = `Selling up to ${remainingQuota.toLocaleString()} item(s) on ${acc.label}...`;
+          this.activeRun.progressText = `Selling up to ${plannedUnits.toLocaleString()} ${
+            job.mode === 'specific_item' ? `"${job.targetItemName}"` : 'item(s)'
+          } on ${acc.label}...`;
           this._emitState();
 
           const sellResult = await this.autoSeller.sellItems(toSell, {
@@ -391,6 +419,18 @@ export class TimedSellManager extends EventEmitter {
           totalProcessed += sellResult.processedCount;
           remainingQuota = Math.max(0, remainingQuota - sellResult.processedCount);
           accountSummaries.push(`${acc.label}: ${sellResult.processedCount} processed`);
+
+          // If a specific-item live sell sold every copy (keepAtLeast === 0), prune its saved price cache
+          if (
+            job.mode === 'specific_item' &&
+            !config.general.dryRun &&
+            !isDemo &&
+            Number(job.keepAtLeast || 0) === 0 &&
+            sellResult.processedCount >= totalAvailableUnits &&
+            toSell[0]
+          ) {
+            this.autoSeller.pricingEngine.deleteItem(toSell[0].appId, toSell[0].marketHashName, acc.id);
+          }
 
           // Allow mobile confirmations to settle and run confirmation pass
           if (!config.general.dryRun && !isDemo && acc.identitySecret && sellResult.processedCount > 0) {

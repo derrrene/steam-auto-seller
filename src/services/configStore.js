@@ -17,6 +17,7 @@ export const DEFAULT_CONFIG = {
   general: {
     dryRun: true,
     demoMode: false,
+    autoSellEnabled: true,
     currency: 1,
     currencySymbol: '$',
     currencyCode: 'USD',
@@ -154,13 +155,30 @@ export function normalizeTimedSellJob(raw = {}) {
     ? 'never'
     : 'auto_started_only';
 
+  const targetItemName = String(raw.targetItemName || '').trim().slice(0, 120);
+  const mode =
+    raw.mode === 'specific_item' || (raw.mode !== 'plugin_rules' && targetItemName.length > 0)
+      ? 'specific_item'
+      : 'plugin_rules';
+  const pricingMode =
+    raw.pricingMode === 'fixed' || (mode === 'specific_item' && raw.pricingMode !== 'auto')
+      ? 'fixed'
+      : 'auto';
+  const fixedPriceUsd = Number(clampNum(raw.fixedPriceUsd, 0.03, 10000, 0.03).toFixed(2));
+  const keepAtLeast = Math.round(clampNum(raw.keepAtLeast, 0, 1000000, 0));
+
   return {
     id,
     name: String(raw.name || 'Timed Sell Job').trim().slice(0, 80) || 'Timed Sell Job',
     enabled: raw.enabled !== false,
+    mode, // 'plugin_rules' | 'specific_item'
     accountId: String(raw.accountId || 'active'), // 'active' | 'all' | specific acc-id
     pluginId: String(raw.pluginId || 'banana'), // 'all' | 'banana' | 'cs2' | 'steam-items' | ...
-    maxItems: Math.round(clampNum(raw.maxItems, 1, 1000, 100)),
+    targetItemName,
+    pricingMode, // 'auto' | 'fixed'
+    fixedPriceUsd,
+    keepAtLeast,
+    maxItems: Math.round(clampNum(raw.maxItems, 1, 100000, 100)),
     sellTime,
     warmupMinutes: Math.round(clampNum(raw.warmupMinutes, 0, 60, 5)),
     frequency,
@@ -322,6 +340,7 @@ class ConfigStore {
     g.currencySuffix = info.suffix;
     g.dryRun = Boolean(g.dryRun);
     g.demoMode = Boolean(g.demoMode);
+    g.autoSellEnabled = g.autoSellEnabled !== false;
     g.autoScheduleEnabled = Boolean(g.autoScheduleEnabled);
     g.scheduleIntervalMinutes = clampNum(g.scheduleIntervalMinutes, 5, 1440, 30);
     g.maxListingsPerRun = Math.round(clampNum(g.maxListingsPerRun, 1, 1000, 25));

@@ -92,6 +92,11 @@
             <span class="chip-label" id="dryRunLabel">DRY-RUN MODE (Preview Only)</span>
           </label>
 
+          <label class="toggle-chip autosell-chip" id="autoSellChip" title="Optional: turn OFF rule-based Auto-Sell if you only want Inventory, Direct Sell, and Fixed-Price Timed Sells">
+            <input type="checkbox" id="toggleAutoSell" checked />
+            <span class="chip-label" id="autoSellLabel">Rule Auto-Sell: ON</span>
+          </label>
+
           <label class="toggle-chip demo-chip" id="demoModeChip" title="Use sample CS2, Steam, and Banana inventories to test rules without logging in">
             <input type="checkbox" id="toggleDemoMode" />
             <span class="chip-label">Demo Inventory</span>
@@ -144,6 +149,19 @@
 
       <!-- TAB 1: OVERVIEW & SCANNER -->
       <section class="tab-panel active" id="tab-overview">
+        <div id="autoSellOffBanner" class="card hidden" style="border-color: var(--amber)">
+          <div class="card-header" style="margin-bottom:0">
+            <div>
+              <h2>Rule-Based Auto-Sell Is Turned Off</h2>
+              <p class="muted">
+                You are using manual/direct mode. <strong>Inventory &amp; Charts</strong> (direct sell) and <strong>Timed Sells</strong> (specific item at a fixed price) continue to work without plugin auto-sell rules.
+              </p>
+            </div>
+            <button class="btn primary btn-sm" id="btnEnableAutoSellFromOverview">Turn Rule Auto-Sell On</button>
+          </div>
+        </div>
+
+        <div id="overviewAutoSellBody">
         <div class="stats-grid">
           <div class="stat-card">
             <div class="stat-label">Matched Ready to Sell</div>
@@ -251,6 +269,7 @@
             </div>
           </details>
         </div>
+        </div>
 
         <!-- Live Activity Console -->
         <div class="card">
@@ -299,6 +318,7 @@
               <button class="btn primary" id="btnLoadInventory">Load Inventory</button>
               <button class="btn secondary" id="btnFetchAllPrices" disabled>Fetch Prices for Filtered</button>
               <button class="btn danger hidden" id="btnStopFetchPrices">Stop Fetching</button>
+              <button class="btn success" id="btnInvSellSelected" disabled>Sell Selected (0)</button>
             </div>
           </div>
 
@@ -335,18 +355,19 @@
             <table class="data-table">
               <thead>
                 <tr>
+                  <th style="width: 34px"><input type="checkbox" id="chkInvSelectAll" title="Select all marketable items shown" /></th>
                   <th>Item</th>
                   <th>Rule Status</th>
                   <th>Current / Lowest</th>
                   <th>7d Max</th>
                   <th>7d Change</th>
                   <th>7d Trend</th>
-                  <th style="width: 110px">History</th>
+                  <th style="width: 175px">Actions</th>
                 </tr>
               </thead>
               <tbody id="inventoryTableBody">
                 <tr>
-                  <td colspan="7" class="empty-cell">
+                  <td colspan="8" class="empty-cell">
                     Click <strong>Load Inventory</strong> to browse all your items. (Turn on <strong>Demo Inventory</strong> at the top to test right away.)
                   </td>
                 </tr>
@@ -358,6 +379,17 @@
 
       <!-- TAB 3: GAME PLUGINS -->
       <section class="tab-panel" id="tab-plugins">
+        <div id="pluginsAutoSellOffBanner" class="card hidden" style="border-color: var(--amber)">
+          <div class="card-header" style="margin-bottom:0">
+            <div>
+              <h2>Rule-Based Auto-Sell Is Turned Off</h2>
+              <p class="muted">
+                Game plugin rules are paused while <strong>Rule Auto-Sell</strong> is OFF. You can still toggle which games load in your Inventory below, or turn Rule Auto-Sell back on anytime.
+              </p>
+            </div>
+            <button class="btn primary btn-sm" id="btnEnableAutoSellFromPlugins">Turn Rule Auto-Sell On</button>
+          </div>
+        </div>
         <div class="section-intro">
           <div>
             <h2>Game Plugins &amp; Selling Rules</h2>
@@ -402,27 +434,68 @@
 
               <div class="form-row-2">
                 <label class="field">
+                  <span>Sell Mode</span>
+                  <select id="timedJobMode">
+                    <option value="specific_item">Specific Item &amp; Fixed/Auto Price (No Auto-Sell Needed)</option>
+                    <option value="plugin_rules">Game Plugin Auto-Sell Rules</option>
+                  </select>
+                </label>
+
+                <label class="field">
                   <span>Steam Account</span>
                   <select id="timedJobAccount">
                     <option value="active">Active Account</option>
                     <option value="all">All Saved Accounts</option>
                   </select>
                 </label>
-
-                <label class="field">
-                  <span>Game Plugin</span>
-                  <select id="timedJobPlugin">
-                    <option value="banana">Banana</option>
-                  </select>
-                </label>
               </div>
 
               <div class="form-row-2">
                 <label class="field">
-                  <span>Max Items to Sell</span>
-                  <input type="number" id="timedJobMaxItems" min="1" max="1000" value="100" required />
+                  <span>Game</span>
+                  <select id="timedJobPlugin">
+                    <option value="banana">Banana</option>
+                  </select>
                 </label>
 
+                <label class="field">
+                  <span>Max Items to Sell Per Run</span>
+                  <input type="number" id="timedJobMaxItems" min="1" max="100000" value="100" required />
+                </label>
+              </div>
+
+              <div id="timedSpecificFields" class="specific-item-box">
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Exact Item Name</span>
+                    <input type="text" id="timedJobTargetItem" list="timedInventoryItemList" placeholder="e.g. Banana" value="Banana" />
+                    <datalist id="timedInventoryItemList"></datalist>
+                  </label>
+
+                  <label class="field">
+                    <span>Keep At Least (0 = sell all)</span>
+                    <input type="number" id="timedJobKeepAtLeast" min="0" max="1000000" value="0" />
+                  </label>
+                </div>
+
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Price Mode</span>
+                    <select id="timedJobPricingMode">
+                      <option value="fixed">Fixed Price (Buyer Pays)</option>
+                      <option value="auto">Automatic 7-Day Market Price</option>
+                    </select>
+                  </label>
+
+                  <label class="field" id="timedFixedPriceField">
+                    <span>Fixed Price (<span id="timedCurrencySym">$</span> Buyer Pays)</span>
+                    <input type="number" id="timedJobFixedPrice" min="0.03" max="10000" step="0.01" value="0.03" />
+                    <small class="muted" id="timedFixedFeeHint">Buyer pays $0.03 &rarr; You receive $0.01</small>
+                  </label>
+                </div>
+              </div>
+
+              <div class="form-row-2">
                 <label class="field">
                   <span>Frequency</span>
                   <select id="timedJobFrequency">
@@ -432,19 +505,17 @@
                     <option value="once">One Time Only</option>
                   </select>
                 </label>
-              </div>
 
-              <div class="form-row-2">
                 <label class="field">
                   <span>Sell Time (Local)</span>
                   <input type="time" id="timedJobSellTime" value="11:00" required />
                 </label>
-
-                <label class="field">
-                  <span>Turn Server On Early (Minutes)</span>
-                  <input type="number" id="timedJobWarmup" min="0" max="60" value="5" required />
-                </label>
               </div>
+
+              <label class="field">
+                <span>Turn Server On Early (Minutes)</span>
+                <input type="number" id="timedJobWarmup" min="0" max="60" value="5" required />
+              </label>
 
               <div class="timed-preview-pill" id="timedPreviewText">
                 Server wakes up at <strong>10:55</strong> &rarr; sells up to <strong>100</strong> items at <strong>11:00</strong> &rarr; turns back off when finished.
@@ -722,6 +793,48 @@
       </div>
 
       <div class="chart-footer muted" id="chartFeeSummary"></div>
+    </div>
+  </div>
+
+  <!-- Direct Sell From Inventory Confirmation Modal -->
+  <div id="directSellModal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width: 780px">
+      <div class="modal-header">
+        <div>
+          <h2 style="margin:0; font-size:18px">Are you sure you want to sell these items?</h2>
+          <p class="muted" id="directSellSubtitle" style="margin-top:4px">
+            Review quantities and prices below before confirming.
+          </p>
+        </div>
+        <div class="btn-row">
+          <span class="plan-badge hold" id="directSellModeBadge">DRY-RUN</span>
+          <button type="button" class="btn secondary btn-sm" id="btnCloseDirectSellModal">Cancel</button>
+        </div>
+      </div>
+
+      <div class="direct-sell-bulk-bar">
+        <span class="muted">Apply to all:</span>
+        <select id="directSellBulkMode" style="width:auto; padding:5px 8px">
+          <option value="fixed">Fixed Price</option>
+          <option value="week_max">7-Day Max</option>
+          <option value="lowest_match">Current Lowest</option>
+        </select>
+        <input type="number" id="directSellBulkPrice" min="0.03" max="10000" step="0.01" value="0.03" style="width:92px; padding:5px 8px" />
+        <button type="button" class="btn secondary btn-sm" id="btnDirectSellApplyAll">Apply to All</button>
+      </div>
+
+      <div id="directSellItemsList" class="direct-sell-list"></div>
+
+      <div class="direct-sell-footer">
+        <div>
+          <div id="directSellTotals" style="font-weight:700; font-size:14px"></div>
+          <div id="directSellWarning" class="muted" style="margin-top:3px"></div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn secondary" id="btnCancelDirectSell">No, Cancel</button>
+          <button type="button" class="btn success" id="btnConfirmDirectSell">Yes, I'm Sure — Sell Now</button>
+        </div>
+      </div>
     </div>
   </div>
 

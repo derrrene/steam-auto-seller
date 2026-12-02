@@ -16,10 +16,25 @@ const state = {
   update: null,
   updateDismissed: false,
   selectedAssetIds: new Set(),
+  selectedInvKeys: new Set(),
+  directSellDraft: [],
   chartItem: null,
   chartData: null,
   chartTimeframe: '30d',
 };
+
+function estimateSellerReceivesUsd(buyerUsd, publisherFeeRate = 0.10) {
+  const buyerCents = Math.max(3, Math.round(Number(buyerUsd || 0.03) * 100));
+  const approx = Math.max(1, Math.floor(buyerCents / (1.05 + publisherFeeRate)) + 4);
+  for (let s = Math.min(buyerCents - 2, approx); s >= 1; s--) {
+    const steamFee = Math.max(1, Math.floor(s * 0.05));
+    const pubFee = Math.max(1, Math.floor(s * publisherFeeRate));
+    if (s + steamFee + pubFee <= buyerCents) {
+      return s / 100;
+    }
+  }
+  return 0.01;
+}
 
 // --- Helpers ---
 function getCsrfToken() {
@@ -162,6 +177,20 @@ function renderTopAndSidebar() {
   dryRunLabel.textContent = dryRun
     ? 'DRY-RUN MODE (Preview Only)'
     : 'LIVE SELLING MODE (Real Market Listings)';
+
+  // Optional Rule-Based Auto-Sell chip & banners
+  const autoSellOn = cfg.general.autoSellEnabled !== false;
+  const toggleAutoSell = document.getElementById('toggleAutoSell');
+  const autoSellChip = document.getElementById('autoSellChip');
+  const autoSellLabel = document.getElementById('autoSellLabel');
+  if (toggleAutoSell) toggleAutoSell.checked = autoSellOn;
+  if (autoSellChip) autoSellChip.classList.toggle('off', !autoSellOn);
+  if (autoSellLabel) autoSellLabel.textContent = autoSellOn ? 'Rule Auto-Sell: ON' : 'Rule Auto-Sell: OFF';
+  document.getElementById('autoSellOffBanner')?.classList.toggle('hidden', autoSellOn);
+  document.getElementById('overviewAutoSellBody')?.classList.toggle('hidden', !autoSellOn);
+  document.getElementById('pluginsAutoSellOffBanner')?.classList.toggle('hidden', autoSellOn);
+  const quickScanBtn = document.getElementById('btnQuickScan');
+  if (quickScanBtn) quickScanBtn.classList.toggle('hidden', !autoSellOn);
 
   // Demo mode chip
   document.getElementById('toggleDemoMode').checked = Boolean(cfg.general.demoMode);
@@ -1004,9 +1033,33 @@ function computeWarmupPreview(sellTime, warmupMins) {
   return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
 }
 
+function syncTimedSellModeFields() {
+  const mode = document.getElementById('timedJobMode')?.value || 'specific_item';
+  const pricingMode = document.getElementById('timedJobPricingMode')?.value || 'fixed';
+  document.getElementById('timedSpecificFields')?.classList.toggle('hidden', mode !== 'specific_item');
+  document.getElementById('timedFixedPriceField')?.classList.toggle('hidden', pricingMode !== 'fixed');
+
+  const cur = getActiveCurrency();
+  const symEl = document.getElementById('timedCurrencySym');
+  if (symEl) symEl.textContent = cur.symbol.trim() || cur.code;
+
+  const fixedVal = Math.max(0.03, Number(document.getElementById('timedJobFixedPrice')?.value || 0.03));
+  const netVal = estimateSellerReceivesUsd(fixedVal, 0.10);
+  const feeHint = document.getElementById('timedFixedFeeHint');
+  if (feeHint) {
+    feeHint.textContent = `Buyer pays ${formatUsd(fixedVal)} → You receive ${formatUsd(netVal)}`;
+  }
+}
+
 function updateTimedSellPreviewText() {
+  syncTimedSellModeFields();
   const el = document.getElementById('timedPreviewText');
   if (!el) return;
+  const mode = document.getElementById('timedJobMode')?.value || 'specific_item';
+  const targetItem = (document.getElementById('timedJobTargetItem')?.value || 'Banana').trim() || 'Banana';
+  const pricingMode = document.getElementById('timedJobPricingMode')?.value || 'fixed';
+  const fixedPrice = Math.max(0.03, Number(document.getElementById('timedJobFixedPrice')?.value || 0.03));
+  const keepAtLeast = Math.max(0, Number(document.getElementById('timedJobKeepAtLeast')?.value || 0));
   const sellTime = document.getElementById('timedJobSellTime')?.value || '11:00';
   const warmup = Number(document.getElementById('timedJobWarmup')?.value || 5);
   const maxItems = Number(document.getElementById('timedJobMaxItems')?.value || 100);
@@ -1018,9 +1071,17 @@ function updateTimedSellPreviewText() {
       : shutdownMode === 'always'
       ? 'turns server off after selling'
       : 'turns server back off if auto-started';
-  el.innerHTML = `Server turns on at <strong>${esc(warmupTime)}</strong> &rarr; sells up to <strong>${esc(
-    maxItems
-  )}</strong> matched item(s) at <strong>${esc(sellTime)}</strong> &rarr; ${esc(shutdownTxt)}.`;
+
+  const whatTxt =
+    mode === 'specific_item'
+      ? `<strong>${esc(maxItems.toLocaleString())}</strong> &ldquo;${esc(targetItem)}&rdquo; at <strong>${
+          pricingMode === 'fixed' ? `${esc(formatUsd(fixedPrice))} fixed` : 'auto 7d price'
+        }</strong>${keepAtLeast > 0 ? ` (keep ${keepAtLeast})` : ' (sell all)'}`
+      : `<strong>${esc(maxItems.toLocaleString())}</strong> rule-matched item(s)`;
+
+  el.innerHTML = `Server turns on at <strong>${esc(warmupTime)}</strong> &rarr; sells up to ${whatTxt} at <strong>${esc(
+    sellTime
+  )}</strong> &rarr; ${esc(shutdownTxt)}.`;
 }
 
 function renderTimedSells() {
@@ -1045,6 +1106,13 @@ function renderTimedSells() {
     if (Array.from(plugSel.options).some((o) => o.value === prev)) plugSel.value = prev;
   }
 
+  // Populate inventory item autocomplete datalist for Specific Item mode
+  const dl = document.getElementById('timedInventoryItemList');
+  if (dl && state.inventory?.items) {
+    const names = Array.from(new Set(state.inventory.items.filter((i) => i.marketable).map((i) => i.marketHashName))).sort();
+    dl.innerHTML = names.map((n) => `<option value="${esc(n)}"></option>`).join('');
+  }
+
   updateTimedSellPreviewText();
 
   // Active timed run banner
@@ -1065,7 +1133,7 @@ function renderTimedSells() {
   const jobs = state.timedSells?.jobs || [];
   if (jobs.length === 0) {
     listEl.innerHTML =
-      '<div class="empty-cell">No timed sell schedules yet. Create one on the left (e.g. sell 100 Bananas at 11:00 AM daily).</div>';
+      '<div class="empty-cell">No timed sell schedules yet. Create one on the left (e.g. sell 100 "Banana" for $0.03 at 11:00 AM daily).</div>';
     return;
   }
 
@@ -1089,21 +1157,30 @@ function renderTimedSells() {
         ? `<span class="plan-badge hold" title="${esc(j.windowsTask?.error || '')}">Task Pending</span>`
         : '<span class="tag-badge">In-App Only</span>';
 
+      const targetSummary =
+        j.mode === 'specific_item'
+          ? `<strong>${Number(j.maxItems || 0).toLocaleString()}</strong> &ldquo;${esc(j.targetItemName)}&rdquo; at <strong>${
+              j.pricingMode === 'fixed' ? `${esc(formatUsd(j.fixedPriceUsd))} fixed` : 'auto 7d price'
+            }</strong>`
+          : `<strong>${Number(j.maxItems || 0).toLocaleString()}</strong> ${esc(gameLabel)} item(s)`;
+
       return `
         <div class="timed-job-card ${j.enabled ? '' : 'disabled'}">
           <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap">
             <div>
               <strong>${esc(j.name)}</strong>
               <div class="muted" style="margin-top:2px">
-                Turns on <strong>${esc(j.warmupTime)}</strong> &rarr; Sells up to <strong>${j.maxItems}</strong> ${esc(
-        gameLabel
-      )} item(s) at <strong>${esc(j.sellTime)}</strong> (${esc(freqLabels[j.frequency] || j.frequency)})
+                Turns on <strong>${esc(j.warmupTime)}</strong> &rarr; Sells up to ${targetSummary} at <strong>${esc(
+        j.sellTime
+      )}</strong> (${esc(freqLabels[j.frequency] || j.frequency)})
               </div>
             </div>
             ${winBadge}
           </div>
           <div class="badges-row">
+            <span class="tag-badge">${j.mode === 'specific_item' ? 'Specific Item' : 'Plugin Rules'}</span>
             <span class="tag-badge">Account: ${esc(accLabel)}</span>
+            ${j.mode === 'specific_item' ? `<span class="tag-badge">Keep: ${Number(j.keepAtLeast || 0)}</span>` : ''}
             <span class="tag-badge">${esc(shutLabels[j.shutdownMode] || j.shutdownMode)}</span>
             ${j.enabled ? '<span class="plan-badge auto">Enabled</span>' : '<span class="tag-badge">Paused</span>'}
           </div>
@@ -1165,8 +1242,13 @@ function renderTimedSells() {
       if (!job) return;
       document.getElementById('timedJobId').value = job.id;
       document.getElementById('timedJobName').value = job.name;
+      document.getElementById('timedJobMode').value = job.mode || 'plugin_rules';
       document.getElementById('timedJobAccount').value = job.accountId || 'active';
       document.getElementById('timedJobPlugin').value = job.pluginId || 'banana';
+      document.getElementById('timedJobTargetItem').value = job.targetItemName || '';
+      document.getElementById('timedJobPricingMode').value = job.pricingMode || 'fixed';
+      document.getElementById('timedJobFixedPrice').value = Number(job.fixedPriceUsd || 0.03).toFixed(2);
+      document.getElementById('timedJobKeepAtLeast').value = job.keepAtLeast ?? 0;
       document.getElementById('timedJobMaxItems').value = job.maxItems || 100;
       document.getElementById('timedJobFrequency').value = job.frequency || 'daily';
       document.getElementById('timedJobSellTime').value = job.sellTime || '11:00';
@@ -1287,6 +1369,27 @@ document.getElementById('toggleDryRun').addEventListener('change', async (e) => 
   await api('/api/config', { method: 'POST', body: JSON.stringify({ general: { dryRun } }) });
   await refreshFullState();
 });
+
+async function setAutoSellEnabled(enabled) {
+  try {
+    await api('/api/config', { method: 'POST', body: JSON.stringify({ general: { autoSellEnabled: enabled } }) });
+    await refreshFullState();
+    toast(
+      enabled
+        ? 'Rule-Based Auto-Sell turned ON.'
+        : 'Rule-Based Auto-Sell turned OFF (Inventory, Direct Sell, and Specific-Item Timed Sells still work).',
+      'info'
+    );
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+document.getElementById('toggleAutoSell')?.addEventListener('change', (e) => {
+  setAutoSellEnabled(e.target.checked);
+});
+document.getElementById('btnEnableAutoSellFromOverview')?.addEventListener('click', () => setAutoSellEnabled(true));
+document.getElementById('btnEnableAutoSellFromPlugins')?.addEventListener('click', () => setAutoSellEnabled(true));
 
 document.getElementById('toggleDemoMode').addEventListener('change', async (e) => {
   const demoMode = e.target.checked;
@@ -1520,7 +1623,17 @@ document.getElementById('credentialsForm').addEventListener('submit', async (e) 
 });
 
 // Timed Sells form listeners
-['timedJobSellTime', 'timedJobWarmup', 'timedJobMaxItems', 'timedJobShutdownMode'].forEach((id) => {
+[
+  'timedJobMode',
+  'timedJobTargetItem',
+  'timedJobPricingMode',
+  'timedJobFixedPrice',
+  'timedJobKeepAtLeast',
+  'timedJobSellTime',
+  'timedJobWarmup',
+  'timedJobMaxItems',
+  'timedJobShutdownMode',
+].forEach((id) => {
   document.getElementById(id)?.addEventListener('input', updateTimedSellPreviewText);
   document.getElementById(id)?.addEventListener('change', updateTimedSellPreviewText);
 });
@@ -1528,6 +1641,11 @@ document.getElementById('credentialsForm').addEventListener('submit', async (e) 
 function resetTimedSellForm() {
   document.getElementById('timedJobId').value = '';
   document.getElementById('timedJobName').value = '';
+  document.getElementById('timedJobMode').value = 'specific_item';
+  document.getElementById('timedJobTargetItem').value = 'Banana';
+  document.getElementById('timedJobPricingMode').value = 'fixed';
+  document.getElementById('timedJobFixedPrice').value = '0.03';
+  document.getElementById('timedJobKeepAtLeast').value = 0;
   document.getElementById('timedJobMaxItems').value = 100;
   document.getElementById('timedJobSellTime').value = '11:00';
   document.getElementById('timedJobWarmup').value = 5;
@@ -1544,11 +1662,22 @@ document.getElementById('btnTimedResetForm').addEventListener('click', resetTime
 
 document.getElementById('timedSellForm').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const mode = document.getElementById('timedJobMode').value;
+  const targetItemName = document.getElementById('timedJobTargetItem').value.trim();
+  if (mode === 'specific_item' && !targetItemName) {
+    toast('Enter the exact item name (e.g. Banana) for Specific Item mode.', 'error');
+    return;
+  }
   const payload = {
     id: document.getElementById('timedJobId').value || undefined,
     name: document.getElementById('timedJobName').value.trim(),
+    mode,
     accountId: document.getElementById('timedJobAccount').value,
     pluginId: document.getElementById('timedJobPlugin').value,
+    targetItemName,
+    pricingMode: document.getElementById('timedJobPricingMode').value,
+    fixedPriceUsd: Number(document.getElementById('timedJobFixedPrice').value || 0.03),
+    keepAtLeast: Number(document.getElementById('timedJobKeepAtLeast').value || 0),
     maxItems: Number(document.getElementById('timedJobMaxItems').value || 100),
     frequency: document.getElementById('timedJobFrequency').value,
     sellTime: document.getElementById('timedJobSellTime').value,
@@ -1813,6 +1942,21 @@ function getFilteredInventoryRows() {
   return rows;
 }
 
+function getInvItemKey(item) {
+  return `${item.appId}:${item.marketHashName}`;
+}
+
+function updateInvSellSelectedBtn() {
+  const btn = document.getElementById('btnInvSellSelected');
+  if (!btn) return;
+  const count = state.selectedInvKeys.size;
+  const dryRun = Boolean(state.config?.general?.dryRun);
+  btn.disabled = count === 0 || Boolean(state.seller?.isSelling);
+  btn.textContent = dryRun
+    ? `Sell Selected (${count})`
+    : `Sell Selected LIVE (${count})`;
+}
+
 function renderInventoryExplorer() {
   syncInventoryGameDropdown();
   const inv = state.inventory;
@@ -1820,11 +1964,15 @@ function renderInventoryExplorer() {
   const tbody = document.getElementById('inventoryTableBody');
   const fetchBtn = document.getElementById('btnFetchAllPrices');
   const stopBtn = document.getElementById('btnStopFetchPrices');
+  const selectAllChk = document.getElementById('chkInvSelectAll');
 
   const isFetching = Boolean(state.seller?.isFetchingPrices);
   stopBtn.classList.toggle('hidden', !isFetching);
 
   if (!inv) {
+    state.selectedInvKeys.clear();
+    updateInvSellSelectedBtn();
+    if (selectAllChk) selectAllChk.checked = false;
     navPill.classList.add('hidden');
     fetchBtn.disabled = true;
     document.getElementById('invStatTotal').textContent = '0';
@@ -1835,9 +1983,17 @@ function renderInventoryExplorer() {
     document.getElementById('invStatMatched').textContent = '0';
     const ready = state.steam?.status === 'connected' || state.config?.general?.demoMode;
     tbody.innerHTML = ready
-      ? '<tr><td colspan="7" class="empty-cell">Click <strong>Load Inventory</strong> to inspect your items and price graphs.</td></tr>'
-      : '<tr><td colspan="7" class="empty-cell">Not connected to Steam yet. Click <strong>Reconnect to Steam</strong> in the sidebar (or enable <strong>Demo Inventory</strong> at the top).</td></tr>';
+      ? '<tr><td colspan="8" class="empty-cell">Click <strong>Load Inventory</strong> to inspect your items and price graphs.</td></tr>'
+      : '<tr><td colspan="8" class="empty-cell">Not connected to Steam yet. Click <strong>Reconnect to Steam</strong> in the sidebar (or enable <strong>Demo Inventory</strong> at the top).</td></tr>';
     return;
+  }
+
+  // Drop selections for items no longer in inventory
+  const availableMarketableKeys = new Set(
+    inv.items.filter((i) => i.marketable).map((i) => getInvItemKey(i))
+  );
+  for (const k of Array.from(state.selectedInvKeys)) {
+    if (!availableMarketableKeys.has(k)) state.selectedInvKeys.delete(k);
   }
 
   const totalUnits = inv.items.reduce((sum, i) => sum + Math.max(1, Number(i.amount || 1)), 0);
@@ -1868,16 +2024,26 @@ function renderInventoryExplorer() {
       : '';
   document.getElementById('invSubtitle').innerHTML = `Loaded ${totalUnits.toLocaleString()} item(s) across ${inv.items.length} stack(s) at ${new Date(
     inv.loadedAt
-  ).toLocaleTimeString()} (${inv.demoMode ? 'Demo Inventory' : 'Steam Inventory'}). Click any row to inspect its full historical price graph.${errNote}`;
+  ).toLocaleTimeString()} (${inv.demoMode ? 'Demo Inventory' : 'Steam Inventory'}). Prices &amp; trends stay saved while you own an item and auto-delete once sold out.${errNote}`;
 
   const rows = getFilteredInventoryRows();
   if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No items match the current search/filter.</td></tr>';
+    if (selectAllChk) selectAllChk.checked = false;
+    updateInvSellSelectedBtn();
+    tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">No items match the current search/filter.</td></tr>';
     return;
+  }
+
+  const visibleMarketableKeys = rows.filter((r) => r.marketable).map((r) => getInvItemKey(r));
+  if (selectAllChk) {
+    selectAllChk.checked =
+      visibleMarketableKeys.length > 0 && visibleMarketableKeys.every((k) => state.selectedInvKeys.has(k));
   }
 
   tbody.innerHTML = rows
     .map((item, idx) => {
+      const key = getInvItemKey(item);
+      const checked = item.marketable && state.selectedInvKeys.has(key) ? 'checked' : '';
       const unitPrice = getItemUnitPrice(item);
       const max7d = getItem7dMax(item);
       const changePct = getItem7dChangePct(item);
@@ -1904,6 +2070,8 @@ function renderInventoryExplorer() {
       let ruleHtml;
       if (!item.marketable) {
         ruleHtml = '<span class="plan-badge err">Not Marketable</span>';
+      } else if (state.config?.general?.autoSellEnabled === false) {
+        ruleHtml = '<span class="tag-badge">Manual Mode</span>';
       } else if (item.matchedQty === item.qty && item.qty > 0) {
         ruleHtml = `<span class="plan-badge auto">Matches Rule</span><div class="price-sub">${esc(
           (item.ruleReasons || []).join(' · ')
@@ -1931,6 +2099,15 @@ function renderInventoryExplorer() {
       return `
         <tr class="inv-row" data-row-idx="${idx}">
           <td>
+            <input
+              type="checkbox"
+              class="inv-row-chk"
+              data-inv-key="${esc(key)}"
+              ${checked}
+              ${item.marketable ? '' : 'disabled title="Not marketable"'}
+            />
+          </td>
+          <td>
             <div class="item-cell">
               <div class="item-icon" style="border-color:${borderCol}">${iconHtml}</div>
               <div>
@@ -1954,12 +2131,41 @@ function renderInventoryExplorer() {
           <td>${changeHtml}</td>
           <td>${spark ? buildSparklineSvg(spark) : '<span class="muted">Click to load</span>'}</td>
           <td>
-            <button type="button" class="btn secondary btn-sm btn-open-chart" data-row-idx="${idx}">View Graph</button>
+            <div class="btn-row">
+              ${
+                item.marketable
+                  ? `<button type="button" class="btn success btn-sm btn-inv-direct-sell" data-row-idx="${idx}">Sell</button>`
+                  : ''
+              }
+              <button type="button" class="btn secondary btn-sm btn-open-chart" data-row-idx="${idx}">Graph</button>
+            </div>
           </td>
         </tr>
       `;
     })
     .join('');
+
+  tbody.querySelectorAll('.inv-row-chk').forEach((chk) => {
+    chk.addEventListener('click', (e) => e.stopPropagation());
+    chk.addEventListener('change', () => {
+      const k = chk.dataset.invKey;
+      if (chk.checked) state.selectedInvKeys.add(k);
+      else state.selectedInvKeys.delete(k);
+      if (selectAllChk) {
+        selectAllChk.checked =
+          visibleMarketableKeys.length > 0 && visibleMarketableKeys.every((vk) => state.selectedInvKeys.has(vk));
+      }
+      updateInvSellSelectedBtn();
+    });
+  });
+
+  tbody.querySelectorAll('.btn-inv-direct-sell').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const row = rows[Number(btn.dataset.rowIdx)];
+      if (row) openDirectSellModal([row]);
+    });
+  });
 
   tbody.querySelectorAll('tr[data-row-idx]').forEach((tr) => {
     tr.addEventListener('click', () => {
@@ -1967,7 +2173,365 @@ function renderInventoryExplorer() {
       if (row) openPriceChartModal(row);
     });
   });
+
+  updateInvSellSelectedBtn();
 }
+
+// --- Direct Sell From Inventory Confirmation Modal ---
+function buildGroupedInventoryMap() {
+  const map = new Map();
+  for (const item of state.inventory?.items || []) {
+    if (!item.marketable) continue;
+    const key = getInvItemKey(item);
+    const amt = Math.max(1, Number(item.amount || 1));
+    if (!map.has(key)) {
+      map.set(key, { ...item, qty: amt });
+    } else {
+      const g = map.get(key);
+      g.qty += amt;
+      if (!g.marketSummary && item.marketSummary) g.marketSummary = item.marketSummary;
+      if (!g.pricing && item.pricing) g.pricing = item.pricing;
+    }
+  }
+  return map;
+}
+
+function openDirectSellModal(rowsToSell) {
+  const grouped = buildGroupedInventoryMap();
+  const seen = new Set();
+  const draft = [];
+
+  for (const row of rowsToSell) {
+    if (!row || !row.marketable) continue;
+    const key = getInvItemKey(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const full = grouped.get(key) || row;
+    const owned = Math.max(1, Number(full.qty ?? full.amount ?? 1));
+    const max7d = getItem7dMax(full);
+    const lowest = getItemUnitPrice(full);
+    const defaultMode = max7d !== null ? 'week_max' : lowest !== null ? 'lowest_match' : 'fixed';
+    const defaultFixed = Number(Math.max(0.03, lowest ?? max7d ?? 0.03).toFixed(2));
+    const defaultQty = owned <= 10 ? owned : Math.min(owned, 100);
+
+    draft.push({
+      key,
+      pluginId: full.pluginId,
+      appId: full.appId,
+      marketHashName: full.marketHashName,
+      gameShortName: full.gameShortName || full.gameName,
+      gameIcon: full.gameIcon || 'APP',
+      iconUrl: full.iconUrl || '',
+      rarityColor: full.rarityColor || '#2a3444',
+      publisherFeeRate: Number(full.publisherFeeRate ?? 0.10),
+      owned,
+      quantity: defaultQty,
+      pricingMode: defaultMode,
+      fixedPriceUsd: defaultFixed,
+      max7d,
+      lowest,
+    });
+  }
+
+  if (draft.length === 0) {
+    toast('No marketable items selected.', 'error');
+    return;
+  }
+
+  state.directSellDraft = draft;
+  document.getElementById('directSellModal').classList.remove('hidden');
+  renderDirectSellModal();
+}
+
+function closeDirectSellModal() {
+  document.getElementById('directSellModal')?.classList.add('hidden');
+}
+
+function getDraftUnitBuyerPrice(d) {
+  if (d.pricingMode === 'fixed') return Math.max(0.03, Number(d.fixedPriceUsd || 0.03));
+  if (d.pricingMode === 'week_max') return d.max7d ?? d.lowest ?? null;
+  return d.lowest ?? d.max7d ?? null;
+}
+
+function updateDirectSellTotals() {
+  const dryRun = Boolean(state.config?.general?.dryRun);
+  const demoMode = Boolean(state.config?.general?.demoMode);
+  let totalQty = 0;
+  let totalBuyer = 0;
+  let totalSeller = 0;
+  let hasUnknownPrice = false;
+
+  for (const d of state.directSellDraft) {
+    const qty = Math.max(1, Math.min(d.owned, Math.round(Number(d.quantity || 1))));
+    totalQty += qty;
+    const unitBuyer = getDraftUnitBuyerPrice(d);
+    if (unitBuyer === null) {
+      hasUnknownPrice = true;
+    } else {
+      const unitSeller = estimateSellerReceivesUsd(unitBuyer, d.publisherFeeRate);
+      totalBuyer += unitBuyer * qty;
+      totalSeller += unitSeller * qty;
+    }
+  }
+
+  const totalsEl = document.getElementById('directSellTotals');
+  const warnEl = document.getElementById('directSellWarning');
+  const confirmBtn = document.getElementById('btnConfirmDirectSell');
+  const badge = document.getElementById('directSellModeBadge');
+
+  if (totalsEl) {
+    totalsEl.textContent = hasUnknownPrice
+      ? `Total: ${totalQty.toLocaleString()} item(s) across ${state.directSellDraft.length} type(s) · Some prices will fetch from Steam`
+      : `Total: ${totalQty.toLocaleString()} item(s) · Buyers pay ${formatUsd(totalBuyer)} · You receive ~${formatUsd(totalSeller)} net`;
+  }
+
+  if (badge) {
+    if (dryRun) {
+      badge.className = 'plan-badge hold';
+      badge.textContent = 'DRY-RUN (PREVIEW ONLY)';
+    } else if (demoMode) {
+      badge.className = 'plan-badge auto';
+      badge.textContent = 'DEMO MODE';
+    } else {
+      badge.className = 'plan-badge err';
+      badge.textContent = 'LIVE STEAM MARKET';
+    }
+  }
+
+  if (warnEl) {
+    if (dryRun) {
+      warnEl.textContent = 'Dry-Run Mode is ON — confirming will simulate this sale without creating real Steam listings.';
+    } else if (demoMode) {
+      warnEl.textContent = 'Demo Inventory Mode is ON — confirming will simulate listing your demo items.';
+    } else {
+      warnEl.textContent = 'LIVE SELLING is ON — confirming will create REAL Steam Community Market listings on your account!';
+    }
+  }
+
+  if (confirmBtn) {
+    confirmBtn.textContent = dryRun
+      ? `Yes, Simulate Sell (${totalQty.toLocaleString()})`
+      : demoMode
+      ? `Yes, Demo-Sell (${totalQty.toLocaleString()})`
+      : `Yes, List LIVE on Steam (${totalQty.toLocaleString()})`;
+    confirmBtn.className = dryRun ? 'btn primary' : 'btn success';
+  }
+}
+
+function renderDirectSellModal() {
+  const listEl = document.getElementById('directSellItemsList');
+  if (!listEl) return;
+
+  listEl.innerHTML = state.directSellDraft
+    .map((d, idx) => {
+      const safeIcon = safeHttpsUrl(d.iconUrl);
+      const iconHtml = safeIcon ? `<img src="${esc(safeIcon)}" alt="" />` : `<span>${esc(d.gameIcon)}</span>`;
+      const borderCol = safeColor(d.rarityColor, '#2a3444');
+      const textCol = safeColor(d.rarityColor, '#e6edf3');
+      const unitBuyer = getDraftUnitBuyerPrice(d);
+      const unitSeller = unitBuyer !== null ? estimateSellerReceivesUsd(unitBuyer, d.publisherFeeRate) : null;
+      const rowSub =
+        unitBuyer !== null
+          ? `Unit: ${formatUsd(unitBuyer)} (net ${formatUsd(unitSeller)}) · Subtotal: ${formatUsd(
+              unitBuyer * d.quantity
+            )} (you get ${formatUsd(unitSeller * d.quantity)})`
+          : 'Will fetch live Steam price when confirming (or switch to Fixed Price)';
+
+      return `
+        <div class="direct-sell-row" data-draft-idx="${idx}">
+          <div class="direct-sell-row-top">
+            <div class="item-cell">
+              <div class="item-icon" style="border-color:${borderCol}">${iconHtml}</div>
+              <div>
+                <div class="item-name" style="color:${textCol}">${esc(d.marketHashName)}</div>
+                <div class="muted">${esc(d.gameShortName)} · Owned: <strong>${d.owned.toLocaleString()}</strong></div>
+              </div>
+            </div>
+            <div class="muted" style="font-size:12px" data-row-summary="${idx}">${esc(rowSub)}</div>
+          </div>
+          <div class="direct-sell-controls">
+            <span class="muted">Qty:</span>
+            <input type="number" class="ds-qty" data-idx="${idx}" min="1" max="${d.owned}" value="${d.quantity}" />
+            <button type="button" class="qty-pill-btn ds-qty-preset" data-idx="${idx}" data-val="1">1</button>
+            ${
+              d.owned >= 100
+                ? `<button type="button" class="qty-pill-btn ds-qty-preset" data-idx="${idx}" data-val="100">100</button>`
+                : ''
+            }
+            <button type="button" class="qty-pill-btn ds-qty-preset" data-idx="${idx}" data-val="${d.owned}">All (${d.owned.toLocaleString()})</button>
+
+            <span class="muted" style="margin-left:8px">Price:</span>
+            <select class="ds-mode" data-idx="${idx}">
+              <option value="fixed" ${d.pricingMode === 'fixed' ? 'selected' : ''}>Fixed Price</option>
+              <option value="week_max" ${d.pricingMode === 'week_max' ? 'selected' : ''}>7d Max${
+        d.max7d !== null ? ` (${formatUsd(d.max7d)})` : ''
+      }</option>
+              <option value="lowest_match" ${d.pricingMode === 'lowest_match' ? 'selected' : ''}>Current Lowest${
+        d.lowest !== null ? ` (${formatUsd(d.lowest)})` : ''
+      }</option>
+            </select>
+            <input
+              type="number"
+              class="ds-fixed ${d.pricingMode === 'fixed' ? '' : 'hidden'}"
+              data-idx="${idx}"
+              min="0.03"
+              max="10000"
+              step="0.01"
+              value="${Number(d.fixedPriceUsd || 0.03).toFixed(2)}"
+            />
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const refreshRowSummary = (idx) => {
+    const d = state.directSellDraft[idx];
+    const el = listEl.querySelector(`[data-row-summary="${idx}"]`);
+    if (!d || !el) return;
+    const unitBuyer = getDraftUnitBuyerPrice(d);
+    const unitSeller = unitBuyer !== null ? estimateSellerReceivesUsd(unitBuyer, d.publisherFeeRate) : null;
+    el.textContent =
+      unitBuyer !== null
+        ? `Unit: ${formatUsd(unitBuyer)} (net ${formatUsd(unitSeller)}) · Subtotal: ${formatUsd(
+            unitBuyer * d.quantity
+          )} (you get ${formatUsd(unitSeller * d.quantity)})`
+        : 'Will fetch live Steam price when confirming (or switch to Fixed Price)';
+    updateDirectSellTotals();
+  };
+
+  listEl.querySelectorAll('.ds-qty').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const idx = Number(inp.dataset.idx);
+      const d = state.directSellDraft[idx];
+      if (!d) return;
+      d.quantity = Math.max(1, Math.min(d.owned, Math.round(Number(inp.value || 1))));
+      refreshRowSummary(idx);
+    });
+  });
+
+  listEl.querySelectorAll('.ds-qty-preset').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.idx);
+      const val = Number(btn.dataset.val);
+      const d = state.directSellDraft[idx];
+      if (!d) return;
+      d.quantity = Math.max(1, Math.min(d.owned, val));
+      const inp = listEl.querySelector(`.ds-qty[data-idx="${idx}"]`);
+      if (inp) inp.value = String(d.quantity);
+      refreshRowSummary(idx);
+    });
+  });
+
+  listEl.querySelectorAll('.ds-mode').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const idx = Number(sel.dataset.idx);
+      const d = state.directSellDraft[idx];
+      if (!d) return;
+      d.pricingMode = sel.value;
+      const fixedInp = listEl.querySelector(`.ds-fixed[data-idx="${idx}"]`);
+      if (fixedInp) fixedInp.classList.toggle('hidden', d.pricingMode !== 'fixed');
+      refreshRowSummary(idx);
+    });
+  });
+
+  listEl.querySelectorAll('.ds-fixed').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const idx = Number(inp.dataset.idx);
+      const d = state.directSellDraft[idx];
+      if (!d) return;
+      d.fixedPriceUsd = Math.max(0.03, Number(inp.value || 0.03));
+      refreshRowSummary(idx);
+    });
+  });
+
+  updateDirectSellTotals();
+}
+
+document.getElementById('chkInvSelectAll')?.addEventListener('change', (e) => {
+  const rows = getFilteredInventoryRows();
+  for (const row of rows) {
+    if (!row.marketable) continue;
+    const k = getInvItemKey(row);
+    if (e.target.checked) state.selectedInvKeys.add(k);
+    else state.selectedInvKeys.delete(k);
+  }
+  renderInventoryExplorer();
+});
+
+document.getElementById('btnInvSellSelected')?.addEventListener('click', () => {
+  const grouped = buildGroupedInventoryMap();
+  const chosen = [];
+  for (const key of state.selectedInvKeys) {
+    const item = grouped.get(key);
+    if (item) chosen.push(item);
+  }
+  openDirectSellModal(chosen);
+});
+
+document.getElementById('btnCloseDirectSellModal')?.addEventListener('click', closeDirectSellModal);
+document.getElementById('btnCancelDirectSell')?.addEventListener('click', closeDirectSellModal);
+document.getElementById('directSellModal')?.addEventListener('click', (e) => {
+  if (e.target.id === 'directSellModal') closeDirectSellModal();
+});
+
+document.getElementById('directSellBulkMode')?.addEventListener('change', (e) => {
+  document.getElementById('directSellBulkPrice')?.classList.toggle('hidden', e.target.value !== 'fixed');
+});
+
+document.getElementById('btnDirectSellApplyAll')?.addEventListener('click', () => {
+  const mode = document.getElementById('directSellBulkMode')?.value || 'fixed';
+  const price = Math.max(0.03, Number(document.getElementById('directSellBulkPrice')?.value || 0.03));
+  for (const d of state.directSellDraft) {
+    d.pricingMode = mode;
+    if (mode === 'fixed') d.fixedPriceUsd = price;
+  }
+  renderDirectSellModal();
+});
+
+document.getElementById('btnConfirmDirectSell')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btnConfirmDirectSell');
+  if (!btn || state.directSellDraft.length === 0) return;
+
+  btn.disabled = true;
+  btn.textContent = 'Selling...';
+  try {
+    const items = state.directSellDraft.map((d) => ({
+      pluginId: d.pluginId,
+      appId: d.appId,
+      marketHashName: d.marketHashName,
+      quantity: Math.max(1, Math.min(d.owned, Math.round(Number(d.quantity || 1)))),
+      pricingMode: d.pricingMode,
+      fixedPriceUsd: Number(d.fixedPriceUsd || 0.03),
+    }));
+
+    const res = await api('/api/inventory/sell', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    });
+    state.inventory = res.inventory || state.inventory;
+    state.history = res.history || state.history;
+    state.confirmations = res.confirmations || state.confirmations;
+    state.selectedInvKeys.clear();
+    closeDirectSellModal();
+    renderTopAndSidebar();
+    renderInventoryExplorer();
+    renderHistory();
+    renderConfirmations();
+    toast(
+      res.result?.dryRun
+        ? `[DRY-RUN] Simulated selling ${res.result.processedCount.toLocaleString()} item(s)!`
+        : `Listed ${res.result?.processedCount?.toLocaleString() || 0} item(s) on Steam Market!`,
+      'success'
+    );
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    updateDirectSellTotals();
+  }
+});
 
 function formatChartDate(ts, rangeKey) {
   const d = new Date(ts);
@@ -2389,7 +2953,10 @@ document.getElementById('chartModal').addEventListener('click', (e) => {
   if (e.target.id === 'chartModal') closeChartModal();
 });
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeChartModal();
+  if (e.key === 'Escape') {
+    closeChartModal();
+    closeDirectSellModal();
+  }
 });
 
 // --- Live 2FA Guard Code Widget ---
@@ -2459,6 +3026,7 @@ function connectSse() {
   es.addEventListener('inventoryUpdated', (e) => {
     state.inventory = JSON.parse(e.data);
     renderInventoryExplorer();
+    renderTimedSells();
   });
   es.addEventListener('configUpdated', (e) => {
     state.config = JSON.parse(e.data);

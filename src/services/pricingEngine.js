@@ -1,5 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { calculateSellerPriceFromBuyer, parseSteamPriceString, usdToCents } from '../utils/steamFees.js';
+import { DATA_DIR } from './configStore.js';
 import { logger } from './logger.js';
+
+const DEFAULT_PRICE_CACHE_PATH = path.join(DATA_DIR, 'price-cache.json');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -243,16 +248,191 @@ export function computeTargetListingPrice(marketData, pricingConfig, publisherFe
 }
 
 export class PricingEngine {
-  constructor(steamClient, configStore) {
+  constructor(steamClient, configStore, { cacheFilePath = DEFAULT_PRICE_CACHE_PATH } = {}) {
     this.steamClient = steamClient;
     this.configStore = configStore;
-    // key: `${appId}:${marketHashName}` -> { fetchedAt, allPoints, overview, hasHistory, hasOverview }
-    this.cache = new Map();
+    this.cacheFilePath = cacheFilePath;
+    // accountKey -> Map<`${appId}:${marketHashName}`, entry>
+    this.accountCaches = new Map();
     this.lastRequestAt = 0;
+    this._saveTimer = null;
+    this._loadFromDisk();
   }
 
-  clearCache() {
-    this.cache.clear();
+  getActiveAccountCacheKey() {
+    const cfg = this.configStore?.getConfig?.();
+    if (cfg?.general?.demoMode) return 'demo';
+    return (
+      this.steamClient?.activeAccountId ||
+      this.configStore?.getActiveAccountId?.() ||
+      'default'
+    );
+  }
+
+  _getBucket(accountKey = null, create = false) {
+    const key = String(accountKey || this.getActiveAccountCacheKey());
+    let bucket = this.accountCaches.get(key);
+    if (!bucket && create) {
+      bucket = new Map();
+      this.accountCaches.set(key, bucket);
+    }
+    return bucket || null;
+  }
+
+  _loadFromDisk() {
+    if (!this.cacheFilePath) return;
+    try {
+      if (!fs.existsSync(this.cacheFilePath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.cacheFilePath, 'utf8'));
+      const accountsObj = raw?.accounts && typeof raw.accounts === 'object' ? raw.accounts : {};
+      for (const [accKey, accData] of Object.entries(accountsObj)) {
+        if (accKey === '__proto__' || accKey === 'constructor' || accKey === 'prototype') continue;
+        const itemsObj = accData?.items && typeof accData.items === 'object' ? accData.items : {};
+        const bucket = new Map();
+        for (const [itemKey, entry] of Object.entries(itemsObj)) {
+          if (!entry || typeof entry !== 'object') continue;
+          const allPoints = Array.isArray(entry.allPoints) ? entry.allPoints : [];
+          bucket.set(itemKey, {
+            appId: Number(entry.appId || String(itemKey).split(':')[0] || 0),
+            marketHashName: String(entry.marketHashName || String(itemKey).split(':').slice(1).join(':')),
+            fetchedAt: Number(entry.fetchedAt || Date.now()),
+            currency: Number(entry.currency || 1),
+            allPoints,
+            overview: entry.overview || null,
+            hasHistory: Boolean(entry.hasHistory || allPoints.length > 0),
+            hasOverview: Boolean(entry.hasOverview || entry.overview),
+          });
+        }
+        if (bucket.size > 0) {
+          this.accountCaches.set(accKey, bucket);
+        }
+      }
+    } catch (err) {
+      logger.warn('pricing', `Could not load saved price cache: ${err.message}`);
+    }
+  }
+
+  _scheduleSave() {
+    if (!this.cacheFilePath) return;
+    if (this._saveTimer) clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      this.flushToDisk();
+    }, 350);
+  }
+
+  flushToDisk() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    if (!this.cacheFilePath) return;
+    try {
+      const dir = path.dirname(this.cacheFilePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      }
+      const accounts = {};
+      for (const [accKey, bucket] of this.accountCaches.entries()) {
+        if (accKey === 'demo' || bucket.size === 0) continue;
+        const items = {};
+        for (const [itemKey, entry] of bucket.entries()) {
+          items[itemKey] = {
+            appId: entry.appId,
+            marketHashName: entry.marketHashName,
+            fetchedAt: entry.fetchedAt,
+            currency: entry.currency,
+            hasHistory: Boolean(entry.hasHistory),
+            hasOverview: Boolean(entry.hasOverview),
+            overview: entry.overview || null,
+            allPoints: Array.isArray(entry.allPoints) ? entry.allPoints : [],
+          };
+        }
+        accounts[accKey] = { items };
+      }
+
+      const payload = JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), accounts });
+      const tmpPath = `${this.cacheFilePath}.tmp`;
+      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, this.cacheFilePath);
+    } catch (err) {
+      logger.warn('pricing', `Could not save price cache: ${err.message}`);
+    }
+  }
+
+  clearCache(accountKey = null) {
+    if (accountKey === '__all__') {
+      this.accountCaches.clear();
+    } else {
+      const key = String(accountKey || this.getActiveAccountCacheKey());
+      this.accountCaches.delete(key);
+    }
+    this.flushToDisk();
+  }
+
+  deleteAccountCache(accountKey) {
+    if (!accountKey) return;
+    if (this.accountCaches.delete(String(accountKey))) {
+      this.flushToDisk();
+    }
+  }
+
+  /**
+   * Delete saved price & trend data for a single sold-out item on the active (or given) account.
+   */
+  deleteItem(appId, marketHashName, accountKey = null) {
+    const bucket = this._getBucket(accountKey, false);
+    if (!bucket) return false;
+    const itemKey = `${appId}:${marketHashName}`;
+    const existed = bucket.delete(itemKey);
+    if (existed) {
+      if (bucket.size === 0) {
+        this.accountCaches.delete(String(accountKey || this.getActiveAccountCacheKey()));
+      }
+      this.flushToDisk();
+    }
+    return existed;
+  }
+
+  /**
+   * Automatically remove saved prices & trends for any item the active account no longer owns
+   * within games whose inventories loaded cleanly (never touches other accounts or errored games).
+   */
+  pruneUnownedItems({ accountKey = null, loadedAppIds = [], ownedKeys = new Set() } = {}) {
+    const key = String(accountKey || this.getActiveAccountCacheKey());
+    if (key === 'demo') return { removedCount: 0, removedNames: [] };
+    const bucket = this.accountCaches.get(key);
+    if (!bucket || !Array.isArray(loadedAppIds) || loadedAppIds.length === 0) {
+      return { removedCount: 0, removedNames: [] };
+    }
+
+    const loadedSet = new Set(loadedAppIds.map((id) => Number(id)));
+    const ownedSet = ownedKeys instanceof Set ? ownedKeys : new Set(ownedKeys);
+    const removedNames = [];
+
+    for (const [itemKey, entry] of Array.from(bucket.entries())) {
+      const entryAppId = Number(entry.appId || String(itemKey).split(':')[0] || 0);
+      if (!loadedSet.has(entryAppId)) continue;
+      if (!ownedSet.has(itemKey)) {
+        bucket.delete(itemKey);
+        removedNames.push(entry.marketHashName || itemKey);
+      }
+    }
+
+    if (removedNames.length > 0) {
+      if (bucket.size === 0) {
+        this.accountCaches.delete(key);
+      }
+      this.flushToDisk();
+      logger.info(
+        'pricing',
+        `Deleted saved price & trend history for ${removedNames.length} sold-out item(s): ${removedNames
+          .slice(0, 5)
+          .join(', ')}${removedNames.length > 5 ? '...' : ''}`
+      );
+    }
+
+    return { removedCount: removedNames.length, removedNames };
   }
 
   async _rateLimitWait() {
@@ -265,56 +445,69 @@ export class PricingEngine {
   }
 
   /**
-   * Synchronously read cached market summary (if fresh) without hitting Steam.
+   * Synchronously read saved market summary (even across restarts!) without hitting Steam.
    */
-  getCachedSummary(appId, marketHashName, lookbackDays = null) {
+  getCachedSummary(appId, marketHashName, lookbackDays = null, { requireFresh = false } = {}) {
     const config = this.configStore.getConfig();
     const days = lookbackDays ?? config.pricing.lookbackDays ?? 7;
     const ttlMs = (config.general.priceCacheTtlMinutes || 30) * 60 * 1000;
-    const entry = this.cache.get(`${appId}:${marketHashName}`);
-    if (!entry || Date.now() - entry.fetchedAt >= ttlMs) {
+    const bucket = this._getBucket(null, false);
+    if (!bucket) return null;
+
+    const entry = bucket.get(`${appId}:${marketHashName}`);
+    if (!entry) return null;
+    if (!config.general.demoMode && entry.currency && entry.currency !== (config.general.currency || 1)) {
       return null;
     }
+
+    const isStale = Date.now() - entry.fetchedAt >= ttlMs;
+    if (requireFresh && isStale) {
+      return null;
+    }
+
     const history = entry.allPoints.length > 0 ? analyzePriceHistory(entry.allPoints, days) : null;
     return {
       history,
       overview: entry.overview,
       hasFullHistory: entry.allPoints.length > 0,
       fetchedAt: new Date(entry.fetchedAt).toISOString(),
+      isStale,
     };
   }
 
   /**
-   * Fetch Steam Market price history and/or overview with caching & rate limiting.
+   * Fetch Steam Market price history and/or overview with persistent per-account caching & rate limiting.
    */
   async getMarketData(
     appId,
     marketHashName,
-    { needHistory = true, needOverview = true, demoPriceHint = null, lookbackDays = null } = {}
+    { needHistory = true, needOverview = true, demoPriceHint = null, lookbackDays = null, forceRefresh = false } = {}
   ) {
     const config = this.configStore.getConfig();
     const days = lookbackDays ?? config.pricing.lookbackDays ?? 7;
     const cacheKey = `${appId}:${marketHashName}`;
     const ttlMs = (config.general.priceCacheTtlMinutes || 30) * 60 * 1000;
+    const currency = config.general.currency || 1;
+    const accKey = this.getActiveAccountCacheKey();
+    const bucket = this._getBucket(accKey, true);
 
-    let entry = this.cache.get(cacheKey);
-    const isFresh = entry && Date.now() - entry.fetchedAt < ttlMs;
-
-    if (!isFresh) {
-      entry = {
-        fetchedAt: Date.now(),
-        allPoints: [],
-        overview: null,
-        hasHistory: false,
-        hasOverview: false,
-      };
-    }
+    const prevEntry = bucket.get(cacheKey);
+    const sameCurrency = !prevEntry?.currency || prevEntry.currency === currency || config.general.demoMode;
+    const isFresh = Boolean(
+      !forceRefresh && prevEntry && sameCurrency && Date.now() - prevEntry.fetchedAt < ttlMs
+    );
 
     // Demo Mode: synthesize realistic 365-day history without hitting Steam servers
     if (config.general.demoMode) {
-      if (!isFresh || !entry.hasHistory) {
-        entry = this._buildDemoCacheEntry(marketHashName, demoPriceHint);
-        this.cache.set(cacheKey, entry);
+      let entry = prevEntry;
+      if (!isFresh || !entry?.hasHistory) {
+        entry = {
+          appId: Number(appId),
+          marketHashName,
+          currency,
+          ...this._buildDemoCacheEntry(marketHashName, demoPriceHint),
+        };
+        bucket.set(cacheKey, entry);
       }
       return {
         history: analyzePriceHistory(entry.allPoints, days),
@@ -325,7 +518,19 @@ export class PricingEngine {
       };
     }
 
-    const currency = config.general.currency || 1;
+    let entry = isFresh
+      ? prevEntry
+      : {
+          appId: Number(appId),
+          marketHashName,
+          currency,
+          fetchedAt: Date.now(),
+          allPoints: [],
+          overview: null,
+          hasHistory: false,
+          hasOverview: false,
+        };
+
     let updated = false;
 
     if (needHistory && !entry.hasHistory && this.steamClient.isLoggedIn()) {
@@ -360,9 +565,14 @@ export class PricingEngine {
       }
     }
 
-    if (updated || !isFresh) {
+    // If Steam refresh failed (e.g. offline/429), fall back to previously saved disk data instead of losing it
+    if (!updated && !isFresh && prevEntry && sameCurrency) {
+      entry = prevEntry;
+    } else if (updated) {
       entry.fetchedAt = Date.now();
-      this.cache.set(cacheKey, entry);
+      entry.currency = currency;
+      bucket.set(cacheKey, entry);
+      this._scheduleSave();
     }
 
     return {

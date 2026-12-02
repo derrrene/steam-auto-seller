@@ -48,6 +48,7 @@ async function bootstrap() {
     logger.info('server', `${reason} — shutting down cleanly...`);
     timedSellManager.stopTicker();
     confirmationManager.stopPolling();
+    pricingEngine.flushToDisk();
     steamClient.disconnect();
     setTimeout(() => process.exit(0), 400);
   };
@@ -181,6 +182,7 @@ async function bootstrap() {
   });
   autoSeller.on('status', (st) => broadcast('sellerStatus', st));
   autoSeller.on('priceProgress', (ev) => broadcast('priceProgress', ev));
+  autoSeller.on('inventoryUpdated', (inv) => broadcast('inventoryUpdated', inv));
   confirmationManager.on('updated', (st) => broadcast('confirmations', st));
   updater.on('status', (st) => broadcast('updateStatus', st));
   timedSellManager.on('updated', (st) => broadcast('timedSells', st));
@@ -223,7 +225,7 @@ async function bootstrap() {
       const prevDemo = configStore.getConfig().general.demoMode;
       const updated = configStore.updateConfig(req.body || {});
       autoSeller.syncSchedule();
-      if (prevCurrency !== updated.general.currency || prevDemo !== updated.general.demoMode) {
+      if (prevCurrency !== updated.general.currency) {
         pricingEngine.clearCache();
       }
       if (prevDemo !== updated.general.demoMode) {
@@ -362,6 +364,7 @@ async function bootstrap() {
     try {
       const wasActive = configStore.getActiveAccountId() === req.params.id;
       const accounts = configStore.deleteAccount(req.params.id);
+      pricingEngine.deleteAccountCache(req.params.id);
       if (wasActive) {
         confirmationManager.stopPolling();
         steamClient.disconnect();
@@ -409,6 +412,7 @@ async function bootstrap() {
     steamClient.disconnect();
     confirmationManager.stopPolling();
     autoSeller.clearCachedViews();
+    pricingEngine.clearCache('__all__');
     const accounts = configStore.clearSecrets();
     broadcast('accountsUpdated', accounts);
     broadcast('inventoryUpdated', null);
@@ -522,6 +526,22 @@ async function bootstrap() {
   app.post('/api/inventory/fetch-prices/stop', (_req, res) => {
     autoSeller.stopPriceFetch();
     res.json({ ok: true });
+  });
+
+  app.post('/api/inventory/sell', async (req, res) => {
+    try {
+      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      const result = await autoSeller.sellFromInventory(items);
+      res.json({
+        ok: true,
+        result,
+        inventory: autoSeller.lastFullInventory,
+        history: configStore.getHistory(),
+        confirmations: confirmationManager.getState(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
   });
 
   app.post('/api/market/history', async (req, res) => {
@@ -670,9 +690,19 @@ async function bootstrap() {
     res.json({ ok: true, message: 'Restarting server...' });
     logger.info('updater', 'Restarting server to load updated files...');
     setTimeout(() => {
+      pricingEngine.flushToDisk();
       steamClient.disconnect();
       process.exit(42);
     }, 350);
+  });
+
+  process.on('SIGINT', () => {
+    pricingEngine.flushToDisk();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    pricingEngine.flushToDisk();
+    process.exit(0);
   });
 
   app.post('/api/system/shutdown', (_req, res) => {
