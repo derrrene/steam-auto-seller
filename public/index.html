@@ -419,7 +419,7 @@
               <div>
                 <h2 id="timedFormHeading">Create Timed Sell Schedule</h2>
                 <p class="muted">
-                  Automatically turns the server on early (via Windows Task Scheduler), sells up to your item cap at the exact time, confirms under your safety cap, and turns the server back off.
+                  Automatically turns the server on early (via Windows Task Scheduler or Linux systemd/cron), sells up to your item cap at the exact time, confirms under your safety cap, and turns the server back off.
                 </p>
               </div>
               <button type="button" class="btn secondary btn-sm hidden" id="btnTimedResetForm">New Job</button>
@@ -429,7 +429,7 @@
               <input type="hidden" id="timedJobId" value="" />
               <label class="field">
                 <span>Schedule Name</span>
-                <input type="text" id="timedJobName" placeholder="e.g. Daily 100 Bananas @ 11:00 AM" required />
+                <input type="text" id="timedJobName" value="" required />
               </label>
 
               <div class="form-row-2">
@@ -460,7 +460,7 @@
 
                 <label class="field">
                   <span>Max Items to Sell Per Run</span>
-                  <input type="number" id="timedJobMaxItems" min="1" max="100000" value="100" required />
+                  <input type="number" id="timedJobMaxItems" min="1" max="100000" value="" required />
                 </label>
               </div>
 
@@ -468,13 +468,15 @@
                 <div class="form-row-2">
                   <label class="field">
                     <span>Exact Item Name</span>
-                    <input type="text" id="timedJobTargetItem" list="timedInventoryItemList" placeholder="e.g. Banana" value="Banana" />
-                    <datalist id="timedInventoryItemList"></datalist>
+                    <select id="timedJobTargetItem">
+                      <option value="">-- Select an item --</option>
+                    </select>
+                    <input type="text" id="timedJobTargetItemCustom" class="hidden" value="" style="margin-top:6px" />
                   </label>
 
                   <label class="field">
                     <span>Keep At Least (0 = sell all)</span>
-                    <input type="number" id="timedJobKeepAtLeast" min="0" max="1000000" value="0" />
+                    <input type="number" id="timedJobKeepAtLeast" min="0" max="1000000" value="" />
                   </label>
                 </div>
 
@@ -489,8 +491,8 @@
 
                   <label class="field" id="timedFixedPriceField">
                     <span>Fixed Price (<span id="timedCurrencySym">$</span> Buyer Pays)</span>
-                    <input type="number" id="timedJobFixedPrice" min="0.03" max="10000" step="0.01" value="0.03" />
-                    <small class="muted" id="timedFixedFeeHint">Buyer pays $0.03 &rarr; You receive $0.01</small>
+                    <input type="number" id="timedJobFixedPrice" min="0.03" max="10000" step="0.01" value="" />
+                    <small class="muted" id="timedFixedFeeHint"></small>
                   </label>
                 </div>
               </div>
@@ -508,17 +510,17 @@
 
                 <label class="field">
                   <span>Sell Time (Local)</span>
-                  <input type="time" id="timedJobSellTime" value="11:00" required />
+                  <input type="time" id="timedJobSellTime" value="" required />
                 </label>
               </div>
 
               <label class="field">
                 <span>Turn Server On Early (Minutes)</span>
-                <input type="number" id="timedJobWarmup" min="0" max="60" value="5" required />
+                <input type="number" id="timedJobWarmup" min="0" max="60" value="" required />
               </label>
 
               <div class="timed-preview-pill" id="timedPreviewText">
-                Server wakes up at <strong>10:55</strong> &rarr; sells up to <strong>100</strong> items at <strong>11:00</strong> &rarr; turns back off when finished.
+                Fill in the schedule fields above to preview when the server will start and sell.
               </div>
 
               <label class="field">
@@ -532,7 +534,7 @@
 
               <label class="inline-check">
                 <input type="checkbox" id="timedJobWindowsTask" checked />
-                <span>Register Windows Task Scheduler job (turns server on even when app is closed)</span>
+                <span id="timedJobOsTaskLabel">Register OS auto-start task (turns server on even when app is closed)</span>
               </label>
 
               <label class="inline-check">

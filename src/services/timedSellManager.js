@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -66,6 +67,11 @@ export function getWindowsTaskName(jobId) {
   return `SteamAutoSeller_Job_${safe}`;
 }
 
+export function getLinuxUnitBaseName(jobId) {
+  const safe = String(jobId || '').replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase();
+  return `steam-auto-seller-job-${safe}`;
+}
+
 /**
  * Build safe schtasks.exe arguments for registering a Timed Sell job on Windows.
  */
@@ -84,6 +90,99 @@ export function buildWindowsSchtasksArgs(job, commandString) {
     args.push('/SC', 'DAILY');
   }
   return args;
+}
+
+/**
+ * Build Linux systemd --user service and timer unit files for a Timed Sell job.
+ */
+export function buildLinuxSystemdUnitFiles(
+  job,
+  { nodePath = process.execPath, rootDir = ROOT_DIR, now = new Date() } = {}
+) {
+  const baseName = getLinuxUnitBaseName(job.id);
+  const safeId = String(job.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const warmup = computeWarmupTime(job.sellTime, job.warmupMinutes);
+  const [hh, mm] = warmup.split(':');
+
+  let onCalendar = `*-*-* ${hh}:${mm}:00`;
+  if (job.frequency === 'weekdays') {
+    onCalendar = `Mon..Fri *-*-* ${hh}:${mm}:00`;
+  } else if (job.frequency === 'weekends') {
+    onCalendar = `Sat,Sun *-*-* ${hh}:${mm}:00`;
+  } else if (job.frequency === 'once') {
+    const target = new Date(now.getTime());
+    target.setHours(Number(hh), Number(mm), 0, 0);
+    if (target.getTime() <= now.getTime()) {
+      target.setDate(target.getDate() + 1);
+    }
+    const yyyy = target.getFullYear();
+    const mo = String(target.getMonth() + 1).padStart(2, '0');
+    const dd = String(target.getDate()).padStart(2, '0');
+    onCalendar = `${yyyy}-${mo}-${dd} ${hh}:${mm}:00`;
+  }
+
+  const serverJs = path.posix.join(String(rootDir).replace(/\\/g, '/'), 'src', 'server.js');
+  const serviceContent = [
+    '[Unit]',
+    `Description=Steam Auto-Seller Timed Job (${job.name || safeId})`,
+    '',
+    '[Service]',
+    'Type=oneshot',
+    `WorkingDirectory=${rootDir}`,
+    `ExecStart="${nodePath}" "${serverJs}" --run-job ${safeId}`,
+    '',
+  ].join('\n');
+
+  const timerContent = [
+    '[Unit]',
+    `Description=Schedule for Steam Auto-Seller Timed Job (${job.name || safeId})`,
+    '',
+    '[Timer]',
+    `OnCalendar=${onCalendar}`,
+    'Persistent=false',
+    '',
+    '[Install]',
+    'WantedBy=timers.target',
+    '',
+  ].join('\n');
+
+  return {
+    baseName,
+    serviceName: `${baseName}.service`,
+    timerName: `${baseName}.timer`,
+    onCalendar,
+    serviceContent,
+    timerContent,
+  };
+}
+
+/**
+ * Build a crontab line fallback for Linux systems without systemd --user.
+ */
+export function buildLinuxCronLine(job, { nodePath = process.execPath, rootDir = ROOT_DIR } = {}) {
+  const safeId = String(job.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const marker = getWindowsTaskName(safeId);
+  const warmup = computeWarmupTime(job.sellTime, job.warmupMinutes);
+  const [hh, mm] = warmup.split(':').map((n) => String(Number(n)));
+  const dow = job.frequency === 'weekdays' ? '1-5' : job.frequency === 'weekends' ? '0,6' : '*';
+  const serverJs = path.posix.join(String(rootDir).replace(/\\/g, '/'), 'src', 'server.js');
+  return `${mm} ${hh} * * ${dow} cd "${rootDir}" && "${nodePath}" "${serverJs}" --run-job ${safeId} >/dev/null 2>&1 # ${marker}`;
+}
+
+function writeCrontabText(text) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('crontab', ['-'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (d) => {
+      stderr += String(d);
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(stderr.trim() || `crontab exited with code ${code}`));
+    });
+    child.stdin.end(text);
+  });
 }
 
 export class TimedSellManager extends EventEmitter {
@@ -115,7 +214,9 @@ export class TimedSellManager extends EventEmitter {
     }));
 
     return {
+      platform: process.platform,
       isWindows: process.platform === 'win32',
+      isLinux: process.platform === 'linux',
       jobs,
       activeRun: this.activeRun ? { ...this.activeRun } : null,
     };
@@ -134,21 +235,11 @@ export class TimedSellManager extends EventEmitter {
   }
 
   /**
-   * Register, update, or remove the Windows Scheduled Task for a timed sell job.
+   * Register, update, or remove the OS auto-start task (Windows Task Scheduler or Linux systemd/cron).
    */
   async syncWindowsTask(job) {
     const taskName = getWindowsTaskName(job.id);
     const warmupTime = computeWarmupTime(job.sellTime, job.warmupMinutes);
-
-    if (process.platform !== 'win32') {
-      this.taskSyncStatus.set(job.id, {
-        synced: false,
-        taskName,
-        warmupTime,
-        error: 'Windows Task Scheduler is only available on Windows',
-      });
-      return this.taskSyncStatus.get(job.id);
-    }
 
     if (!job.enabled || !job.autoStartWithWindowsTask) {
       await this.deleteWindowsTask(job.id);
@@ -158,49 +249,168 @@ export class TimedSellManager extends EventEmitter {
         warmupTime,
         error: null,
       });
+      this._emitState();
       return this.taskSyncStatus.get(job.id);
     }
 
-    const cmd = this._getLauncherCommand(job.id);
-    const args = buildWindowsSchtasksArgs(job, cmd);
+    if (process.platform === 'win32') {
+      const cmd = this._getLauncherCommand(job.id);
+      const args = buildWindowsSchtasksArgs(job, cmd);
 
-    try {
-      await execFileAsync('schtasks.exe', args, { timeout: 10000 });
-      logger.success(
-        'timed-sell',
-        `Scheduled Windows auto-start task "${taskName}" for ${warmupTime} (${job.frequency}, sells at ${job.sellTime})`
-      );
-      this.taskSyncStatus.set(job.id, {
-        synced: true,
-        taskName,
-        warmupTime,
-        error: null,
-      });
-    } catch (err) {
-      const msg = err.stderr?.trim() || err.message;
-      logger.warn('timed-sell', `Could not register Windows task "${taskName}": ${msg}`);
-      this.taskSyncStatus.set(job.id, {
-        synced: false,
-        taskName,
-        warmupTime,
-        error: msg,
-      });
+      try {
+        await execFileAsync('schtasks.exe', args, { timeout: 10000 });
+        logger.success(
+          'timed-sell',
+          `Scheduled Windows auto-start task "${taskName}" for ${warmupTime} (${job.frequency}, sells at ${job.sellTime})`
+        );
+        this.taskSyncStatus.set(job.id, {
+          synced: true,
+          taskName,
+          warmupTime,
+          backend: 'windows_schtasks',
+          error: null,
+        });
+      } catch (err) {
+        const msg = err.stderr?.trim() || err.message;
+        logger.warn('timed-sell', `Could not register Windows task "${taskName}": ${msg}`);
+        this.taskSyncStatus.set(job.id, {
+          synced: false,
+          taskName,
+          warmupTime,
+          error: msg,
+        });
+      }
+
+      this._emitState();
+      return this.taskSyncStatus.get(job.id);
     }
 
+    if (process.platform === 'linux') {
+      const result = await this._syncLinuxTask(job, taskName, warmupTime);
+      this.taskSyncStatus.set(job.id, result);
+      this._emitState();
+      return result;
+    }
+
+    this.taskSyncStatus.set(job.id, {
+      synced: false,
+      taskName,
+      warmupTime,
+      error: 'OS auto-start is supported on Windows and Linux',
+    });
     this._emitState();
     return this.taskSyncStatus.get(job.id);
   }
 
-  async deleteWindowsTask(jobId) {
-    if (process.platform !== 'win32') return;
-    const taskName = getWindowsTaskName(jobId);
+  async _syncLinuxTask(job, taskName, warmupTime) {
+    // 1. Prefer systemd --user timers on modern Linux desktops/servers
     try {
-      await execFileAsync('schtasks.exe', ['/Delete', '/TN', taskName, '/F'], { timeout: 10000 });
-      logger.info('timed-sell', `Removed Windows scheduled task "${taskName}".`);
+      const units = buildLinuxSystemdUnitFiles(job);
+      const systemdDir = path.join(os.homedir(), '.config', 'systemd', 'user');
+      fs.mkdirSync(systemdDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(systemdDir, units.serviceName), units.serviceContent, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.writeFileSync(path.join(systemdDir, units.timerName), units.timerContent, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      await execFileAsync('systemctl', ['--user', 'daemon-reload'], { timeout: 10000 });
+      await execFileAsync('systemctl', ['--user', 'enable', '--now', units.timerName], { timeout: 10000 });
+      logger.success(
+        'timed-sell',
+        `Scheduled Linux systemd user timer "${units.timerName}" for ${warmupTime} (${job.frequency}, sells at ${job.sellTime})`
+      );
+      return {
+        synced: true,
+        taskName: units.timerName,
+        warmupTime,
+        backend: 'linux_systemd',
+        error: null,
+      };
     } catch {
-      // Task may not exist yet — safe to ignore
+      // Fall back to user crontab if systemd --user is unavailable (e.g. WSL / minimal distro)
     }
-    this.taskSyncStatus.delete(jobId);
+
+    try {
+      const cronLine = buildLinuxCronLine(job);
+      let existing = '';
+      try {
+        const res = await execFileAsync('crontab', ['-l'], { timeout: 8000 });
+        existing = String(res.stdout || '');
+      } catch {
+        existing = '';
+      }
+      const marker = `# ${taskName}`;
+      const lines = existing
+        .split(/\r?\n/)
+        .filter((l) => l.trim() && !l.includes(marker));
+      lines.push(cronLine);
+      await writeCrontabText(`${lines.join('\n')}\n`);
+      logger.success(
+        'timed-sell',
+        `Scheduled Linux cron job "${taskName}" for ${warmupTime} (${job.frequency}, sells at ${job.sellTime})`
+      );
+      return {
+        synced: true,
+        taskName,
+        warmupTime,
+        backend: 'linux_cron',
+        error: null,
+      };
+    } catch (err) {
+      const msg = err.stderr?.trim() || err.message;
+      logger.warn('timed-sell', `Could not register Linux schedule "${taskName}": ${msg}`);
+      return {
+        synced: false,
+        taskName,
+        warmupTime,
+        error: msg,
+      };
+    }
+  }
+
+  async deleteWindowsTask(jobId) {
+    const taskName = getWindowsTaskName(jobId);
+
+    if (process.platform === 'win32') {
+      try {
+        await execFileAsync('schtasks.exe', ['/Delete', '/TN', taskName, '/F'], { timeout: 10000 });
+        logger.info('timed-sell', `Removed Windows scheduled task "${taskName}".`);
+      } catch {
+        // Task may not exist yet — safe to ignore
+      }
+      this.taskSyncStatus.delete(jobId);
+      return;
+    }
+
+    if (process.platform === 'linux') {
+      const baseName = getLinuxUnitBaseName(jobId);
+      const systemdDir = path.join(os.homedir(), '.config', 'systemd', 'user');
+      try {
+        await execFileAsync('systemctl', ['--user', 'disable', '--now', `${baseName}.timer`], {
+          timeout: 8000,
+        });
+      } catch {}
+      try {
+        fs.rmSync(path.join(systemdDir, `${baseName}.timer`), { force: true });
+        fs.rmSync(path.join(systemdDir, `${baseName}.service`), { force: true });
+        await execFileAsync('systemctl', ['--user', 'daemon-reload'], { timeout: 8000 }).catch(() => {});
+      } catch {}
+
+      try {
+        const res = await execFileAsync('crontab', ['-l'], { timeout: 8000 });
+        const marker = `# ${taskName}`;
+        const lines = String(res.stdout || '').split(/\r?\n/);
+        const filtered = lines.filter((l) => !l.includes(marker));
+        if (filtered.length !== lines.length) {
+          const clean = filtered.filter((l) => l.trim());
+          await writeCrontabText(clean.length > 0 ? `${clean.join('\n')}\n` : '');
+        }
+      } catch {}
+      this.taskSyncStatus.delete(jobId);
+    }
   }
 
   async syncAllWindowsTasks() {

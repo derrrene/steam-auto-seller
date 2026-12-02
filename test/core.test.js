@@ -29,6 +29,8 @@ import { AutoSellerService } from '../src/services/autoSeller.js';
 import { extractPriceFromConfirmation } from '../src/services/confirmationManager.js';
 import { encryptSecretsPayload, decryptSecretsPayload, normalizeTimedSellJob } from '../src/services/configStore.js';
 import {
+  buildLinuxCronLine,
+  buildLinuxSystemdUnitFiles,
   buildWindowsSchtasksArgs,
   computeWarmupTime,
   computeWarmupWaitMs,
@@ -353,6 +355,22 @@ test('Timed sell warmup math and Windows Task Scheduler arguments', () => {
   assert.equal(specificJob.pricingMode, 'fixed');
   assert.equal(specificJob.fixedPriceUsd, 0.03);
   assert.equal(specificJob.keepAtLeast, 0);
+
+  // Linux systemd --user & cron builders
+  const units = buildLinuxSystemdUnitFiles(
+    { id: 'bananas11am', name: 'Daily Bananas', sellTime: '11:00', warmupMinutes: 5, frequency: 'weekdays' },
+    { nodePath: '/usr/bin/node', rootDir: '/opt/steam-auto-seller' }
+  );
+  assert.equal(units.timerName, 'steam-auto-seller-job-bananas11am.timer');
+  assert.equal(units.onCalendar, 'Mon..Fri *-*-* 10:55:00');
+  assert.ok(units.serviceContent.includes('--run-job bananas11am'));
+
+  const cronLine = buildLinuxCronLine(
+    { id: 'bananas11am', sellTime: '11:00', warmupMinutes: 5, frequency: 'weekends' },
+    { nodePath: '/usr/bin/node', rootDir: '/opt/steam-auto-seller' }
+  );
+  assert.ok(cronLine.startsWith('55 10 * * 0,6 '));
+  assert.ok(cronLine.includes('# SteamAutoSeller_Job_bananas11am'));
 });
 
 test('PricingEngine persists per-account prices & trends to disk and deletes sold-out items', async () => {

@@ -46,6 +46,20 @@ This downloads the repo to `C:\Users\<YourName>\Steam-Auto-Seller`, installs Nod
 
 Remove via **Windows Settings → Installed Apps → Steam Auto-Seller**, the **Uninstall Steam Auto-Seller** Start Menu shortcut, or by double-clicking `uninstall.bat` in the install folder. The uninstaller stops the app, deletes scheduled tasks, shortcuts, registry entry, and app files, and lets you choose whether to keep your settings and encrypted accounts (backed up so reinstalling restores them automatically) or delete everything.
 
+## Install & Uninstall (Linux)
+
+### Quick install (bash)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/derrrene/steam-auto-seller/main/install.sh | bash
+```
+
+This installs to `~/Steam-Auto-Seller`, checks/installs Node.js 18+, runs `npm install`, creates `start.sh` (with single-instance protection and automatic browser open), and adds **Steam Auto-Seller** and **Uninstall Steam Auto-Seller** icons to your Applications menu (and Desktop if present). Timed Sells automatically use **`systemd --user` timers** (falling back to `cron`) to wake the server early, sell on time, and shut back down.
+
+### Uninstall (Linux)
+
+Launch **Uninstall Steam Auto-Seller** from your Applications menu or run `~/Steam-Auto-Seller/uninstall.sh` (`--keep-settings` or `--remove-all` supported). It stops the server, removes all `systemd --user` timers / `cron` entries, desktop shortcuts, icon, and app folder, with the same optional backup of settings and encrypted accounts.
+
 ## Usage
 
 ### 1. Test your filters first

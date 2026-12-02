@@ -18,6 +18,9 @@ const state = {
   selectedAssetIds: new Set(),
   selectedInvKeys: new Set(),
   directSellDraft: [],
+  timedGameItems: {},
+  timedGameItemsLoading: new Set(),
+  timedFormInitialized: false,
   chartItem: null,
   chartData: null,
   chartTimeframe: '30d',
@@ -156,6 +159,9 @@ document.querySelectorAll('.nav-btn').forEach((btn) => {
       (state.steam?.status === 'connected' || state.config?.general?.demoMode)
     ) {
       triggerLoadInventory(true);
+    }
+    if (activeTab === 'timed') {
+      populateTimedItemDropdown({ preserveValue: true, fetchIfMissing: true });
     }
   });
 });
@@ -1033,21 +1039,124 @@ function computeWarmupPreview(sellTime, warmupMins) {
   return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
 }
 
+function getSelectedTimedTargetItem() {
+  const sel = document.getElementById('timedJobTargetItem');
+  const custom = document.getElementById('timedJobTargetItemCustom');
+  if (!sel) return '';
+  if (sel.value === '__custom__') {
+    return (custom?.value || '').trim();
+  }
+  return (sel.value || '').trim();
+}
+
+function getTimedItemsForPlugin(pluginId) {
+  const grouped = new Map();
+  for (const item of state.inventory?.items || []) {
+    if (!item.marketable || !item.marketHashName) continue;
+    if (pluginId && pluginId !== 'all' && item.pluginId !== pluginId) continue;
+    const amt = Math.max(1, Number(item.amount || 1));
+    if (!grouped.has(item.marketHashName)) {
+      grouped.set(item.marketHashName, { marketHashName: item.marketHashName, qty: amt });
+    } else {
+      grouped.get(item.marketHashName).qty += amt;
+    }
+  }
+  if (grouped.size > 0) {
+    return Array.from(grouped.values()).sort(
+      (a, b) => b.qty - a.qty || a.marketHashName.localeCompare(b.marketHashName)
+    );
+  }
+  const cached = state.timedGameItems[pluginId || 'all'];
+  return Array.isArray(cached) ? cached : [];
+}
+
+async function fetchTimedItemsForPlugin(pluginId) {
+  const key = pluginId || 'all';
+  if (state.timedGameItemsLoading.has(key)) return;
+  const ready = state.steam?.status === 'connected' || state.config?.general?.demoMode;
+  if (!ready) return;
+
+  state.timedGameItemsLoading.add(key);
+  try {
+    const res = await api(`/api/plugins/${encodeURIComponent(key)}/items`);
+    state.timedGameItems[key] = Array.isArray(res.items) ? res.items : [];
+    const currentPlugin = document.getElementById('timedJobPlugin')?.value || 'banana';
+    if (currentPlugin === key) {
+      populateTimedItemDropdown({ preserveValue: true, fetchIfMissing: false });
+    }
+  } catch {
+    // Keep dropdown usable with manual option if fetch fails
+  } finally {
+    state.timedGameItemsLoading.delete(key);
+  }
+}
+
+function populateTimedItemDropdown({ forcedValue = null, preserveValue = true, fetchIfMissing = true } = {}) {
+  const sel = document.getElementById('timedJobTargetItem');
+  const customInp = document.getElementById('timedJobTargetItemCustom');
+  if (!sel) return;
+
+  const pluginId = document.getElementById('timedJobPlugin')?.value || 'banana';
+  const prevVal = forcedValue !== null ? forcedValue : preserveValue ? sel.value : '';
+  const items = getTimedItemsForPlugin(pluginId);
+
+  const options = ['<option value="">-- Select an item --</option>'];
+  const knownNames = new Set();
+  for (const it of items) {
+    knownNames.add(it.marketHashName);
+    options.push(
+      `<option value="${esc(it.marketHashName)}">${esc(it.marketHashName)} (x${Number(it.qty || 1).toLocaleString()})</option>`
+    );
+  }
+
+  if (prevVal && prevVal !== '__custom__' && !knownNames.has(prevVal)) {
+    options.push(`<option value="${esc(prevVal)}">${esc(prevVal)}</option>`);
+  }
+  options.push('<option value="__custom__">Other (type item name)...</option>');
+  sel.innerHTML = options.join('');
+
+  if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
+    sel.value = prevVal;
+  } else {
+    sel.value = '';
+  }
+
+  if (customInp) {
+    customInp.classList.toggle('hidden', sel.value !== '__custom__');
+    if (sel.value !== '__custom__') customInp.value = '';
+  }
+
+  if (fetchIfMissing && items.length === 0) {
+    fetchTimedItemsForPlugin(pluginId);
+  }
+}
+
 function syncTimedSellModeFields() {
   const mode = document.getElementById('timedJobMode')?.value || 'specific_item';
   const pricingMode = document.getElementById('timedJobPricingMode')?.value || 'fixed';
   document.getElementById('timedSpecificFields')?.classList.toggle('hidden', mode !== 'specific_item');
   document.getElementById('timedFixedPriceField')?.classList.toggle('hidden', pricingMode !== 'fixed');
 
+  const sel = document.getElementById('timedJobTargetItem');
+  const customInp = document.getElementById('timedJobTargetItemCustom');
+  if (sel && customInp) {
+    customInp.classList.toggle('hidden', sel.value !== '__custom__');
+  }
+
   const cur = getActiveCurrency();
   const symEl = document.getElementById('timedCurrencySym');
   if (symEl) symEl.textContent = cur.symbol.trim() || cur.code;
 
-  const fixedVal = Math.max(0.03, Number(document.getElementById('timedJobFixedPrice')?.value || 0.03));
-  const netVal = estimateSellerReceivesUsd(fixedVal, 0.10);
+  const rawFixed = document.getElementById('timedJobFixedPrice')?.value ?? '';
   const feeHint = document.getElementById('timedFixedFeeHint');
   if (feeHint) {
-    feeHint.textContent = `Buyer pays ${formatUsd(fixedVal)} → You receive ${formatUsd(netVal)}`;
+    if (rawFixed === '' || !Number.isFinite(Number(rawFixed))) {
+      feeHint.textContent = '';
+    } else {
+      const fixedVal = Math.max(0.03, Number(rawFixed));
+      const netVal = estimateSellerReceivesUsd(fixedVal, 0.10);
+      feeHint.textContent = `Buyer pays ${formatUsd(fixedVal)} → You receive ${formatUsd(netVal)}`;
+    }
   }
 }
 
@@ -1055,15 +1164,25 @@ function updateTimedSellPreviewText() {
   syncTimedSellModeFields();
   const el = document.getElementById('timedPreviewText');
   if (!el) return;
+
   const mode = document.getElementById('timedJobMode')?.value || 'specific_item';
-  const targetItem = (document.getElementById('timedJobTargetItem')?.value || 'Banana').trim() || 'Banana';
+  const targetItem = getSelectedTimedTargetItem();
   const pricingMode = document.getElementById('timedJobPricingMode')?.value || 'fixed';
-  const fixedPrice = Math.max(0.03, Number(document.getElementById('timedJobFixedPrice')?.value || 0.03));
-  const keepAtLeast = Math.max(0, Number(document.getElementById('timedJobKeepAtLeast')?.value || 0));
-  const sellTime = document.getElementById('timedJobSellTime')?.value || '11:00';
-  const warmup = Number(document.getElementById('timedJobWarmup')?.value || 5);
-  const maxItems = Number(document.getElementById('timedJobMaxItems')?.value || 100);
+  const rawFixed = document.getElementById('timedJobFixedPrice')?.value ?? '';
+  const rawKeep = document.getElementById('timedJobKeepAtLeast')?.value ?? '';
+  const sellTime = document.getElementById('timedJobSellTime')?.value || '';
+  const rawWarmup = document.getElementById('timedJobWarmup')?.value ?? '';
+  const rawMax = document.getElementById('timedJobMaxItems')?.value ?? '';
   const shutdownMode = document.getElementById('timedJobShutdownMode')?.value || 'auto_started_only';
+
+  if (!sellTime || !rawMax) {
+    el.textContent = 'Fill in the schedule fields above to preview when the server will start and sell.';
+    return;
+  }
+
+  const maxItems = Math.max(1, Number(rawMax));
+  const warmup = rawWarmup === '' ? 0 : Math.max(0, Number(rawWarmup));
+  const keepAtLeast = rawKeep === '' ? 0 : Math.max(0, Number(rawKeep));
   const warmupTime = computeWarmupPreview(sellTime, warmup);
   const shutdownTxt =
     shutdownMode === 'never'
@@ -1072,12 +1191,21 @@ function updateTimedSellPreviewText() {
       ? 'turns server off after selling'
       : 'turns server back off if auto-started';
 
-  const whatTxt =
-    mode === 'specific_item'
-      ? `<strong>${esc(maxItems.toLocaleString())}</strong> &ldquo;${esc(targetItem)}&rdquo; at <strong>${
-          pricingMode === 'fixed' ? `${esc(formatUsd(fixedPrice))} fixed` : 'auto 7d price'
-        }</strong>${keepAtLeast > 0 ? ` (keep ${keepAtLeast})` : ' (sell all)'}`
-      : `<strong>${esc(maxItems.toLocaleString())}</strong> rule-matched item(s)`;
+  let whatTxt;
+  if (mode === 'specific_item') {
+    const itemLabel = targetItem ? `&ldquo;${esc(targetItem)}&rdquo;` : 'selected item';
+    const priceLabel =
+      pricingMode === 'fixed'
+        ? rawFixed !== '' && Number.isFinite(Number(rawFixed))
+          ? `${esc(formatUsd(Math.max(0.03, Number(rawFixed))))} fixed`
+          : 'fixed price'
+        : 'auto 7d price';
+    whatTxt = `<strong>${esc(maxItems.toLocaleString())}</strong> ${itemLabel} at <strong>${priceLabel}</strong>${
+      keepAtLeast > 0 ? ` (keep ${keepAtLeast})` : ' (sell all)'
+    }`;
+  } else {
+    whatTxt = `<strong>${esc(maxItems.toLocaleString())}</strong> rule-matched item(s)`;
+  }
 
   el.innerHTML = `Server turns on at <strong>${esc(warmupTime)}</strong> &rarr; sells up to ${whatTxt} at <strong>${esc(
     sellTime
@@ -1085,6 +1213,14 @@ function updateTimedSellPreviewText() {
 }
 
 function renderTimedSells() {
+  // Update OS auto-start checkbox label for Windows vs Linux
+  const osLabel = document.getElementById('timedJobOsTaskLabel');
+  if (osLabel) {
+    osLabel.textContent = state.timedSells?.isLinux
+      ? 'Register Linux systemd/cron auto-start task (turns server on even when app is closed)'
+      : 'Register Windows Task Scheduler job (turns server on even when app is closed)';
+  }
+
   // Sync Account & Plugin dropdowns in the Timed Sell form
   const accSel = document.getElementById('timedJobAccount');
   if (accSel) {
@@ -1099,21 +1235,21 @@ function renderTimedSells() {
 
   const plugSel = document.getElementById('timedJobPlugin');
   if (plugSel && state.plugins.length > 0) {
-    const prev = plugSel.value || 'banana';
+    const prev = plugSel.value || state.plugins[0]?.id || 'banana';
     plugSel.innerHTML =
       state.plugins.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('') +
       '<option value="all">All Enabled Games</option>';
     if (Array.from(plugSel.options).some((o) => o.value === prev)) plugSel.value = prev;
   }
 
-  // Populate inventory item autocomplete datalist for Specific Item mode
-  const dl = document.getElementById('timedInventoryItemList');
-  if (dl && state.inventory?.items) {
-    const names = Array.from(new Set(state.inventory.items.filter((i) => i.marketable).map((i) => i.marketHashName))).sort();
-    dl.innerHTML = names.map((n) => `<option value="${esc(n)}"></option>`).join('');
+  // Apply saved last-used defaults once on initial load (leaving Schedule Name & Exact Item Name blank)
+  if (!state.timedFormInitialized && state.config) {
+    state.timedFormInitialized = true;
+    resetTimedSellForm();
+  } else {
+    populateTimedItemDropdown({ preserveValue: true, fetchIfMissing: false });
+    updateTimedSellPreviewText();
   }
-
-  updateTimedSellPreviewText();
 
   // Active timed run banner
   const activeRun = state.timedSells?.activeRun;
@@ -1133,7 +1269,7 @@ function renderTimedSells() {
   const jobs = state.timedSells?.jobs || [];
   if (jobs.length === 0) {
     listEl.innerHTML =
-      '<div class="empty-cell">No timed sell schedules yet. Create one on the left (e.g. sell 100 "Banana" for $0.03 at 11:00 AM daily).</div>';
+      '<div class="empty-cell">No timed sell schedules yet. Create one on the left.</div>';
     return;
   }
 
@@ -1151,8 +1287,9 @@ function renderTimedSells() {
       const accLabel =
         j.accountId === 'all' ? 'All Saved Accounts' : j.accountId === 'active' ? 'Active Account' : accMap[j.accountId] || j.accountId;
       const gameLabel = j.pluginId === 'all' ? 'All Enabled Games' : plugMap[j.pluginId] || j.pluginId;
+      const osPrefix = state.timedSells?.isLinux ? 'Linux' : 'Windows';
       const winBadge = j.windowsTask?.synced
-        ? `<span class="plan-badge auto">Windows Auto-Start ${esc(j.warmupTime)}</span>`
+        ? `<span class="plan-badge auto">${osPrefix} Auto-Start ${esc(j.warmupTime)}</span>`
         : j.autoStartWithWindowsTask && j.enabled
         ? `<span class="plan-badge hold" title="${esc(j.windowsTask?.error || '')}">Task Pending</span>`
         : '<span class="tag-badge">In-App Only</span>';
@@ -1245,7 +1382,7 @@ function renderTimedSells() {
       document.getElementById('timedJobMode').value = job.mode || 'plugin_rules';
       document.getElementById('timedJobAccount').value = job.accountId || 'active';
       document.getElementById('timedJobPlugin').value = job.pluginId || 'banana';
-      document.getElementById('timedJobTargetItem').value = job.targetItemName || '';
+      populateTimedItemDropdown({ forcedValue: job.targetItemName || '', fetchIfMissing: true });
       document.getElementById('timedJobPricingMode').value = job.pricingMode || 'fixed';
       document.getElementById('timedJobFixedPrice').value = Number(job.fixedPriceUsd || 0.03).toFixed(2);
       document.getElementById('timedJobKeepAtLeast').value = job.keepAtLeast ?? 0;
@@ -1626,6 +1763,7 @@ document.getElementById('credentialsForm').addEventListener('submit', async (e) 
 [
   'timedJobMode',
   'timedJobTargetItem',
+  'timedJobTargetItemCustom',
   'timedJobPricingMode',
   'timedJobFixedPrice',
   'timedJobKeepAtLeast',
@@ -1638,21 +1776,44 @@ document.getElementById('credentialsForm').addEventListener('submit', async (e) 
   document.getElementById(id)?.addEventListener('change', updateTimedSellPreviewText);
 });
 
+document.getElementById('timedJobPlugin')?.addEventListener('change', () => {
+  populateTimedItemDropdown({ forcedValue: '', preserveValue: false, fetchIfMissing: true });
+  updateTimedSellPreviewText();
+});
+
 function resetTimedSellForm() {
+  const d = state.config?.timedSellDefaults || null;
   document.getElementById('timedJobId').value = '';
+  // Schedule Name & Exact Item Name are ALWAYS blank (never carried over from last used)
   document.getElementById('timedJobName').value = '';
-  document.getElementById('timedJobMode').value = 'specific_item';
-  document.getElementById('timedJobTargetItem').value = 'Banana';
-  document.getElementById('timedJobPricingMode').value = 'fixed';
-  document.getElementById('timedJobFixedPrice').value = '0.03';
-  document.getElementById('timedJobKeepAtLeast').value = 0;
-  document.getElementById('timedJobMaxItems').value = 100;
-  document.getElementById('timedJobSellTime').value = '11:00';
-  document.getElementById('timedJobWarmup').value = 5;
-  document.getElementById('timedJobFrequency').value = 'daily';
-  document.getElementById('timedJobShutdownMode').value = 'auto_started_only';
-  document.getElementById('timedJobWindowsTask').checked = true;
-  document.getElementById('timedJobEnabled').checked = true;
+  document.getElementById('timedJobMode').value = d?.mode || 'specific_item';
+
+  const accSel = document.getElementById('timedJobAccount');
+  if (accSel && d?.accountId && Array.from(accSel.options).some((o) => o.value === d.accountId)) {
+    accSel.value = d.accountId;
+  }
+
+  const plugSel = document.getElementById('timedJobPlugin');
+  if (plugSel && d?.pluginId && Array.from(plugSel.options).some((o) => o.value === d.pluginId)) {
+    plugSel.value = d.pluginId;
+  }
+
+  populateTimedItemDropdown({ forcedValue: '', preserveValue: false, fetchIfMissing: true });
+
+  document.getElementById('timedJobPricingMode').value = d?.pricingMode || 'fixed';
+  document.getElementById('timedJobFixedPrice').value =
+    d?.fixedPriceUsd !== undefined && d?.fixedPriceUsd !== null ? Number(d.fixedPriceUsd).toFixed(2) : '';
+  document.getElementById('timedJobKeepAtLeast').value =
+    d?.keepAtLeast !== undefined && d?.keepAtLeast !== null ? String(d.keepAtLeast) : '';
+  document.getElementById('timedJobMaxItems').value =
+    d?.maxItems !== undefined && d?.maxItems !== null ? String(d.maxItems) : '';
+  document.getElementById('timedJobSellTime').value = d?.sellTime || '';
+  document.getElementById('timedJobWarmup').value =
+    d?.warmupMinutes !== undefined && d?.warmupMinutes !== null ? String(d.warmupMinutes) : '';
+  document.getElementById('timedJobFrequency').value = d?.frequency || 'daily';
+  document.getElementById('timedJobShutdownMode').value = d?.shutdownMode || 'auto_started_only';
+  document.getElementById('timedJobWindowsTask').checked = d ? d.autoStartWithWindowsTask !== false : true;
+  document.getElementById('timedJobEnabled').checked = d ? d.enabled !== false : true;
   document.getElementById('timedFormHeading').textContent = 'Create Timed Sell Schedule';
   document.getElementById('btnTimedResetForm').classList.add('hidden');
   updateTimedSellPreviewText();
@@ -1663,11 +1824,18 @@ document.getElementById('btnTimedResetForm').addEventListener('click', resetTime
 document.getElementById('timedSellForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const mode = document.getElementById('timedJobMode').value;
-  const targetItemName = document.getElementById('timedJobTargetItem').value.trim();
+  const targetItemName = getSelectedTimedTargetItem();
   if (mode === 'specific_item' && !targetItemName) {
-    toast('Enter the exact item name (e.g. Banana) for Specific Item mode.', 'error');
+    toast('Select an item from the Exact Item Name dropdown first.', 'error');
     return;
   }
+  const pricingMode = document.getElementById('timedJobPricingMode').value;
+  const rawFixed = document.getElementById('timedJobFixedPrice').value;
+  if (mode === 'specific_item' && pricingMode === 'fixed' && (rawFixed === '' || Number(rawFixed) < 0.03)) {
+    toast('Enter a Fixed Price of at least 0.03.', 'error');
+    return;
+  }
+
   const payload = {
     id: document.getElementById('timedJobId').value || undefined,
     name: document.getElementById('timedJobName').value.trim(),
@@ -1675,13 +1843,13 @@ document.getElementById('timedSellForm').addEventListener('submit', async (e) =>
     accountId: document.getElementById('timedJobAccount').value,
     pluginId: document.getElementById('timedJobPlugin').value,
     targetItemName,
-    pricingMode: document.getElementById('timedJobPricingMode').value,
-    fixedPriceUsd: Number(document.getElementById('timedJobFixedPrice').value || 0.03),
-    keepAtLeast: Number(document.getElementById('timedJobKeepAtLeast').value || 0),
-    maxItems: Number(document.getElementById('timedJobMaxItems').value || 100),
+    pricingMode,
+    fixedPriceUsd: rawFixed === '' ? 0.03 : Number(rawFixed),
+    keepAtLeast: document.getElementById('timedJobKeepAtLeast').value === '' ? 0 : Number(document.getElementById('timedJobKeepAtLeast').value),
+    maxItems: Number(document.getElementById('timedJobMaxItems').value),
     frequency: document.getElementById('timedJobFrequency').value,
     sellTime: document.getElementById('timedJobSellTime').value,
-    warmupMinutes: Number(document.getElementById('timedJobWarmup').value || 5),
+    warmupMinutes: Number(document.getElementById('timedJobWarmup').value),
     shutdownMode: document.getElementById('timedJobShutdownMode').value,
     autoStartWithWindowsTask: document.getElementById('timedJobWindowsTask').checked,
     enabled: document.getElementById('timedJobEnabled').checked,
@@ -1689,10 +1857,11 @@ document.getElementById('timedSellForm').addEventListener('submit', async (e) =>
   try {
     const res = await api('/api/timed-sells', { method: 'POST', body: JSON.stringify(payload) });
     state.timedSells = res.timedSells;
+    if (res.config) state.config = res.config;
     resetTimedSellForm();
     renderTopAndSidebar();
     renderTimedSells();
-    toast('Saved timed sell schedule & synced Windows Task Scheduler!', 'success');
+    toast('Saved timed sell schedule & synced OS auto-start task!', 'success');
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -3087,6 +3256,7 @@ function connectSse() {
   });
   es.addEventListener('accountsUpdated', (e) => {
     state.accounts = JSON.parse(e.data);
+    state.timedGameItems = {};
     state.account =
       (state.accounts.accounts || []).find((a) => a.id === state.accounts.activeAccountId) || null;
     renderTopAndSidebar();

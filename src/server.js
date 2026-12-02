@@ -629,7 +629,64 @@ async function bootstrap() {
     try {
       const saved = configStore.upsertTimedSell(req.body || {});
       await timedSellManager.syncWindowsTask(saved);
-      res.json({ ok: true, job: saved, timedSells: timedSellManager.getState() });
+      const updatedCfg = configStore.getConfig();
+      broadcast('configUpdated', updatedCfg);
+      res.json({ ok: true, job: saved, config: updatedCfg, timedSells: timedSellManager.getState() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.get('/api/plugins/:id/items', async (req, res) => {
+    try {
+      const pluginId = String(req.params.id || '').trim();
+      const targetPlugins =
+        pluginId === 'all'
+          ? pluginManager.getAll()
+          : [pluginManager.get(pluginId)].filter(Boolean);
+      if (targetPlugins.length === 0) {
+        return res.status(404).json({ ok: false, error: 'Game plugin not found.' });
+      }
+
+      const config = configStore.getConfig();
+      if (!config.general.demoMode && !steamClient.isLoggedIn()) {
+        return res.json({ ok: true, items: [] });
+      }
+
+      const grouped = new Map();
+      for (const plugin of targetPlugins) {
+        let rawItems = [];
+        try {
+          if (config.general.demoMode) {
+            rawItems = typeof plugin.getDemoInventory === 'function' ? plugin.getDemoInventory() : [];
+          } else {
+            rawItems = await steamClient.getInventory(plugin.appId, plugin.contextId);
+          }
+        } catch {
+          continue;
+        }
+        for (const raw of rawItems) {
+          const parsed = plugin.parseItem(raw);
+          if (!parsed.marketable || !parsed.marketHashName) continue;
+          const key = `${plugin.id}:${parsed.marketHashName}`;
+          const amt = Math.max(1, Number(parsed.amount || 1));
+          if (!grouped.has(key)) {
+            grouped.set(key, {
+              pluginId: plugin.id,
+              appId: plugin.appId,
+              marketHashName: parsed.marketHashName,
+              qty: amt,
+            });
+          } else {
+            grouped.get(key).qty += amt;
+          }
+        }
+      }
+
+      const items = Array.from(grouped.values()).sort(
+        (a, b) => b.qty - a.qty || a.marketHashName.localeCompare(b.marketHashName)
+      );
+      res.json({ ok: true, items });
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message });
     }

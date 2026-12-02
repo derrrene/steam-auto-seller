@@ -48,6 +48,7 @@ export const DEFAULT_CONFIG = {
   plugins: {},
   disabledPlugins: [],
   timedSells: [],
+  timedSellDefaults: null,
 };
 
 const EMPTY_ACCOUNT_FIELDS = {
@@ -480,6 +481,23 @@ class ConfigStore {
     } else {
       this.config.timedSells.push(normalized);
     }
+    // Remember last-used Timed Sell settings as defaults (intentionally omitting name & targetItemName)
+    this.config.timedSellDefaults = {
+      mode: normalized.mode,
+      accountId: normalized.accountId,
+      pluginId: normalized.pluginId,
+      pricingMode: normalized.pricingMode,
+      fixedPriceUsd: normalized.fixedPriceUsd,
+      keepAtLeast: normalized.keepAtLeast,
+      maxItems: normalized.maxItems,
+      frequency: normalized.frequency,
+      sellTime: normalized.sellTime,
+      warmupMinutes: normalized.warmupMinutes,
+      shutdownMode: normalized.shutdownMode,
+      autoStartWithWindowsTask: normalized.autoStartWithWindowsTask,
+      enabled: normalized.enabled,
+    };
+
     this._saveJson(CONFIG_PATH, this.config);
     return this.getTimedSellById(normalized.id);
   }
