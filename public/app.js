@@ -440,8 +440,20 @@ function renderTopAndSidebar() {
   document.getElementById('btnStopSelling').classList.toggle('hidden', !seller?.isSelling);
 
   // Steam status sidebar
+  const isStandbyDisconnected =
+    steam.status === 'disconnected' && Boolean(state.cluster?.enabled && state.cluster?.role === 'standby');
   const dot = document.getElementById('steamDot');
-  dot.className = 'dot ' + (steam.status === 'connected' ? 'online' : steam.status === 'connecting' || steam.status === 'awaiting_guard' ? 'connecting' : steam.status === 'error' ? 'error' : 'offline');
+  dot.className =
+    'dot ' +
+    (steam.status === 'connected'
+      ? 'online'
+      : steam.status === 'connecting' || steam.status === 'awaiting_guard'
+      ? 'connecting'
+      : steam.status === 'error'
+      ? 'error'
+      : isStandbyDisconnected
+      ? 'standby'
+      : 'offline');
 
   const statusLabels = {
     connected: 'Connected to Steam',
@@ -450,20 +462,30 @@ function renderTopAndSidebar() {
     disconnected: 'Disconnected',
     error: 'Connection Error',
   };
-  document.getElementById('steamStatusText').textContent = statusLabels[steam.status] || steam.status;
-  document.getElementById('steamAccountMeta').textContent =
-    steam.personaName || steam.username
-      ? `${steam.personaName || steam.username}${steam.walletBalance !== null ? ` · Wallet ${formatUsd(steam.walletBalance)}` : ''}`
-      : cfg.general.demoMode
-      ? 'Running in Demo Mode'
-      : 'Not signed in';
+  const steamStatusTextEl = document.getElementById('steamStatusText');
+  steamStatusTextEl.textContent = isStandbyDisconnected
+    ? 'Standby (Primary Active)'
+    : statusLabels[steam.status] || steam.status;
+  steamStatusTextEl.title = steam.lastError || '';
+
+  document.getElementById('steamAccountMeta').textContent = isStandbyDisconnected
+    ? `${state.cluster?.leaderName || 'Primary PC'} holds Steam · Guard codes active`
+    : steam.personaName || steam.username
+    ? `${steam.personaName || steam.username}${steam.walletBalance !== null ? ` · Wallet ${formatUsd(steam.walletBalance)}` : ''}`
+    : cfg.general.demoMode
+    ? 'Running in Demo Mode'
+    : 'Not signed in';
 
   const sideConnectBtn = document.getElementById('btnSidebarConnect');
   if (sideConnectBtn) {
     const showConnect = steam.status === 'disconnected' || steam.status === 'error';
     sideConnectBtn.classList.toggle('hidden', !showConnect);
     const hasSaved = Boolean(state.account?.hasRefreshToken || state.account?.hasPassword);
-    sideConnectBtn.textContent = hasSaved ? 'Reconnect to Steam' : 'Sign In to Steam';
+    sideConnectBtn.textContent = isStandbyDisconnected
+      ? 'Connect Manually'
+      : hasSaved
+      ? 'Reconnect to Steam'
+      : 'Sign In to Steam';
   }
 
   // Sidebar multi-account switcher
@@ -5888,6 +5910,13 @@ function renderClusterSettings() {
             : n.roleMode === 'standby_only'
             ? '<span class="tag-badge">STANDBY ONLY</span>'
             : '<span class="plan-badge hold">STANDBY</span>';
+          const syncTag = n.isSelf
+            ? ''
+            : n.twoWay === true
+            ? '<span class="tag-badge" style="color:var(--green)" title="Both PCs can see each other over LAN">2-Way Synced</span>'
+            : n.twoWay === false
+            ? '<span class="plan-badge hold" title="This PC sees the peer, but the peer is not receiving heartbeats back — check firewall UDP port">1-Way Only</span>'
+            : '<span class="tag-badge" title="Update the peer PC to the latest version for 2-way sync verification">Peer Needs Update</span>';
           const seenTxt = n.isSelf
             ? 'This PC'
             : n.lastSeenMsAgo < 5000
@@ -5906,6 +5935,7 @@ function renderClusterSettings() {
               </div>
               <div class="badges-row">
                 ${n.isSelling ? '<span class="plan-badge hold">Selling Now</span>' : ''}
+                ${syncTag}
                 ${n.steamConnected ? '<span class="tag-badge" style="color:var(--green)">Steam Connected</span>' : '<span class="tag-badge">Steam Not Connected</span>'}
                 ${roleTag}
               </div>
@@ -5915,7 +5945,84 @@ function renderClusterSettings() {
         .join('');
     }
   }
+
+  // Two-way LAN diagnostics banner & stats
+  const diagBanner = document.getElementById('clusterDiagnosticBanner');
+  const diagStats = document.getElementById('clusterDiagStats');
+  const diag = c.diagnostics || {};
+  const udpPort = Number(c.udpPort || 34567);
+
+  if (diagBanner) {
+    const oneWayPeers = (c.nodes || []).filter((n) => !n.isSelf && n.twoWay === false);
+    const legacyPeers = (c.nodes || []).filter((n) => !n.isSelf && n.twoWay === null);
+    if (oneWayPeers.length > 0) {
+      const peer = oneWayPeers[0];
+      const isLinuxPeer = peer.platform === 'linux';
+      const fwCmd = isLinuxPeer
+        ? `<code>sudo ufw allow ${udpPort}/udp</code> (Ubuntu/Debian) or <code>sudo firewall-cmd --add-port=${udpPort}/udp --permanent &amp;&amp; sudo firewall-cmd --reload</code> (Fedora/RHEL)`
+        : `Allow inbound UDP port <code>${udpPort}</code> in Windows Defender Firewall`;
+      diagBanner.classList.remove('hidden');
+      diagBanner.innerHTML = `
+        <strong>1-Way LAN Visibility Detected:</strong> This PC receives heartbeats from <strong>${esc(
+          peer.nodeName
+        )}</strong> (${esc(peer.address)}), but <strong>${esc(
+        peer.nodeName
+      )}</strong> is not receiving replies back yet.<br />
+        <div style="margin-top:5px">
+          <strong>Fix on ${esc(peer.nodeName)}:</strong> Open inbound UDP port <code>${udpPort}</code>: ${fwCmd}. If it runs in Docker/container, publish <code>-p ${udpPort}:${udpPort}/udp</code>. You can also add this PC&rsquo;s LAN IP to <em>Direct Peer IPs</em> on ${esc(
+        peer.nodeName
+      )}.
+        </div>
+      `;
+    } else if (legacyPeers.length > 0) {
+      const peer = legacyPeers[0];
+      diagBanner.classList.remove('hidden');
+      diagBanner.innerHTML = `
+        <strong>Peer Update Recommended:</strong> <strong>${esc(
+          peer.nodeName
+        )}</strong> is running an older version of Steam Auto-Seller. Click <strong>Check Updates &rarr; Install Update &rarr; Restart Now</strong> on ${esc(
+        peer.nodeName
+      )} so both PCs verify 2-way LAN sync and share Steam sessions cleanly.
+      `;
+    } else if (diag.lastSendError) {
+      diagBanner.classList.remove('hidden');
+      diagBanner.innerHTML = `<strong>LAN Unicast Warning:</strong> Could not send UDP packet to ${esc(
+        diag.lastSendError
+      )}.`;
+    } else {
+      diagBanner.classList.add('hidden');
+      diagBanner.innerHTML = '';
+    }
+  }
+
+  if (diagStats) {
+    const sent = Number(diag.packetsSent || 0);
+    const recv = Number(diag.packetsReceived || 0);
+    diagStats.innerHTML = `UDP :<code>${udpPort}</code> · Heartbeats sent: <strong>${sent}</strong> · Received: <strong>${recv}</strong> · Encrypted with AES-256-GCM. Dashboard remains locked to <code>127.0.0.1</code>.`;
+  }
 }
+
+document.getElementById('btnClusterPing')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btnClusterPing');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Pinging...';
+  }
+  try {
+    const res = await api('/api/cluster/ping', { method: 'POST', body: JSON.stringify({}) });
+    if (res.cluster) state.cluster = res.cluster;
+    renderClusterSettings();
+    renderTopAndSidebar();
+    toast('Sent encrypted LAN heartbeat ping!', 'info');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Ping LAN Now';
+    }
+  }
+});
 
 document.getElementById('sidebarClusterPill')?.addEventListener('click', () => {
   openSettingsSubtab('cluster');
@@ -6181,6 +6288,7 @@ function connectSse() {
   es.addEventListener('clusterStatus', (e) => {
     state.cluster = JSON.parse(e.data);
     renderClusterSettings();
+    renderTopAndSidebar();
   });
   es.addEventListener('updateStatus', (e) => {
     const incoming = JSON.parse(e.data);

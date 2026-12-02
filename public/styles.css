@@ -217,6 +217,7 @@ a.btn {
 
 .dot.online { background: var(--green); box-shadow: 0 0 8px var(--green); }
 .dot.connecting { background: var(--amber); }
+.dot.standby { background: var(--accent); box-shadow: 0 0 6px rgba(102, 192, 244, 0.5); }
 .dot.offline { background: var(--muted); }
 .dot.error { background: var(--red); }
 

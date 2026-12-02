@@ -115,6 +115,7 @@ async function bootstrap() {
         : 0,
     }),
   });
+  steamClient.clusterCoordinator = clusterCoordinator;
   const confirmationManager = new ConfirmationManager(steamClient, configStore, { clusterCoordinator });
   autoSeller = new AutoSellerService({
     steamClient,
@@ -133,6 +134,8 @@ async function bootstrap() {
   let server = null;
   let autoLockInterval = null;
   let sseHeartbeatInterval = null;
+  let autoReconnectTimer = null;
+  let lastClusterRole = null;
   let shuttingDown = false;
 
   function setCsrfCookie(res) {
@@ -223,7 +226,16 @@ async function bootstrap() {
     }
   }
 
+  function clearAutoReconnectTimer() {
+    if (autoReconnectTimer) {
+      clearTimeout(autoReconnectTimer);
+      autoReconnectTimer = null;
+    }
+  }
+
   function performVaultLock(reason = 'Vault locked') {
+    clearAutoReconnectTimer();
+    lastClusterRole = null;
     activeSessions.clear();
     for (const client of sseClients) {
       client.authenticated = false;
@@ -238,10 +250,18 @@ async function bootstrap() {
     return vaultStatus;
   }
 
-  function tryAutoReconnectActiveAccount() {
+  function tryAutoReconnectActiveAccount({ force = false } = {}) {
     if (!configStore.isVaultUnlocked()) return;
     if (configStore.getConfig().general.demoMode) return;
-    if (steamClient.isLoggedIn() || timedSellManager.activeRun) return;
+    if (steamClient.isLoggedIn() || steamClient.status === 'connecting' || timedSellManager.activeRun) return;
+    if (!force && clusterCoordinator && !clusterCoordinator.shouldRunAutomation()) {
+      const leaderName = clusterCoordinator.getStatus().leaderName || 'Primary PC';
+      logger.info(
+        'steam',
+        `Standby mode — skipping automatic Steam login while "${leaderName}" is Primary (live Guard codes still work; will connect automatically on failover).`
+      );
+      return;
+    }
     const saved = configStore.getSecrets();
     const canAutoReconnect =
       Boolean(saved.refreshToken) || Boolean(saved.username && saved.password && saved.sharedSecret);
@@ -256,9 +276,24 @@ async function bootstrap() {
     }
   }
 
+  function scheduleAutoReconnectAfterClusterDiscovery({ delayMs = 1800 } = {}) {
+    clearAutoReconnectTimer();
+    const clusterCfg = configStore.getConfig().cluster || {};
+    if (clusterCfg.enabled === false) {
+      tryAutoReconnectActiveAccount();
+      return;
+    }
+    autoReconnectTimer = setTimeout(() => {
+      autoReconnectTimer = null;
+      tryAutoReconnectActiveAccount();
+    }, delayMs);
+    autoReconnectTimer.unref?.();
+  }
+
   function performCleanShutdown(reason = 'Shutdown requested', exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearAutoReconnectTimer();
     logger.info('server', `${reason} — shutting down cleanly...`);
 
     if (autoLockInterval) {
@@ -444,7 +479,20 @@ async function bootstrap() {
   confirmationManager.on('updated', (st) => broadcast('confirmations', st));
   updater.on('status', (st) => broadcast('updateStatus', st));
   timedSellManager.on('updated', (st) => broadcast('timedSells', st));
-  clusterCoordinator.on('updated', (st) => broadcast('clusterStatus', st));
+  clusterCoordinator.on('updated', (st) => {
+    broadcast('clusterStatus', st);
+    const prevRole = lastClusterRole;
+    lastClusterRole = st?.role || null;
+    if (st?.enabled && configStore.isVaultUnlocked()) {
+      // Automatic failover: Standby promoted to Primary -> connect to Steam automatically!
+      if (prevRole === 'standby' && st.role === 'primary') {
+        if (!steamClient.isLoggedIn() && steamClient.status !== 'connecting' && !timedSellManager.activeRun) {
+          logger.info('cluster', 'Failover promoted this PC to Primary — connecting to Steam automatically...');
+          tryAutoReconnectActiveAccount({ force: true });
+        }
+      }
+    }
+  });
   steamClient.on('status', () => clusterCoordinator.sendHeartbeat('heartbeat'));
   sdaManager.on('status', (st) => broadcast('sdaStatus', st));
 
@@ -545,7 +593,7 @@ async function bootstrap() {
       sdaManager.syncAllEmergencyUnlinkTokens();
       steamClient.syncSteamTimeOffset().catch(() => {});
       clusterCoordinator.start();
-      tryAutoReconnectActiveAccount();
+      scheduleAutoReconnectAfterClusterDiscovery();
       logger.success('vault', 'Master Passphrase vault initialized and unlocked.');
       res.json({ ok: true, vault, csrfToken });
     } catch (err) {
@@ -570,7 +618,7 @@ async function bootstrap() {
       sdaManager.syncAllEmergencyUnlinkTokens();
       steamClient.syncSteamTimeOffset().catch(() => {});
       clusterCoordinator.start();
-      tryAutoReconnectActiveAccount();
+      scheduleAutoReconnectAfterClusterDiscovery();
       logger.success('vault', 'Vault unlocked.');
       res.json({ ok: true, vault, csrfToken });
     } catch (err) {
@@ -620,7 +668,7 @@ async function bootstrap() {
       sdaManager.syncAllEmergencyUnlinkTokens();
       steamClient.syncSteamTimeOffset().catch(() => {});
       clusterCoordinator.start();
-      tryAutoReconnectActiveAccount();
+      scheduleAutoReconnectAfterClusterDiscovery();
       logger.success('vault', `Vault unlocked via ${verified.method || 'OS authentication'}.`);
       res.json({ ok: true, vault, csrfToken });
     } catch (err) {
@@ -666,7 +714,7 @@ async function bootstrap() {
       );
       clusterCoordinator.restart();
       broadcast('clusterStatus', clusterCoordinator.getStatus());
-      tryAutoReconnectActiveAccount();
+      scheduleAutoReconnectAfterClusterDiscovery();
 
       res.json({
         ok: true,
@@ -964,6 +1012,17 @@ async function bootstrap() {
     } catch (err) {
       res.status(err.statusCode || 400).json({ ok: false, code: err.code, error: safeErrMsg(err) });
     }
+  });
+
+  app.post('/api/cluster/ping', requireUnlockedSession, (_req, res) => {
+    if (!clusterCoordinator._running) {
+      clusterCoordinator.start();
+    } else {
+      clusterCoordinator.sendHeartbeat('heartbeat');
+    }
+    const cluster = clusterCoordinator.getStatus();
+    broadcast('clusterStatus', cluster);
+    res.json({ ok: true, cluster });
   });
 
   // --- Built-in SDA Authenticator Routes (Authenticated + Unlocked) ---

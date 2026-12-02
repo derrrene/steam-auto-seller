@@ -1365,14 +1365,18 @@
 
               <!-- Online Devices on Home LAN -->
               <div class="form-stack" style="margin-top:0">
-                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap">
                   <h3 style="margin:0">Online Devices on Your Network</h3>
-                  <span class="tag-badge" id="clusterIdBadge">Cluster: —</span>
+                  <div style="display:flex; align-items:center; gap:6px">
+                    <span class="tag-badge" id="clusterIdBadge">Cluster: —</span>
+                    <button type="button" class="btn secondary btn-sm" id="btnClusterPing">Ping LAN Now</button>
+                  </div>
                 </div>
                 <div id="clusterNodesList" class="conf-list">
                   <div class="empty-cell">Only this PC is currently detected on your LAN.</div>
                 </div>
-                <div class="muted" style="font-size:12px">
+                <div id="clusterDiagnosticBanner" class="alert-box warn hidden" style="margin-top:4px; font-size:12.5px"></div>
+                <div class="muted" id="clusterDiagStats" style="font-size:12px">
                   All LAN heartbeats are AES-256-GCM encrypted using your Vault&rsquo;s private Cluster Key. Your web dashboard stays strictly locked to <code>127.0.0.1</code>.
                 </div>
               </div>

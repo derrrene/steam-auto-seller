@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import SteamUser from 'steam-user';
 import SteamCommunity from 'steamcommunity';
@@ -13,9 +14,10 @@ import {
 import { logger } from './logger.js';
 
 export class SteamClientService extends EventEmitter {
-  constructor(configStore) {
+  constructor(configStore, { clusterCoordinator = null } = {}) {
     super();
     this.configStore = configStore;
+    this.clusterCoordinator = clusterCoordinator;
     this.client = null;
     this.community = new SteamCommunity();
     this.status = 'disconnected'; // disconnected | connecting | awaiting_guard | connected | error
@@ -70,6 +72,55 @@ export class SteamClientService extends EventEmitter {
       Boolean(this.sessionId) &&
       this.cookies.length > 0
     );
+  }
+
+  _getUniqueLogonId() {
+    try {
+      const nodeId = this.configStore?.getLocalNodeId?.() || '';
+      if (!nodeId) return 1;
+      const hash = crypto.createHash('sha256').update(`sas-logon-id:${nodeId}`).digest();
+      return (hash.readUInt32BE(0) & 0x7fffffff) || 1;
+    } catch {
+      return 1;
+    }
+  }
+
+  _handleLogonSessionReplaced(client = null) {
+    if (client) {
+      try {
+        client.removeAllListeners?.();
+        client.logOff?.();
+      } catch {
+        // Ignore cleanup errors on already-dropped session
+      }
+    }
+    this.client = null;
+    this.cookies = [];
+    this.sessionId = null;
+    this._pendingGuardCallback = null;
+    this._awaitingDeviceConfirm = false;
+
+    const isStandby = Boolean(this.clusterCoordinator && !this.clusterCoordinator.shouldRunAutomation());
+    if (isStandby) {
+      const leaderName = this.clusterCoordinator.getStatus?.().leaderName || 'Primary PC';
+      this.status = 'disconnected';
+      this.lastError = null;
+      logger.info(
+        'steam',
+        `Steam session is active on Primary PC "${leaderName}" — staying in Standby mode (live 2FA Guard codes still work; will reconnect automatically on failover).`
+      );
+      this.emit('status', this.getStatus());
+      return;
+    }
+
+    this.status = 'disconnected';
+    this.lastError =
+      'Another PC or Steam client signed into this account (LogonSessionReplaced). Click Reconnect to take back the session.';
+    logger.warn(
+      'steam',
+      'Disconnected by Steam (LogonSessionReplaced): another PC or client signed into the same Steam account.'
+    );
+    this.emit('status', this.getStatus());
   }
 
   getStatus() {
@@ -487,6 +538,13 @@ export class SteamClientService extends EventEmitter {
 
     client.on('error', (err) => {
       if (gen !== this._connectGen || this.client !== client) return;
+
+      // Multi-PC / multi-session conflict: another PC (e.g. Primary) or Steam client took the session
+      if (/LogonSessionReplaced/i.test(err?.message || '')) {
+        this._handleLogonSessionReplaced(client);
+        return;
+      }
+
       const isTokenRejected =
         this._usedRefreshToken &&
         /InvalidPassword|Expired|AccessDenied|LogonDenied|Revoked|InvalidLoginAuthCode/i.test(err.message);
@@ -529,7 +587,8 @@ export class SteamClientService extends EventEmitter {
       this.emit('status', this.getStatus());
     });
 
-    const logOnOptions = {};
+    const uniqueLogonId = this._getUniqueLogonId();
+    const logOnOptions = { logonID: uniqueLogonId };
     this._usedRefreshToken = false;
     if (!_skipRefreshToken && secrets.refreshToken && !manualAuthCode) {
       logOnOptions.refreshToken = secrets.refreshToken;
@@ -600,7 +659,7 @@ export class SteamClientService extends EventEmitter {
       this.emit('status', this.getStatus());
       this._usedRefreshToken = true;
       if (this.client === client) {
-        client.logOn({ refreshToken: token });
+        client.logOn({ refreshToken: token, logonID: uniqueLogonId });
       }
     });
 

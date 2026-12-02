@@ -2117,7 +2117,117 @@ test('FileVerifierService: validates healthy install, flags corrupt JS/JSON, and
     assert.equal(badReport.checks.find((c) => c.id === 'dependencies')?.status, 'error');
     assert.equal(badReport.checks.find((c) => c.id === 'user_data')?.status, 'error');
   } finally {
-    fs.rmSync(tmpData, { recursive: true, force: true });
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('ClusterCoordinator two-way LAN visibility detection flags 1-way peers and clears once peer sees us', () => {
+  const testScrypt = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-cluster-2way-'));
+  try {
+    const store = new ConfigStore({ dataDir: tmpDir, scryptParams: testScrypt });
+    store.setupVault('TwoWayTestPass123!');
+    const key = store.getClusterKey();
+    const localId = store.getLocalNodeId();
+    const coord = new ClusterCoordinator({ configStore: store });
+
+    // 1. Incoming packet from a peer whose knownPeerIds does NOT include our nodeId -> twoWay: false
+    const oneWayPkt = encryptClusterPacket(
+      {
+        type: 'heartbeat',
+        nodeId: 'peer-linux-server',
+        nodeName: 'Linux Server',
+        platform: 'linux',
+        priority: 100,
+        roleMode: 'auto',
+        vaultUnlocked: true,
+        steamConnected: true,
+        isSelling: false,
+        knownPeerIds: [],
+        ts: Date.now(),
+      },
+      key
+    );
+    coord._handleIncomingDatagram(oneWayPkt, { address: '198.51.100.10', port: 34567 });
+    const st1 = coord.getStatus();
+    const peer1 = st1.nodes.find((n) => n.nodeId === 'peer-linux-server');
+    assert.equal(peer1?.twoWay, false);
+    assert.equal(st1.diagnostics.hasOneWayPeer, true);
+    assert.equal(st1.diagnostics.packetsReceived, 1);
+
+    // 2. Peer now includes our nodeId in knownPeerIds -> twoWay: true!
+    const twoWayPkt = encryptClusterPacket(
+      {
+        type: 'heartbeat',
+        nodeId: 'peer-linux-server',
+        nodeName: 'Linux Server',
+        platform: 'linux',
+        priority: 100,
+        roleMode: 'auto',
+        vaultUnlocked: true,
+        steamConnected: true,
+        isSelling: false,
+        knownPeerIds: [localId],
+        ts: Date.now(),
+      },
+      key
+    );
+    coord._handleIncomingDatagram(twoWayPkt, { address: '198.51.100.10', port: 34567 });
+    const st2 = coord.getStatus();
+    const peer2 = st2.nodes.find((n) => n.nodeId === 'peer-linux-server');
+    assert.equal(peer2?.twoWay, true);
+    assert.equal(st2.diagnostics.hasOneWayPeer, false);
+    assert.equal(st2.diagnostics.packetsReceived, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('SteamClientService handles LogonSessionReplaced calmly in Standby mode and uses unique per-PC logonID', () => {
+  const testScrypt = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-steam-id1-'));
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-steam-id2-'));
+  try {
+    const store1 = new ConfigStore({ dataDir: dir1, scryptParams: testScrypt });
+    const store2 = new ConfigStore({ dataDir: dir2, scryptParams: testScrypt });
+    store1.setupVault('UniqueLogonPass1!');
+    store2.setupVault('UniqueLogonPass2!');
+
+    // Distinct PCs get distinct positive 32-bit logonIDs
+    const fakeStandbyCoord = {
+      shouldRunAutomation: () => false,
+      getStatus: () => ({ leaderName: 'Main Server' }),
+    };
+    const sc1 = new SteamClientService(store1, { clusterCoordinator: fakeStandbyCoord });
+    const sc2 = new SteamClientService(store2);
+    const id1 = sc1._getUniqueLogonId();
+    const id2 = sc2._getUniqueLogonId();
+    assert.ok(Number.isInteger(id1) && id1 > 0);
+    assert.ok(Number.isInteger(id2) && id2 > 0);
+    assert.notEqual(id1, id2);
+
+    // Standby PC receiving LogonSessionReplaced transitions calmly to 'disconnected' (NOT 'error') with null lastError
+    sc1.status = 'connected';
+    sc1.lastError = 'previous';
+    let logOffCalled = false;
+    sc1._handleLogonSessionReplaced({
+      removeAllListeners() {},
+      logOff() {
+        logOffCalled = true;
+      },
+    });
+    assert.equal(logOffCalled, true);
+    assert.equal(sc1.status, 'disconnected');
+    assert.equal(sc1.lastError, null);
+
+    // Primary PC receiving LogonSessionReplaced transitions to 'disconnected' with clear explanation (NOT scary crash)
+    sc2.status = 'connected';
+    sc2._handleLogonSessionReplaced();
+    assert.equal(sc2.status, 'disconnected');
+    assert.match(sc2.lastError || '', /LogonSessionReplaced/);
+  } finally {
+    fs.rmSync(dir1, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.rmSync(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

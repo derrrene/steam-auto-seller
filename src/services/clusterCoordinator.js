@@ -211,6 +211,12 @@ export class ClusterCoordinator extends EventEmitter {
     this.heartbeatTimer = null;
     this.sweepTimer = null;
     this.peers = new Map(); // nodeId -> peer record
+    this._lastOneWayReplyAt = new Map(); // nodeId -> timestamp ms
+    this.packetsSent = 0;
+    this.packetsReceived = 0;
+    this.lastSendError = null;
+    this.lastPacketSentAt = null;
+    this.lastPacketReceivedAt = null;
     this._lastElectionKey = '';
     this._running = false;
   }
@@ -352,6 +358,7 @@ export class ClusterCoordinator extends EventEmitter {
     this.socketBound = false;
     this._running = false;
     this.peers.clear();
+    this._lastOneWayReplyAt.clear();
   }
 
   restart() {
@@ -372,6 +379,7 @@ export class ClusterCoordinator extends EventEmitter {
     const payload = {
       type,
       ...selfNode,
+      knownPeerIds: Array.from(this.peers.keys()),
       ts: Date.now(),
       nonce: crypto.randomBytes(6).toString('hex'),
     };
@@ -383,41 +391,57 @@ export class ClusterCoordinator extends EventEmitter {
     }
 
     // Build deduplicated target list: LAN broadcasts + direct unicast to every known/configured peer
-    // (Unicast replies pass through Wi-Fi broadcast filters and stateful firewalls like Linux ufw!)
-    const targetPairs = new Map(); // "ip:port" -> { address, port }
-    const addTarget = (address, port = cCfg.udpPort) => {
+    // (Unicast replies pass through Wi-Fi broadcast filters and stateful firewalls!)
+    const targetPairs = new Map(); // "ip:port" -> { address, port, isBroadcast }
+    const addTarget = (address, port = cCfg.udpPort, isBroadcast = false) => {
       const addr = String(address || '').trim();
       const p = Number(port) || cCfg.udpPort;
       if (!addr || p < 1 || p > 65535) return;
-      targetPairs.set(`${addr}:${p}`, { address: addr, port: p });
+      const k = `${addr}:${p}`;
+      const existing = targetPairs.get(k);
+      targetPairs.set(k, {
+        address: addr,
+        port: p,
+        isBroadcast: existing ? existing.isBroadcast && isBroadcast : isBroadcast,
+      });
     };
 
     for (const addr of getLanBroadcastAddresses()) {
-      addTarget(addr, cCfg.udpPort);
+      addTarget(addr, cCfg.udpPort, true);
     }
     for (const peer of this.peers.values()) {
       if (peer.address) {
-        addTarget(peer.address, peer.port || cCfg.udpPort);
+        addTarget(peer.address, peer.port || cCfg.udpPort, false);
         if (peer.port && peer.port !== cCfg.udpPort) {
-          addTarget(peer.address, cCfg.udpPort);
+          addTarget(peer.address, cCfg.udpPort, false);
         }
       }
     }
     for (const ip of cCfg.peerIps || []) {
-      addTarget(ip, cCfg.udpPort);
+      addTarget(ip, cCfg.udpPort, false);
     }
     for (const t of extraTargets || []) {
-      if (typeof t === 'string') addTarget(t, cCfg.udpPort);
-      else if (t && t.address) addTarget(t.address, t.port || cCfg.udpPort);
+      if (typeof t === 'string') addTarget(t, cCfg.udpPort, false);
+      else if (t && t.address) addTarget(t.address, t.port || cCfg.udpPort, false);
     }
 
-    for (const { address, port } of targetPairs.values()) {
+    for (const { address, port, isBroadcast } of targetPairs.values()) {
       try {
-        this.socket.send(packet, 0, packet.length, port, address, () => {
-          // Ignore transient per-interface UDP send errors (e.g., VPN or disconnected NIC)
+        this.socket.send(packet, 0, packet.length, port, address, (err) => {
+          if (!err) {
+            this.packetsSent += 1;
+            this.lastPacketSentAt = Date.now();
+            if (!isBroadcast) {
+              this.lastSendError = null;
+            }
+          } else if (!isBroadcast) {
+            this.lastSendError = `${address}:${port} (${err.code || err.message || 'send error'})`;
+          }
         });
-      } catch {
-        // Ignore
+      } catch (err) {
+        if (!isBroadcast) {
+          this.lastSendError = `${address}:${port} (${err?.code || err?.message || 'send error'})`;
+        }
       }
     }
   }
@@ -431,7 +455,11 @@ export class ClusterCoordinator extends EventEmitter {
     const localId = this.configStore.getLocalNodeId();
     if (msg.nodeId === localId) return;
 
+    this.packetsReceived += 1;
+    this.lastPacketReceivedAt = Date.now();
+
     if (msg.type === 'bye') {
+      this._lastOneWayReplyAt.delete(msg.nodeId);
       if (this.peers.delete(msg.nodeId)) {
         logger.info('cluster', `Peer "${msg.nodeName || msg.nodeId}" went offline — re-evaluating Primary role.`);
         this._emitIfChanged(true);
@@ -441,8 +469,12 @@ export class ClusterCoordinator extends EventEmitter {
 
     const prev = this.peers.get(msg.nodeId);
     const isNew = !prev;
+    const cCfg = this._getClusterConfig();
     const peerAddress = rinfo?.address || prev?.address || '';
-    const peerPort = Number(rinfo?.port || 0) || prev?.port || this._getClusterConfig().udpPort;
+    const peerPort = Number(rinfo?.port || 0) || prev?.port || cCfg.udpPort;
+    const knownPeerIds = Array.isArray(msg.knownPeerIds)
+      ? msg.knownPeerIds.map((id) => String(id)).slice(0, 32)
+      : null;
 
     this.peers.set(msg.nodeId, {
       nodeId: String(msg.nodeId),
@@ -455,19 +487,36 @@ export class ClusterCoordinator extends EventEmitter {
       isSelling: Boolean(msg.isSelling),
       activeJobId: msg.activeJobId || null,
       sdaCount: Number(msg.sdaCount || 0),
+      knownPeerIds,
       address: peerAddress,
       port: peerPort,
       lastSeenAt: Date.now(),
     });
 
-    const directReply = peerAddress ? [{ address: peerAddress, port: peerPort }] : [];
+    const directReply = peerAddress
+      ? [
+          { address: peerAddress, port: peerPort },
+          ...(peerPort !== cCfg.udpPort ? [{ address: peerAddress, port: cCfg.udpPort }] : []),
+        ]
+      : [];
+
+    const peerSeesUs = Array.isArray(knownPeerIds) ? knownPeerIds.includes(localId) : null;
+    const now = Date.now();
     if (isNew) {
       logger.info(
         'cluster',
         `Discovered LAN peer "${msg.nodeName || msg.nodeId}" (${peerAddress || 'LAN'}, priority ${msg.priority}).`
       );
       // Reply immediately via direct unicast + broadcast so the peer discovers us right away!
+      this._lastOneWayReplyAt.set(msg.nodeId, now);
       this.sendHeartbeat('heartbeat', directReply);
+    } else if (peerSeesUs === false && directReply.length > 0) {
+      // Peer hasn't seen our heartbeats yet — reply immediately to its exact source ip:port (throttled to 3s)
+      const lastReply = this._lastOneWayReplyAt.get(msg.nodeId) || 0;
+      if (now - lastReply >= 3_000) {
+        this._lastOneWayReplyAt.set(msg.nodeId, now);
+        this.sendHeartbeat('heartbeat', directReply);
+      }
     }
     this._emitIfChanged(isNew);
   }
@@ -531,21 +580,32 @@ export class ClusterCoordinator extends EventEmitter {
     const election = this.getElection();
     const leaderId = election.leader?.nodeId || null;
 
-    const nodes = election.allActive.map((n) => ({
-      nodeId: n.nodeId,
-      nodeName: n.nodeName,
-      platform: n.platform,
-      priority: n.priority,
-      roleMode: n.roleMode,
-      isSelf: Boolean(n.isSelf),
-      isPrimary: n.nodeId === leaderId,
-      vaultUnlocked: Boolean(n.vaultUnlocked),
-      steamConnected: Boolean(n.steamConnected),
-      isSelling: Boolean(n.isSelling),
-      sdaCount: Number(n.sdaCount || 0),
-      address: n.isSelf ? 'this PC' : n.address || 'LAN',
-      lastSeenMsAgo: n.isSelf ? 0 : Math.max(0, Date.now() - Number(n.lastSeenAt || Date.now())),
-    }));
+    const nodes = election.allActive.map((n) => {
+      const twoWay = n.isSelf
+        ? true
+        : Array.isArray(n.knownPeerIds)
+        ? n.knownPeerIds.includes(selfNode.nodeId)
+        : null;
+      return {
+        nodeId: n.nodeId,
+        nodeName: n.nodeName,
+        platform: n.platform,
+        priority: n.priority,
+        roleMode: n.roleMode,
+        isSelf: Boolean(n.isSelf),
+        isPrimary: n.nodeId === leaderId,
+        vaultUnlocked: Boolean(n.vaultUnlocked),
+        steamConnected: Boolean(n.steamConnected),
+        isSelling: Boolean(n.isSelling),
+        sdaCount: Number(n.sdaCount || 0),
+        twoWay,
+        address: n.isSelf ? 'this PC' : n.address || 'LAN',
+        lastSeenMsAgo: n.isSelf ? 0 : Math.max(0, Date.now() - Number(n.lastSeenAt || Date.now())),
+      };
+    });
+
+    const hasOneWayPeer = nodes.some((n) => !n.isSelf && n.twoWay === false);
+    const hasLegacyPeer = nodes.some((n) => !n.isSelf && n.twoWay === null);
 
     return {
       enabled: cCfg.enabled,
@@ -563,6 +623,13 @@ export class ClusterCoordinator extends EventEmitter {
       peerCount: election.activePeers.length,
       onlineCount: nodes.length,
       nodes,
+      diagnostics: {
+        packetsSent: this.packetsSent,
+        packetsReceived: this.packetsReceived,
+        lastSendError: this.lastSendError,
+        hasOneWayPeer,
+        hasLegacyPeer,
+      },
     };
   }
 
@@ -574,7 +641,9 @@ export class ClusterCoordinator extends EventEmitter {
       err: status.socketError,
       role: status.role,
       lid: status.leaderNodeId,
-      nodes: status.nodes.map((n) => `${n.nodeId}:${n.priority}:${n.roleMode}:${n.isPrimary}:${n.steamConnected}:${n.isSelling}`),
+      nodes: status.nodes.map(
+        (n) => `${n.nodeId}:${n.priority}:${n.roleMode}:${n.isPrimary}:${n.steamConnected}:${n.isSelling}:${n.twoWay}`
+      ),
     });
     if (force || key !== this._lastElectionKey) {
       const prevKey = this._lastElectionKey;
