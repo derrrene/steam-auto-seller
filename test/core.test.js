@@ -48,6 +48,7 @@ import {
   electClusterLeader,
 } from '../src/services/clusterCoordinator.js';
 import { TimedSellManager } from '../src/services/timedSellManager.js';
+import { FileVerifierService } from '../src/services/fileVerifier.js';
 import { generateQrDataUrl, generateQrMatrix, generateQrSvg } from '../src/utils/qrCode.js';
 import { SteamClientService } from '../src/services/steamClient.js';
 import {
@@ -1201,7 +1202,7 @@ test('SdaManager: async 1-tap DeviceConfirmation advances automatically & built-
     assert.equal(approvedCalls[0].qrChallengeUrl, 'https://s.team/q/1/9988776655');
     assert.equal(approvedCalls[0].approve, true);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -2069,5 +2070,43 @@ test('Multi-Device LAN Cluster: AES-256-GCM packets, Priority + Automatic Failov
   } finally {
     fs.rmSync(dir1, { recursive: true, force: true });
     fs.rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test('FileVerifierService: validates healthy install, flags corrupt JS/JSON, and detects stale server process', async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-verify-data-'));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-verify-root-'));
+  try {
+    // 1. Verify current repo workspace is healthy (with empty temp dataDir)
+    const liveVerifier = new FileVerifierService({ dataDir: tmpData });
+    const liveReport = await liveVerifier.verifyInstallation();
+    assert.equal(liveReport.checks.find((c) => c.id === 'core_files')?.status, 'ok');
+    assert.equal(liveReport.checks.find((c) => c.id === 'js_syntax')?.status, 'ok');
+    assert.equal(liveReport.checks.find((c) => c.id === 'dependencies')?.status, 'ok');
+    assert.equal(liveReport.checks.find((c) => c.id === 'runtime_sync')?.status, 'ok');
+    assert.equal(liveReport.needsRestart, false);
+
+    // 2. Corrupted JS file + stale server hash + corrupted data/config.json are all caught!
+    fs.mkdirSync(path.join(tmpRoot, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, 'public'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, 'package.json'), JSON.stringify({ dependencies: { express: '^4.0.0' } }));
+    fs.writeFileSync(path.join(tmpRoot, 'src', 'server.js'), 'export const ok = true;\n');
+    fs.writeFileSync(path.join(tmpRoot, 'public', 'app.js'), 'const broken = (\n'); // syntax error!
+    fs.writeFileSync(path.join(tmpData, 'config.json'), '{not-valid-json');
+
+    const badVerifier = new FileVerifierService({ rootDir: tmpRoot, dataDir: tmpData });
+    // Simulate disk file updated after server booted
+    fs.writeFileSync(path.join(tmpRoot, 'src', 'server.js'), 'export const ok = 2;\n');
+
+    const badReport = await badVerifier.verifyInstallation();
+    assert.equal(badReport.overallStatus, 'error');
+    assert.equal(badReport.needsRestart, true);
+    assert.equal(badReport.checks.find((c) => c.id === 'js_syntax')?.status, 'error');
+    assert.equal(badReport.checks.find((c) => c.id === 'runtime_sync')?.status, 'warn');
+    assert.equal(badReport.checks.find((c) => c.id === 'dependencies')?.status, 'error');
+    assert.equal(badReport.checks.find((c) => c.id === 'user_data')?.status, 'error');
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

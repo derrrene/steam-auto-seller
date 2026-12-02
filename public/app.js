@@ -1982,6 +1982,133 @@ document.getElementById('btnSettingsCheckUpdates')?.addEventListener('click', ()
   document.getElementById('btnCheckUpdates')?.click();
 });
 
+function renderVerifyFilesReport(report) {
+  const box = document.getElementById('verifyFilesResultBox');
+  if (!box || !report) return;
+
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  const headerBadge =
+    report.overallStatus === 'ok'
+      ? '<span class="plan-badge auto">ALL FILES HEALTHY</span>'
+      : report.overallStatus === 'warn'
+      ? '<span class="plan-badge hold">ACTION RECOMMENDED</span>'
+      : '<span class="plan-badge err">ISSUES DETECTED</span>';
+
+  const rowsHtml = checks
+    .map((chk) => {
+      const badgeClass = chk.status === 'ok' ? 'auto' : chk.status === 'warn' ? 'hold' : 'err';
+      const badgeLabel = chk.status === 'ok' ? 'OK' : chk.status === 'warn' ? 'WARN' : 'ERROR';
+      return `
+        <div class="verify-check-row ${esc(chk.status)}">
+          <div>
+            <div style="font-weight:600">${esc(chk.label)}</div>
+            <div class="muted" style="font-size:12px; margin-top:2px">${esc(chk.summary || '')}</div>
+            ${chk.details ? `<div class="verify-check-detail">${esc(chk.details)}</div>` : ''}
+          </div>
+          <span class="plan-badge ${badgeClass}">${badgeLabel}</span>
+        </div>
+      `;
+    })
+    .join('');
+
+  box.innerHTML = `
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap">
+        ${headerBadge}
+        <span class="muted" style="font-size:12px">Checked ${checks.length} areas in ${Number(report.durationMs || 0)}ms</span>
+      </div>
+      <div class="btn-row">
+        ${
+          report.canRepair
+            ? '<button type="button" class="btn primary btn-sm" id="btnRepairInstalledFiles">Repair App Files (Keeps Data)</button>'
+            : ''
+        }
+        ${
+          report.needsRestart
+            ? '<button type="button" class="btn success btn-sm" id="btnVerifyRestartServer">Restart Server Now</button>'
+            : ''
+        }
+        <button type="button" class="btn secondary btn-sm" id="btnHideVerifyReport">Close</button>
+      </div>
+    </div>
+    ${rowsHtml}
+  `;
+  box.classList.remove('hidden');
+
+  document.getElementById('btnHideVerifyReport')?.addEventListener('click', () => {
+    box.classList.add('hidden');
+  });
+
+  document.getElementById('btnVerifyRestartServer')?.addEventListener('click', async () => {
+    try {
+      await api('/api/updates/restart', { method: 'POST', body: JSON.stringify({}) });
+      toast('Restarting server... page will reload in a few seconds.', 'info');
+      setTimeout(() => window.location.reload(), 3500);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('btnRepairInstalledFiles')?.addEventListener('click', async () => {
+    const repBtn = document.getElementById('btnRepairInstalledFiles');
+    if (
+      !window.confirm(
+        'Restore any modified or corrupted application files to the clean installed version?\n\nYour encrypted vault, accounts, settings, and history inside data/ will NOT be touched.'
+      )
+    ) {
+      return;
+    }
+    if (repBtn) {
+      repBtn.disabled = true;
+      repBtn.textContent = 'Repairing...';
+    }
+    try {
+      const res = await api('/api/system/repair-files', { method: 'POST', body: JSON.stringify({}) });
+      if (res.verification) renderVerifyFilesReport(res.verification);
+      toast('App files repaired cleanly! Restart server if prompted.', 'success');
+    } catch (err) {
+      toast(`Repair failed: ${err.message}`, 'error');
+      if (repBtn) {
+        repBtn.disabled = false;
+        repBtn.textContent = 'Repair App Files (Keeps Data)';
+      }
+    }
+  });
+}
+
+document.getElementById('btnVerifyFiles')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btnVerifyFiles');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Verifying...';
+  }
+  try {
+    const res = await api('/api/system/verify-files', { method: 'POST', body: JSON.stringify({}) });
+    renderVerifyFilesReport(res.report);
+    if (res.report?.overallStatus === 'ok') {
+      toast('All installed files verified healthy — 0 issues found!', 'success');
+    } else if (res.report?.needsRestart) {
+      toast('App files on disk are newer than the running server — click Restart Server Now.', 'error');
+    } else {
+      toast(`File verification found ${res.report?.issues?.length || 1} issue(s). See details below.`, 'error');
+    }
+  } catch (err) {
+    if (/API endpoint not found/i.test(String(err.message || ''))) {
+      toast(
+        'Running server is outdated (older than files on disk). Quit & reopen Steam Auto-Seller from the system tray so it loads the new version!',
+        'error'
+      );
+    } else {
+      toast(`Verify failed: ${err.message}`, 'error');
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Verify Installed Files';
+    }
+  }
+});
+
 document.getElementById('generalSettingsForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
   const btn = document.getElementById('btnSaveGeneralSettings');

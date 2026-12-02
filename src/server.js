@@ -15,6 +15,7 @@ import { SdaManager } from './services/sdaManager.js';
 import { runnerTokenStore } from './services/runnerTokenStore.js';
 import { osAuthService } from './services/osAuthService.js';
 import { ClusterCoordinator } from './services/clusterCoordinator.js';
+import { FileVerifierService } from './services/fileVerifier.js';
 import { generateQrDataUrl } from './utils/qrCode.js';
 import { STEAM_CURRENCIES } from './utils/currencies.js';
 import {
@@ -124,6 +125,7 @@ async function bootstrap() {
     clusterCoordinator,
   });
   const sdaManager = new SdaManager({ configStore, runnerTokenStore, steamClient });
+  const fileVerifier = new FileVerifierService();
 
   const pluginItemsCache = new Map(); // cacheKey -> { expiresAt, items }
   const sseClients = new Set(); // { res, authenticated }
@@ -1801,6 +1803,30 @@ async function bootstrap() {
   app.post('/api/updates/restart', requireUnlockedSession, (_req, res) => {
     res.json({ ok: true, message: 'Restarting server...' });
     performCleanShutdown('Restarting server to load updated files', 42);
+  });
+
+  // --- Installation File Verification & Safe Repair ---
+  app.post('/api/system/verify-files', requireUnlockedSession, async (_req, res) => {
+    try {
+      const report = await fileVerifier.verifyInstallation();
+      if (report.overallStatus === 'ok') {
+        logger.success('system', `Verified installed files (${report.checks.length} checks passed in ${report.durationMs}ms).`);
+      } else {
+        logger.warn('system', `File verification found ${report.issues.length} issue(s): ${report.issues.slice(0, 2).join(' | ')}`);
+      }
+      res.json({ ok: true, report });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: safeErrMsg(err) });
+    }
+  });
+
+  app.post('/api/system/repair-files', requireUnlockedSession, async (_req, res) => {
+    try {
+      const result = await fileVerifier.repairInstallation();
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: safeErrMsg(err) });
+    }
   });
 
   process.on('SIGINT', () => {

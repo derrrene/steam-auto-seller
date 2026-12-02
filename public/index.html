@@ -1102,15 +1102,19 @@
               </div>
             </div>
 
-            <div class="card" style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap">
-              <div>
-                <div style="font-weight:600">System &amp; Updates</div>
-                <div class="muted" id="settingsSystemSummary" style="font-size:12.5px">Loading app &amp; OS details...</div>
+            <div class="card">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap">
+                <div>
+                  <div style="font-weight:600">System, Updates &amp; File Integrity</div>
+                  <div class="muted" id="settingsSystemSummary" style="font-size:12.5px">Loading app &amp; OS details...</div>
+                </div>
+                <div class="btn-row">
+                  <button type="button" class="btn secondary" id="btnVerifyFiles">Verify Installed Files</button>
+                  <button type="button" class="btn secondary" id="btnSettingsCheckUpdates">Check for Updates</button>
+                  <button type="submit" class="btn primary" id="btnSaveGeneralSettings">Save General &amp; Selling Settings</button>
+                </div>
               </div>
-              <div class="btn-row">
-                <button type="button" class="btn secondary" id="btnSettingsCheckUpdates">Check for Updates</button>
-                <button type="submit" class="btn primary" id="btnSaveGeneralSettings">Save General &amp; Selling Settings</button>
-              </div>
+              <div id="verifyFilesResultBox" class="verify-files-box hidden"></div>
             </div>
           </form>
         </div>
