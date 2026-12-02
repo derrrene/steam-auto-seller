@@ -51,6 +51,7 @@ const ALLOWED_STRATEGIES = new Set([
   'week_median',
   'week_avg',
   'lowest_match',
+  'lowest_undercut',
   'undercut_lowest',
 ]);
 

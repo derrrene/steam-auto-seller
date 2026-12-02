@@ -1416,3 +1416,47 @@ input:focus, select:focus, textarea:focus {
   word-break: break-word;
   line-height: 1.35;
 }
+
+/* Settings Page Sub-Tabs */
+.settings-header-card {
+  padding-bottom: 14px;
+}
+
+.settings-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.settings-tab-btn {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  padding: 8px 15px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 0.15s ease;
+}
+
+.settings-tab-btn:hover {
+  color: var(--text);
+  border-color: rgba(102, 192, 244, 0.45);
+}
+
+.settings-tab-btn.active {
+  background: rgba(102, 192, 244, 0.16);
+  border-color: rgba(102, 192, 244, 0.55);
+  color: var(--accent);
+}
+
+.settings-subpanel {
+  display: none;
+}
+
+.settings-subpanel.active {
+  display: block;
+}

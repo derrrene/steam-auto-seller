@@ -47,7 +47,7 @@
           History &amp; Logs
         </button>
         <button class="nav-btn" data-tab="setup">
-          Steam &amp; Vault Setup
+          Settings
         </button>
       </nav>
 
@@ -117,7 +117,7 @@
             <span class="tag-badge" id="topCurrencyCode">USD</span>
             <button type="button" class="icon-mini-btn hidden" id="btnRefreshWallet" title="Refresh wallet balance &amp; currency from Steam">Sync</button>
           </div>
-          <div class="cap-badge" title="Listings at or below this value auto-confirm; anything above is held for your approval">
+          <div class="cap-badge" id="topCapBadge" style="cursor:pointer" title="Listings at or below this value auto-confirm; click to open Settings">
             Auto-Confirm Cap: <strong id="topCapValue">$1.00</strong>
           </div>
           <button class="btn primary" id="btnQuickScan">Scan &amp; Preview</button>
@@ -213,6 +213,7 @@
             <input type="number" id="inputConfirmCap" min="0.01" step="0.05" value="1.00" class="input-sm" />
             <select id="selectCurrency" title="Auto-detected from Steam when logged in" style="width:auto; padding:5px 8px"></select>
             <button class="btn secondary btn-sm" id="btnSaveQuickSettings">Save Controls</button>
+            <button type="button" class="btn secondary btn-sm" id="btnOpenGeneralSettings">All Settings</button>
           </div>
         </div>
 
@@ -790,304 +791,490 @@
         </div>
       </section>
 
-      <!-- TAB 6: STEAM & .MAFILE SETUP -->
+      <!-- TAB 6: SETTINGS -->
       <section class="tab-panel" id="tab-setup">
-        <!-- Vault Security Card -->
-        <div class="card">
-          <div class="card-header">
+        <div class="card settings-header-card">
+          <div class="card-header" style="margin-bottom:12px">
             <div>
-              <h2>Master-Password Vault Security</h2>
-              <p class="muted">
-                All Steam passwords, refresh tokens, and SDA keys are encrypted in <code>data/vault.json</code> using <code>scrypt</code> + <code>AES-256-GCM</code> with zero key file on disk.
+              <h2 style="margin:0; font-size:20px">Settings</h2>
+              <p class="muted" style="margin-top:4px">
+                Configure your Steam accounts, selling &amp; confirmation defaults, vault security &amp; 2FA, and cross-computer transfers.
               </p>
             </div>
-            <button type="button" class="btn secondary btn-sm" id="btnSetupLockVault">Lock Vault Now</button>
           </div>
-          <div class="setup-grid">
-            <div class="form-stack" style="margin-top:0">
-              <h3>Default Sign-In (Face / Fingerprint / PIN)</h3>
-              <p class="muted" id="vaultOsUnlockDesc">
-                Use your computer's native sign-in (Windows Hello Face/PIN or Linux system auth) as the default way to unlock when you open the app or return after timeout.
-              </p>
-              <label class="inline-check">
-                <input type="checkbox" id="toggleVaultOsUnlock" checked />
-                <strong id="vaultOsUnlockLabel">Unlock with Windows Hello / Computer PIN by default</strong>
-              </label>
-
-              <h3 style="margin-top:14px">Auto-Lock Idle Timeout</h3>
-              <p class="muted">Automatically lock the vault and wipe keys from memory after inactivity (set to <code>0</code> for manual lock only).</p>
-              <div class="btn-row">
-                <input type="number" id="inputVaultAutoLockMins" min="0" max="1440" value="15" class="input-sm" />
-                <span class="muted">minutes</span>
-                <button type="button" class="btn primary btn-sm" id="btnSaveVaultAutoLock">Save Timeout</button>
-              </div>
-            </div>
-            <form id="changePassphraseForm" class="form-stack" style="margin-top:0">
-              <h3>Change Master Passphrase</h3>
-              <div class="form-row-2">
-                <label class="field">
-                  <span>Current Master Passphrase</span>
-                  <input type="password" id="vaultOldPass" autocomplete="current-password" required />
-                </label>
-                <label class="field">
-                  <span>New Master Passphrase (min 8 chars)</span>
-                  <input type="password" id="vaultNewPass" autocomplete="new-password" minlength="8" required />
-                </label>
-              </div>
-              <div class="form-row-2">
-                <label class="field">
-                  <span>Confirm New Passphrase</span>
-                  <input type="password" id="vaultNewPassConfirm" autocomplete="new-password" minlength="8" required />
-                </label>
-                <div style="display:flex; align-items:flex-end">
-                  <button type="submit" class="btn primary btn-sm" id="btnChangePassphrase">Update Master Passphrase</button>
-                </div>
-              </div>
-            </form>
-          </div>
-
-          <!-- New-Computer 2FA Protection -->
-          <div style="margin-top:18px; padding-top:16px; border-top:1px solid var(--border)">
-            <div class="card-header" style="margin-bottom:8px">
-              <div>
-                <h3 style="margin:0">New-Computer Two-Factor Authentication (Vault 2FA)</h3>
-                <p class="muted" style="margin-top:4px">
-                  Require a 6-digit code from an authenticator app (Google Authenticator, Microsoft Authenticator, Authy, Apple Passwords, Bitwarden) whenever your vault or transfer bundle is unlocked on a different computer.
-                </p>
-              </div>
-              <span class="tag-badge" id="vault2faStatusBadge">Not Enabled</span>
-            </div>
-            <div class="btn-row" id="vault2faActions">
-              <button type="button" class="btn primary btn-sm" id="btnStartVault2fa">Enable Vault 2FA</button>
-              <button type="button" class="btn danger btn-sm hidden" id="btnDisableVault2fa">Disable Vault 2FA</button>
-            </div>
-            <div id="vault2faSetupBox" class="form-stack hidden" style="margin-top:12px; padding:14px; border:1px solid var(--border); border-radius:8px; background:rgba(13,17,23,0.5)">
-              <div class="vault-2fa-setup-grid">
-                <div class="vault-2fa-qr-wrap" id="vault2faQrWrap">
-                  <img id="vault2faQrImg" class="vault-2fa-qr" alt="Vault 2FA QR Code — scan with your authenticator app" />
-                </div>
-                <div class="form-stack" style="margin-top:0; flex:1; min-width:240px">
-                  <div style="font-weight:600; font-size:13.5px">Scan this QR code with your authenticator app</div>
-                  <div class="muted" style="font-size:12.5px">
-                    Open Google Authenticator, Microsoft Authenticator, Authy, Apple Passwords, or Bitwarden and scan the QR code on the left (generated 100% locally on your PC).
-                  </div>
-                  <div class="muted" style="font-size:12px; margin-top:4px">
-                    Can&rsquo;t scan? Enter this setup key manually (TOTP, 6 digits, 30s):
-                  </div>
-                  <div class="btn-row" style="align-items:center">
-                    <code id="vault2faSecretDisplay" style="font-size:13.5px; letter-spacing:1.2px; padding:6px 10px; background:var(--bg); border-radius:6px; border:1px solid var(--border); word-break:break-all"></code>
-                    <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faSecret">Copy Key</button>
-                    <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faUri">Copy URI</button>
-                  </div>
-                  <div class="btn-row" style="margin-top:6px">
-                    <input type="text" id="vault2faVerifyCode" maxlength="6" placeholder="Enter 6-digit code" autocomplete="off" style="max-width:180px; font-family:monospace" />
-                    <button type="button" class="btn success btn-sm" id="btnConfirmVault2fa">Verify &amp; Activate 2FA</button>
-                    <button type="button" class="btn secondary btn-sm" id="btnCancelVault2fa">Cancel</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div id="vault2faRecoveryBox" class="sda-reveal-box hidden" style="margin-top:12px">
-              <div style="font-weight:700; color:var(--amber); margin-bottom:6px">Save Your 8 Single-Use Backup Recovery Codes (Shown Once!)</div>
-              <pre id="vault2faRecoveryCodes" style="margin:0; font-family:monospace; font-size:13px; line-height:1.6"></pre>
-              <div class="btn-row" style="margin-top:8px">
-                <button type="button" class="btn secondary btn-sm" id="btnCopyVaultRecoveryCodes">Copy All Codes</button>
-                <button type="button" class="btn secondary btn-sm" id="btnHideVaultRecoveryCodes">I Saved Them</button>
-              </div>
-            </div>
+          <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+            <button type="button" class="settings-tab-btn active" data-settings-tab="accounts" role="tab" aria-selected="true">
+              Steam Accounts
+            </button>
+            <button type="button" class="settings-tab-btn" data-settings-tab="general" role="tab" aria-selected="false">
+              General &amp; Selling
+            </button>
+            <button type="button" class="settings-tab-btn" data-settings-tab="security" role="tab" aria-selected="false">
+              Security &amp; 2FA
+            </button>
+            <button type="button" class="settings-tab-btn" data-settings-tab="transfer" role="tab" aria-selected="false">
+              Transfer &amp; Backup
+            </button>
           </div>
         </div>
 
-        <!-- Transfer to Another Computer / OS Card -->
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2>Transfer Config, Accounts &amp; Authenticators to Another Computer / OS</h2>
-              <p class="muted">
-                Move everything seamlessly between <strong>Windows</strong> and <strong>Linux</strong> (all Steam accounts, passwords, Built-in SDA keys, plugin rules, disabled games, and timed sell schedules). Changing computers always requires <strong>2FA verification</strong> to unlock.
-              </p>
-            </div>
-          </div>
-          <div class="setup-grid">
-            <form id="transferExportForm" class="form-stack" style="margin-top:0">
-              <h3>Export to New Computer (<code>.sas-transfer.enc</code>)</h3>
-              <div class="form-row-2">
-                <label class="field">
-                  <span>Transfer Passphrase (min 8 chars)</span>
-                  <input type="password" id="transferExportPass" autocomplete="new-password" minlength="8" placeholder="Passphrase for this transfer file" required />
-                </label>
-                <label class="field">
-                  <span>Confirm Transfer Passphrase</span>
-                  <input type="password" id="transferExportPassConfirm" autocomplete="new-password" minlength="8" placeholder="Re-enter transfer passphrase" required />
-                </label>
-              </div>
-              <label class="inline-check">
-                <input type="checkbox" id="transferIncludeHistory" checked />
-                <span>Include listing &amp; confirmation history</span>
-              </label>
-              <div class="btn-row">
-                <button type="submit" class="btn primary" id="btnExportTransfer">Export Encrypted Transfer File</button>
-              </div>
-              <div id="transferGeneratedCodeBox" class="sda-reveal-box hidden" style="margin-top:8px">
-                <div style="font-weight:700; color:var(--amber)">One-Time 6-Digit Transfer 2FA Code (NOT saved in file!)</div>
-                <div class="muted" style="font-size:12px; margin:4px 0 6px">
-                  Enter this 6-digit code on your new computer along with your Transfer Passphrase to decrypt and unlock your transfer:
-                </div>
-                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
-                  <div class="sda-revocation-code" id="transferGeneratedCode">------</div>
-                  <button type="button" class="btn secondary btn-sm" id="btnCopyTransferCode">Copy Code</button>
-                  <button type="button" class="btn secondary btn-sm" id="btnHideTransferCode">Done</button>
-                </div>
-              </div>
-            </form>
-
-            <form id="transferImportSetupForm" class="form-stack" style="margin-top:0">
-              <h3>Import From Another Computer</h3>
-              <label class="field">
-                <span>Choose <code>.sas-transfer.enc</code> File</span>
-                <input type="file" id="setupTransferFile" accept=".enc,.json" />
-              </label>
-              <div class="form-row-2">
-                <label class="field">
-                  <span>Transfer Passphrase</span>
-                  <input type="password" id="setupTransferPass" autocomplete="off" required />
-                </label>
-                <label class="field">
-                  <span id="setupTransfer2faLabel">6-Digit 2FA / Transfer Code (Required)</span>
-                  <input type="text" id="setupTransfer2faCode" autocomplete="off" placeholder="e.g. 123456" style="font-family:monospace" required />
-                </label>
-              </div>
-              <label class="field">
-                <span>New Master Passphrase for This PC (optional — defaults to Transfer Passphrase)</span>
-                <input type="password" id="setupTransferNewMasterPass" autocomplete="new-password" minlength="8" placeholder="Leave blank to reuse transfer passphrase" />
-              </label>
-              <div class="btn-row">
-                <button type="submit" class="btn success" id="btnSetupImportTransfer">Import &amp; Restore Everything</button>
-              </div>
-            </form>
-          </div>
-        </div>
-
-        <!-- Multi-Account Manager Card -->
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2>Saved Steam Accounts</h2>
-              <p class="muted">
-                Store multiple Steam accounts locally (encrypted in <code>data/vault.json</code>). Switch active accounts anytime or target all accounts in Timed Sells.
-              </p>
-            </div>
-            <button type="button" class="btn primary btn-sm" id="btnNewAccountMode">+ Add New Account</button>
-          </div>
-          <div id="accountsList" class="accounts-grid">
-            <div class="empty-cell">No Steam accounts saved yet. Add one below.</div>
-          </div>
-        </div>
-
-        <div class="setup-grid">
-          <!-- Credentials & Connection Card -->
+        <!-- SETTINGS SUB-TAB 1: STEAM ACCOUNTS -->
+        <div class="settings-subpanel active" id="settings-panel-accounts">
+          <!-- Multi-Account Manager Card -->
           <div class="card">
-            <div class="card-header" style="margin-bottom:8px">
+            <div class="card-header">
               <div>
-                <h2 id="credFormTitle">1. Steam Account &amp; Connection</h2>
+                <h2>Saved Steam Accounts</h2>
                 <p class="muted">
-                  Stored <strong>only locally</strong> on your PC in encrypted <code>data/vault.json</code> (gitignored). Server binds strictly to <code>127.0.0.1</code>.
+                  Store multiple Steam accounts locally (encrypted in <code>data/vault.json</code>). Switch active accounts anytime or target all accounts in Timed Sells.
                 </p>
               </div>
-              <span class="tag-badge" id="credFormModeBadge">Active Account</span>
+              <button type="button" class="btn primary btn-sm" id="btnNewAccountMode">+ Add New Account</button>
             </div>
-
-            <form id="credentialsForm" class="form-stack">
-              <input type="hidden" id="credEditingId" value="" />
-              <div class="form-row-2">
-                <label class="field">
-                  <span>Account Label</span>
-                  <input type="text" id="credLabel" autocomplete="off" placeholder="e.g. Main Account or Alt 1" />
-                </label>
-                <label class="field">
-                  <span>Steam Username</span>
-                  <input type="text" id="credUsername" autocomplete="off" placeholder="your_steam_login" />
-                </label>
-              </div>
-              <label class="field">
-                <span>Steam Password</span>
-                <input type="password" id="credPassword" autocomplete="off" placeholder="Leave blank to keep saved password" />
-              </label>
-              <div class="form-row-2">
-                <label class="field">
-                  <span>shared_secret (2FA login codes)</span>
-                  <input type="password" id="credSharedSecret" autocomplete="off" placeholder="Base64 secret from .maFile" />
-                </label>
-                <label class="field">
-                  <span>identity_secret (Mobile confirmations)</span>
-                  <input type="password" id="credIdentitySecret" autocomplete="off" placeholder="Base64 secret from .maFile" />
-                </label>
-              </div>
-              <div class="btn-row">
-                <button type="submit" class="btn primary" id="btnSaveCreds">Save Account Locally</button>
-                <button type="button" class="btn success" id="btnConnectSteam">Connect to Steam</button>
-                <button type="button" class="btn secondary" id="btnDisconnectSteam">Disconnect</button>
-                <button type="button" class="btn danger btn-sm" id="btnClearSecrets">Wipe All Accounts</button>
-              </div>
-            </form>
-
-            <!-- Interactive Steam Guard Prompt (shown when connecting without shared_secret) -->
-            <div class="guard-prompt hidden" id="guardCodeBox">
-              <h3 id="setupGuardTitle">Steam Guard Verification</h3>
-              <p class="muted" id="guardCodeHint">Check your Steam Mobile app or email and enter the 5-character code:</p>
-              <div class="btn-row" id="setupGuardCodeControls">
-                <input type="text" id="inputGuardCode" placeholder="e.g. X7K9P" maxlength="10" style="max-width: 180px" />
-                <button class="btn primary" id="btnSubmitGuardCode">Submit Code</button>
-              </div>
-            </div>
-
-            <!-- .maFile Dropzone -->
-            <div class="mafile-box">
-              <h3>Import .maFile (Auto-fills secrets)</h3>
-              <p class="muted">Drop your <code>.maFile</code> JSON file here or paste its contents to automatically extract <code>shared_secret</code> and <code>identity_secret</code>.</p>
-              <input type="file" id="maFileInput" accept=".maFile,.mafile,.json" />
-              <textarea id="maFileTextarea" rows="4" placeholder='Or paste .maFile JSON here: { "shared_secret": "...", "identity_secret": "...", "account_name": "..." }'></textarea>
-              <label class="inline-check">
-                <input type="checkbox" id="maFileCreateNew" />
-                <span>Add as a separate new account</span>
-              </label>
-              <button class="btn secondary" id="btnImportMaFile">Import .maFile JSON</button>
+            <div id="accountsList" class="accounts-grid">
+              <div class="empty-cell">No Steam accounts saved yet. Add one below.</div>
             </div>
           </div>
 
-          <!-- Step-by-Step Guide Card -->
-          <div class="card guide-card">
-            <h2>2. Getting Your Steam Guard Secrets (.maFile)</h2>
-            <div class="alert-box warn">
-              <strong>Steam Hold Notice:</strong> Steam's mobile app does not display <code>shared_secret</code> or <code>identity_secret</code>. Moving your authenticator to a desktop tool like <strong>Steam Desktop Authenticator (SDA)</strong> triggers a one-time <strong>7-to-15 day Steam trade/market hold</strong> while Steam verifies the new authenticator.
+          <div class="setup-grid">
+            <!-- Credentials & Connection Card -->
+            <div class="card">
+              <div class="card-header" style="margin-bottom:8px">
+                <div>
+                  <h2 id="credFormTitle">1. Steam Account &amp; Connection</h2>
+                  <p class="muted">
+                    Stored <strong>only locally</strong> on your PC in encrypted <code>data/vault.json</code> (gitignored). Server binds strictly to <code>127.0.0.1</code>.
+                  </p>
+                </div>
+                <span class="tag-badge" id="credFormModeBadge">Active Account</span>
+              </div>
+
+              <form id="credentialsForm" class="form-stack">
+                <input type="hidden" id="credEditingId" value="" />
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Account Label</span>
+                    <input type="text" id="credLabel" autocomplete="off" placeholder="e.g. Main Account or Alt 1" />
+                  </label>
+                  <label class="field">
+                    <span>Steam Username</span>
+                    <input type="text" id="credUsername" autocomplete="off" placeholder="your_steam_login" />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Steam Password</span>
+                  <input type="password" id="credPassword" autocomplete="off" placeholder="Leave blank to keep saved password" />
+                </label>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>shared_secret (2FA login codes)</span>
+                    <input type="password" id="credSharedSecret" autocomplete="off" placeholder="Base64 secret from .maFile" />
+                  </label>
+                  <label class="field">
+                    <span>identity_secret (Mobile confirmations)</span>
+                    <input type="password" id="credIdentitySecret" autocomplete="off" placeholder="Base64 secret from .maFile" />
+                  </label>
+                </div>
+                <div class="btn-row">
+                  <button type="submit" class="btn primary" id="btnSaveCreds">Save Account Locally</button>
+                  <button type="button" class="btn success" id="btnConnectSteam">Connect to Steam</button>
+                  <button type="button" class="btn secondary" id="btnDisconnectSteam">Disconnect</button>
+                  <button type="button" class="btn danger btn-sm" id="btnClearSecrets">Wipe All Accounts</button>
+                </div>
+              </form>
+
+              <!-- Interactive Steam Guard Prompt (shown when connecting without shared_secret) -->
+              <div class="guard-prompt hidden" id="guardCodeBox">
+                <h3 id="setupGuardTitle">Steam Guard Verification</h3>
+                <p class="muted" id="guardCodeHint">Check your Steam Mobile app or email and enter the 5-character code:</p>
+                <div class="btn-row" id="setupGuardCodeControls">
+                  <input type="text" id="inputGuardCode" placeholder="e.g. X7K9P" maxlength="10" style="max-width: 180px" />
+                  <button class="btn primary" id="btnSubmitGuardCode">Submit Code</button>
+                </div>
+              </div>
+
+              <!-- .maFile Dropzone -->
+              <div class="mafile-box">
+                <h3>Import .maFile (Auto-fills secrets)</h3>
+                <p class="muted">Drop your <code>.maFile</code> JSON file here or paste its contents to automatically extract <code>shared_secret</code> and <code>identity_secret</code>.</p>
+                <input type="file" id="maFileInput" accept=".maFile,.mafile,.json" />
+                <textarea id="maFileTextarea" rows="4" placeholder='Or paste .maFile JSON here: { "shared_secret": "...", "identity_secret": "...", "account_name": "..." }'></textarea>
+                <label class="inline-check">
+                  <input type="checkbox" id="maFileCreateNew" />
+                  <span>Add as a separate new account</span>
+                </label>
+                <button class="btn secondary" id="btnImportMaFile">Import .maFile JSON</button>
+              </div>
             </div>
 
-            <ol class="guide-steps">
-              <li>
-                <strong>Option A — Preview First (No Hold Needed!):</strong>
-                Leave <code>shared_secret</code> &amp; <code>identity_secret</code> blank, enter your Steam username &amp; password, and sign in with a normal 5-character code from your phone. You can scan your real inventory, test all CS2 / Steam / Banana filters, and even list items (confirming them manually on your phone).
-              </li>
-              <li>
-                <strong>Option B — Use the Built-in Authenticator (SDA) Tab (No External App Needed!):</strong>
-                <ul>
-                  <li>Save your Steam account on the left, then open the <strong>Authenticator (SDA)</strong> tab.</li>
-                  <li>Follow the guided enrollment wizard — write down your <strong>Revocation Code <code>Rxxxxx</code></strong> and enter the SMS activation code.</li>
-                  <li>Or if you already have a <code>.maFile</code> from external SDA / ArchiSteamFarm, import it directly on the left.</li>
-                </ul>
-              </li>
-              <li>
-                <strong>Option C — Extract From Rooted Android / Jailbroken iOS:</strong>
-                Advanced users who already have root access on Android can copy <code>Steamguard-&lt;steamid&gt;</code> from <code>/data/data/com.valvesoftware.android.steam.community/files/</code> (avoiding the authenticator-switch cooldown).
-              </li>
-              <li>
-                <strong>Recommended Safety Workflow:</strong>
-                <ul>
-                  <li>Keep <strong>Dry-Run Mode ON</strong> while tweaking your CS2 / Steam / Banana rules.</li>
-                  <li>Keep the <strong>Auto-Confirm Safety Cap</strong> low (e.g. <code>$1.00</code>) so expensive items are always held for manual approval.</li>
-                  <li>Never share your <code>.maFile</code>, <code>Rxxxxx</code> revocation code, or <code>data/vault.json</code> with anyone!</li>
-                </ul>
-              </li>
-            </ol>
+            <!-- Step-by-Step Guide Card -->
+            <div class="card guide-card">
+              <h2>2. Getting Your Steam Guard Secrets (.maFile)</h2>
+              <div class="alert-box warn">
+                <strong>Steam Hold Notice:</strong> Steam's mobile app does not display <code>shared_secret</code> or <code>identity_secret</code>. Moving your authenticator to a desktop tool like <strong>Steam Desktop Authenticator (SDA)</strong> triggers a one-time <strong>7-to-15 day Steam trade/market hold</strong> while Steam verifies the new authenticator.
+              </div>
+
+              <ol class="guide-steps">
+                <li>
+                  <strong>Option A — Preview First (No Hold Needed!):</strong>
+                  Leave <code>shared_secret</code> &amp; <code>identity_secret</code> blank, enter your Steam username &amp; password, and sign in with a normal 5-character code from your phone. You can scan your real inventory, test all CS2 / Steam / Banana filters, and even list items (confirming them manually on your phone).
+                </li>
+                <li>
+                  <strong>Option B — Use the Built-in Authenticator (SDA) Tab (No External App Needed!):</strong>
+                  <ul>
+                    <li>Save your Steam account on the left, then open the <strong>Authenticator (SDA)</strong> tab.</li>
+                    <li>Follow the guided enrollment wizard — write down your <strong>Revocation Code <code>Rxxxxx</code></strong> and enter the SMS activation code.</li>
+                    <li>Or if you already have a <code>.maFile</code> from external SDA / ArchiSteamFarm, import it directly on the left.</li>
+                  </ul>
+                </li>
+                <li>
+                  <strong>Option C — Extract From Rooted Android / Jailbroken iOS:</strong>
+                  Advanced users who already have root access on Android can copy <code>Steamguard-&lt;steamid&gt;</code> from <code>/data/data/com.valvesoftware.android.steam.community/files/</code> (avoiding the authenticator-switch cooldown).
+                </li>
+                <li>
+                  <strong>Recommended Safety Workflow:</strong>
+                  <ul>
+                    <li>Keep <strong>Dry-Run Mode ON</strong> while tweaking your CS2 / Steam / Banana rules.</li>
+                    <li>Keep the <strong>Auto-Confirm Safety Cap</strong> low (e.g. <code>$1.00</code>) so expensive items are always held for manual approval.</li>
+                    <li>Never share your <code>.maFile</code>, <code>Rxxxxx</code> revocation code, or <code>data/vault.json</code> with anyone!</li>
+                  </ul>
+                </li>
+              </ol>
+            </div>
+          </div>
+        </div>
+
+        <!-- SETTINGS SUB-TAB 2: GENERAL & SELLING -->
+        <div class="settings-subpanel" id="settings-panel-general">
+          <form id="generalSettingsForm">
+            <div class="setup-grid">
+              <!-- Modes & Currency -->
+              <div class="card">
+                <h2>Modes &amp; Currency</h2>
+                <p class="muted" style="margin-bottom:14px">Control whether listings go live on Steam, whether rule-based auto-sell is active, and display currency.</p>
+                <div class="form-stack" style="margin-top:0">
+                  <label class="inline-check">
+                    <input type="checkbox" id="settingsDryRun" />
+                    <span><strong>Dry-Run Mode (Preview Only)</strong> — simulate listings without touching Steam Market</span>
+                  </label>
+                  <label class="inline-check">
+                    <input type="checkbox" id="settingsAutoSellEnabled" />
+                    <span><strong>Enable Rule-Based Auto-Sell</strong> — turn OFF if you only use Inventory Direct Sell &amp; Timed Sells</span>
+                  </label>
+                  <label class="inline-check">
+                    <input type="checkbox" id="settingsDemoMode" />
+                    <span><strong>Demo Inventory Mode</strong> — use sample inventories without signing in to Steam</span>
+                  </label>
+                  <label class="field" style="margin-top:6px">
+                    <span>Display Currency</span>
+                    <select id="settingsCurrency"></select>
+                    <small class="muted" id="settingsCurrencyHint">Automatically detected from your Steam Wallet when connected.</small>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Confirmation Safety -->
+              <div class="card">
+                <h2>Mobile Confirmation Safety</h2>
+                <p class="muted" style="margin-bottom:14px">Protect high-value items and trades from ever being confirmed automatically.</p>
+                <div class="form-stack" style="margin-top:0">
+                  <label class="inline-check">
+                    <input type="checkbox" id="settingsAutoConfirm" />
+                    <span><strong>Auto-Confirm listings at or below safety cap</strong></span>
+                  </label>
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Auto-Confirm Safety Cap (<span id="settingsCapSym">$</span>)</span>
+                      <input type="number" id="settingsConfirmCap" min="0.01" max="10000" step="0.05" value="1.00" />
+                    </label>
+                    <label class="field">
+                      <span>Confirmation Check Interval (sec)</span>
+                      <input type="number" id="settingsConfirmPollSec" min="5" max="300" step="1" value="20" />
+                    </label>
+                  </div>
+                  <label class="inline-check">
+                    <input type="checkbox" id="settingsOwnListingsOnly" />
+                    <span><strong>Only auto-confirm listings submitted by this app</strong> (recommended)</span>
+                  </label>
+                  <div class="muted" style="font-size:12px">
+                    Trade Offers are <strong>always</strong> held for manual review regardless of value.
+                  </div>
+                </div>
+              </div>
+
+              <!-- Batch Limits, Delays & Auto-Scan -->
+              <div class="card">
+                <h2>Batch Limits, Rate-Limit Delays &amp; Auto-Scan</h2>
+                <p class="muted" style="margin-bottom:14px">Tune Steam API pacing and background scanning intervals.</p>
+                <div class="form-stack" style="margin-top:0">
+                  <label class="inline-check">
+                    <input type="checkbox" id="settingsAutoSchedule" />
+                    <span><strong>Enable Auto-Scan Schedule</strong> (scans &amp; sells automatically while app is open)</span>
+                  </label>
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Auto-Scan Interval (minutes)</span>
+                      <input type="number" id="settingsScheduleMins" min="5" max="1440" step="1" value="30" />
+                    </label>
+                    <label class="field">
+                      <span>Max Listings Per Batch</span>
+                      <input type="number" id="settingsMaxListings" min="1" max="1000" step="1" value="25" />
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Delay Between Listings (ms)</span>
+                      <input type="number" id="settingsListingDelayMs" min="500" max="60000" step="100" value="2500" />
+                    </label>
+                    <label class="field">
+                      <span>Price Lookup Delay (ms)</span>
+                      <input type="number" id="settingsPriceDelayMs" min="1000" max="60000" step="100" value="3200" />
+                    </label>
+                  </div>
+                  <label class="field">
+                    <span>Saved Price Cache Freshness (minutes)</span>
+                    <input type="number" id="settingsPriceCacheMins" min="1" max="1440" step="1" value="30" />
+                  </label>
+                </div>
+              </div>
+
+              <!-- Default Pricing Strategy -->
+              <div class="card">
+                <h2>Default Pricing Rules</h2>
+                <p class="muted" style="margin-bottom:14px">Global fallback pricing settings (individual Game Plugins can override these).</p>
+                <div class="form-stack" style="margin-top:0">
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Default Pricing Strategy</span>
+                      <select id="settingsDefaultStrategy">
+                        <option value="week_max">Max Price of Past N Days (Default)</option>
+                        <option value="week_avg">Volume-Weighted Avg (Past N Days)</option>
+                        <option value="week_median">Median Price (Past N Days)</option>
+                        <option value="lowest_undercut">Undercut Lowest Listing</option>
+                        <option value="lowest_match">Match Lowest Listing</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Default Lookback Days</span>
+                      <input type="number" id="settingsLookbackDays" min="1" max="30" step="1" value="7" />
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Global Min Buyer Price (<span class="settings-cur-sym">$</span>)</span>
+                      <input type="number" id="settingsMinBuyerPrice" min="0.03" max="10000" step="0.01" value="0.03" />
+                    </label>
+                    <label class="field">
+                      <span>Global Max Auto-Sell Cap (<span class="settings-cur-sym">$</span>)</span>
+                      <input type="number" id="settingsMaxAutoSellPrice" min="0.05" max="100000" step="0.25" value="15.00" />
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field">
+                      <span>Undercut Amount (cents / minor units)</span>
+                      <input type="number" id="settingsUndercutCents" min="1" max="500" step="1" value="1" />
+                    </label>
+                    <label class="inline-check" style="align-self:end; padding-bottom:8px">
+                      <input type="checkbox" id="settingsTrimOutliers" />
+                      <span>Trim top 5% price spikes</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card" style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap">
+              <div>
+                <div style="font-weight:600">System &amp; Updates</div>
+                <div class="muted" id="settingsSystemSummary" style="font-size:12.5px">Loading app &amp; OS details...</div>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn secondary" id="btnSettingsCheckUpdates">Check for Updates</button>
+                <button type="submit" class="btn primary" id="btnSaveGeneralSettings">Save General &amp; Selling Settings</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- SETTINGS SUB-TAB 3: SECURITY & 2FA -->
+        <div class="settings-subpanel" id="settings-panel-security">
+          <!-- Vault Security Card -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Master-Password Vault Security</h2>
+                <p class="muted">
+                  All Steam passwords, refresh tokens, and SDA keys are encrypted in <code>data/vault.json</code> using <code>scrypt</code> + <code>AES-256-GCM</code> with zero key file on disk.
+                </p>
+              </div>
+              <button type="button" class="btn secondary btn-sm" id="btnSetupLockVault">Lock Vault Now</button>
+            </div>
+            <div class="setup-grid">
+              <div class="form-stack" style="margin-top:0">
+                <h3>Default Sign-In (Face / Fingerprint / PIN)</h3>
+                <p class="muted" id="vaultOsUnlockDesc">
+                  Use your computer's native sign-in (Windows Hello Face/PIN or Linux system auth) as the default way to unlock when you open the app or return after timeout.
+                </p>
+                <label class="inline-check">
+                  <input type="checkbox" id="toggleVaultOsUnlock" checked />
+                  <strong id="vaultOsUnlockLabel">Unlock with Windows Hello / Computer PIN by default</strong>
+                </label>
+
+                <h3 style="margin-top:14px">Auto-Lock Idle Timeout</h3>
+                <p class="muted">Automatically lock the vault and wipe keys from memory after inactivity (set to <code>0</code> for manual lock only).</p>
+                <div class="btn-row">
+                  <input type="number" id="inputVaultAutoLockMins" min="0" max="1440" value="15" class="input-sm" />
+                  <span class="muted">minutes</span>
+                  <button type="button" class="btn primary btn-sm" id="btnSaveVaultAutoLock">Save Timeout</button>
+                </div>
+              </div>
+              <form id="changePassphraseForm" class="form-stack" style="margin-top:0">
+                <h3>Change Master Passphrase</h3>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Current Master Passphrase</span>
+                    <input type="password" id="vaultOldPass" autocomplete="current-password" required />
+                  </label>
+                  <label class="field">
+                    <span>New Master Passphrase (min 8 chars)</span>
+                    <input type="password" id="vaultNewPass" autocomplete="new-password" minlength="8" required />
+                  </label>
+                </div>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Confirm New Passphrase</span>
+                    <input type="password" id="vaultNewPassConfirm" autocomplete="new-password" minlength="8" required />
+                  </label>
+                  <div style="display:flex; align-items:flex-end">
+                    <button type="submit" class="btn primary btn-sm" id="btnChangePassphrase">Update Master Passphrase</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+
+            <!-- New-Computer 2FA Protection -->
+            <div style="margin-top:18px; padding-top:16px; border-top:1px solid var(--border)">
+              <div class="card-header" style="margin-bottom:8px">
+                <div>
+                  <h3 style="margin:0">New-Computer Two-Factor Authentication (Vault 2FA)</h3>
+                  <p class="muted" style="margin-top:4px">
+                    Require a 6-digit code from an authenticator app (Google Authenticator, Microsoft Authenticator, Authy, Apple Passwords, Bitwarden) whenever your vault or transfer bundle is unlocked on a different computer.
+                  </p>
+                </div>
+                <span class="tag-badge" id="vault2faStatusBadge">Not Enabled</span>
+              </div>
+              <div class="btn-row" id="vault2faActions">
+                <button type="button" class="btn primary btn-sm" id="btnStartVault2fa">Enable Vault 2FA</button>
+                <button type="button" class="btn danger btn-sm hidden" id="btnDisableVault2fa">Disable Vault 2FA</button>
+              </div>
+              <div id="vault2faSetupBox" class="form-stack hidden" style="margin-top:12px; padding:14px; border:1px solid var(--border); border-radius:8px; background:rgba(13,17,23,0.5)">
+                <div class="vault-2fa-setup-grid">
+                  <div class="vault-2fa-qr-wrap" id="vault2faQrWrap">
+                    <img id="vault2faQrImg" class="vault-2fa-qr" alt="Vault 2FA QR Code — scan with your authenticator app" />
+                  </div>
+                  <div class="form-stack" style="margin-top:0; flex:1; min-width:240px">
+                    <div style="font-weight:600; font-size:13.5px">Scan this QR code with your authenticator app</div>
+                    <div class="muted" style="font-size:12.5px">
+                      Open Google Authenticator, Microsoft Authenticator, Authy, Apple Passwords, or Bitwarden and scan the QR code on the left (generated 100% locally on your PC).
+                    </div>
+                    <div class="muted" style="font-size:12px; margin-top:4px">
+                      Can&rsquo;t scan? Enter this setup key manually (TOTP, 6 digits, 30s):
+                    </div>
+                    <div class="btn-row" style="align-items:center">
+                      <code id="vault2faSecretDisplay" style="font-size:13.5px; letter-spacing:1.2px; padding:6px 10px; background:var(--bg); border-radius:6px; border:1px solid var(--border); word-break:break-all"></code>
+                      <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faSecret">Copy Key</button>
+                      <button type="button" class="btn secondary btn-sm" id="btnCopyVault2faUri">Copy URI</button>
+                    </div>
+                    <div class="btn-row" style="margin-top:6px">
+                      <input type="text" id="vault2faVerifyCode" maxlength="6" placeholder="Enter 6-digit code" autocomplete="off" style="max-width:180px; font-family:monospace" />
+                      <button type="button" class="btn success btn-sm" id="btnConfirmVault2fa">Verify &amp; Activate 2FA</button>
+                      <button type="button" class="btn secondary btn-sm" id="btnCancelVault2fa">Cancel</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div id="vault2faRecoveryBox" class="sda-reveal-box hidden" style="margin-top:12px">
+                <div style="font-weight:700; color:var(--amber); margin-bottom:6px">Save Your 8 Single-Use Backup Recovery Codes (Shown Once!)</div>
+                <pre id="vault2faRecoveryCodes" style="margin:0; font-family:monospace; font-size:13px; line-height:1.6"></pre>
+                <div class="btn-row" style="margin-top:8px">
+                  <button type="button" class="btn secondary btn-sm" id="btnCopyVaultRecoveryCodes">Copy All Codes</button>
+                  <button type="button" class="btn secondary btn-sm" id="btnHideVaultRecoveryCodes">I Saved Them</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SETTINGS SUB-TAB 4: TRANSFER & BACKUP -->
+        <div class="settings-subpanel" id="settings-panel-transfer">
+          <!-- Transfer to Another Computer / OS Card -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Transfer Config, Accounts &amp; Authenticators to Another Computer / OS</h2>
+                <p class="muted">
+                  Move everything seamlessly between <strong>Windows</strong> and <strong>Linux</strong> (all Steam accounts, passwords, Built-in SDA keys, plugin rules, disabled games, and timed sell schedules). Changing computers always requires <strong>2FA verification</strong> to unlock.
+                </p>
+              </div>
+            </div>
+            <div class="setup-grid">
+              <form id="transferExportForm" class="form-stack" style="margin-top:0">
+                <h3>Export to New Computer (<code>.sas-transfer.enc</code>)</h3>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Transfer Passphrase (min 8 chars)</span>
+                    <input type="password" id="transferExportPass" autocomplete="new-password" minlength="8" placeholder="Passphrase for this transfer file" required />
+                  </label>
+                  <label class="field">
+                    <span>Confirm Transfer Passphrase</span>
+                    <input type="password" id="transferExportPassConfirm" autocomplete="new-password" minlength="8" placeholder="Re-enter transfer passphrase" required />
+                  </label>
+                </div>
+                <label class="inline-check">
+                  <input type="checkbox" id="transferIncludeHistory" checked />
+                  <span>Include listing &amp; confirmation history</span>
+                </label>
+                <div class="btn-row">
+                  <button type="submit" class="btn primary" id="btnExportTransfer">Export Encrypted Transfer File</button>
+                </div>
+                <div id="transferGeneratedCodeBox" class="sda-reveal-box hidden" style="margin-top:8px">
+                  <div style="font-weight:700; color:var(--amber)">One-Time 6-Digit Transfer 2FA Code (NOT saved in file!)</div>
+                  <div class="muted" style="font-size:12px; margin:4px 0 6px">
+                    Enter this 6-digit code on your new computer along with your Transfer Passphrase to decrypt and unlock your transfer:
+                  </div>
+                  <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+                    <div class="sda-revocation-code" id="transferGeneratedCode">------</div>
+                    <button type="button" class="btn secondary btn-sm" id="btnCopyTransferCode">Copy Code</button>
+                    <button type="button" class="btn secondary btn-sm" id="btnHideTransferCode">Done</button>
+                  </div>
+                </div>
+              </form>
+
+              <form id="transferImportSetupForm" class="form-stack" style="margin-top:0">
+                <h3>Import From Another Computer</h3>
+                <label class="field">
+                  <span>Choose <code>.sas-transfer.enc</code> File</span>
+                  <input type="file" id="setupTransferFile" accept=".enc,.json" />
+                </label>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Transfer Passphrase</span>
+                    <input type="password" id="setupTransferPass" autocomplete="off" required />
+                  </label>
+                  <label class="field">
+                    <span id="setupTransfer2faLabel">6-Digit 2FA / Transfer Code (Required)</span>
+                    <input type="text" id="setupTransfer2faCode" autocomplete="off" placeholder="e.g. 123456" style="font-family:monospace" required />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>New Master Passphrase for This PC (optional — defaults to Transfer Passphrase)</span>
+                  <input type="password" id="setupTransferNewMasterPass" autocomplete="new-password" minlength="8" placeholder="Leave blank to reuse transfer passphrase" />
+                </label>
+                <div class="btn-row">
+                  <button type="submit" class="btn success" id="btnSetupImportTransfer">Import &amp; Restore Everything</button>
+                </div>
+              </form>
+            </div>
           </div>
         </div>
       </section>

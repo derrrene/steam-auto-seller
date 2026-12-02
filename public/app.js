@@ -429,6 +429,7 @@ function renderTopAndSidebar() {
     autoLockInp.value = String(cfg.general.vaultAutoLockMinutes ?? state.vault?.autoLockMinutes ?? 15);
   }
   renderVaultSecuritySettings();
+  renderGeneralSettings();
   document.getElementById('nextScheduleLabel').textContent = seller?.nextScheduledRunAt
     ? `Next run: ${new Date(seller.nextScheduledRunAt).toLocaleTimeString()}`
     : '';
@@ -1701,6 +1702,16 @@ function renderUpdateStatus() {
       u.updateMethod === 'archive' ? ' (ZIP/Archive updater)' : ''
     }`;
   }
+  const sysSumEl = document.getElementById('settingsSystemSummary');
+  if (sysSumEl) {
+    const parts = [
+      u.localCommit ? `Version v${u.localVersion} (${u.localCommit})` : `Version v${u.localVersion}`,
+      u.platform?.osName || null,
+      u.platform?.schedulerLabel || null,
+      u.updateAvailable ? `Update available (${u.remoteCommit || u.remoteVersion})` : u.checkedAt ? 'Up to date' : null,
+    ].filter(Boolean);
+    sysSumEl.textContent = parts.join(' · ');
+  }
 
   if (u.checking) {
     checkBtn.disabled = true;
@@ -1813,7 +1824,7 @@ document.getElementById('toggleDemoMode').addEventListener('change', async (e) =
 document.getElementById('btnSidebarConnect').addEventListener('click', async () => {
   const hasSaved = Boolean(state.account?.hasRefreshToken || state.account?.hasPassword);
   if (!hasSaved) {
-    document.querySelector('.nav-btn[data-tab="setup"]')?.click();
+    openSettingsSubtab('accounts');
     return;
   }
   try {
@@ -1821,7 +1832,7 @@ document.getElementById('btnSidebarConnect').addEventListener('click', async () 
     toast('Connecting to Steam...', 'info');
   } catch (err) {
     toast(err.message, 'error');
-    document.querySelector('.nav-btn[data-tab="setup"]')?.click();
+    openSettingsSubtab('accounts');
   }
 });
 
@@ -1846,6 +1857,198 @@ document.getElementById('btnRefreshWallet').addEventListener('click', async () =
   } finally {
     btn.disabled = false;
     btn.textContent = 'Sync';
+  }
+});
+
+function openSettingsSubtab(subtab = 'accounts') {
+  document.querySelector('.nav-btn[data-tab="setup"]')?.click();
+  document.querySelectorAll('.settings-tab-btn').forEach((btn) => {
+    const isActive = btn.dataset.settingsTab === subtab;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+  });
+  document.querySelectorAll('.settings-subpanel').forEach((panel) => {
+    panel.classList.toggle('active', panel.id === `settings-panel-${subtab}`);
+  });
+}
+
+function renderGeneralSettings() {
+  const cfg = state.config;
+  if (!cfg) return;
+  const g = cfg.general || {};
+  const conf = cfg.confirmation || {};
+  const pr = cfg.pricing || {};
+  const steam = state.steam || {};
+  const cur = getActiveCurrency();
+  const spec = getCurrencyInputSpec();
+  const symText = cur.symbol.trim() || cur.code;
+
+  const setCheck = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el) el.checked = Boolean(val);
+  };
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el) el.value = String(val);
+  };
+
+  setCheck('settingsDryRun', g.dryRun);
+  setCheck('settingsAutoSellEnabled', g.autoSellEnabled !== false);
+  setCheck('settingsDemoMode', g.demoMode);
+  setCheck('settingsAutoConfirm', conf.autoConfirmEnabled);
+  setCheck('settingsOwnListingsOnly', conf.onlyAutoConfirmOwnListings !== false);
+  setCheck('settingsAutoSchedule', g.autoScheduleEnabled);
+  setCheck('settingsTrimOutliers', pr.trimOutliers);
+
+  const capSym = document.getElementById('settingsCapSym');
+  if (capSym) capSym.textContent = symText;
+  document.querySelectorAll('.settings-cur-sym').forEach((el) => {
+    el.textContent = symText;
+  });
+
+  const curSel = document.getElementById('settingsCurrency');
+  if (curSel && state.currencies.length > 0) {
+    if (curSel.options.length === 0) {
+      curSel.innerHTML = state.currencies
+        .map((c) => `<option value="${c.id}">${esc(c.code)} (${esc(c.symbol.trim())})</option>`)
+        .join('');
+    }
+    if (document.activeElement !== curSel) curSel.value = String(cur.id);
+    curSel.disabled = steam.status === 'connected' && Boolean(g.currencyAutoDetected);
+  }
+  const curHint = document.getElementById('settingsCurrencyHint');
+  if (curHint) {
+    curHint.textContent =
+      steam.status === 'connected' && g.currencyAutoDetected
+        ? `Auto-detected from your connected Steam Wallet (${cur.code}).`
+        : 'Select display currency (automatically synced when connected to Steam).';
+  }
+
+  const capInp = document.getElementById('settingsConfirmCap');
+  if (capInp) {
+    capInp.min = String(spec.capMin);
+    capInp.step = String(spec.capStep);
+    if (document.activeElement !== capInp) {
+      capInp.value = Number(conf.autoConfirmMaxUsd ?? 1.0).toFixed(spec.decimals);
+    }
+  }
+  setVal('settingsConfirmPollSec', conf.confirmPollIntervalSeconds ?? 20);
+  setVal('settingsScheduleMins', g.scheduleIntervalMinutes ?? 30);
+  setVal('settingsMaxListings', g.maxListingsPerRun ?? 25);
+  setVal('settingsListingDelayMs', g.listingDelayMs ?? 2500);
+  setVal('settingsPriceDelayMs', g.priceLookupDelayMs ?? 3200);
+  setVal('settingsPriceCacheMins', g.priceCacheTtlMinutes ?? 30);
+
+  const normalizedStrat = pr.defaultStrategy === 'undercut_lowest' ? 'lowest_undercut' : pr.defaultStrategy || 'week_max';
+  setVal('settingsDefaultStrategy', normalizedStrat);
+  setVal('settingsLookbackDays', pr.lookbackDays ?? 7);
+  setVal('settingsUndercutCents', pr.undercutCents ?? 1);
+
+  const minInp = document.getElementById('settingsMinBuyerPrice');
+  if (minInp) {
+    minInp.min = String(spec.min);
+    minInp.step = String(spec.step);
+    if (document.activeElement !== minInp) {
+      minInp.value = Number(pr.minBuyerPriceUsd ?? spec.min).toFixed(spec.decimals);
+    }
+  }
+  const maxInp = document.getElementById('settingsMaxAutoSellPrice');
+  if (maxInp) {
+    maxInp.min = String(spec.min);
+    maxInp.step = String(spec.capStep);
+    if (document.activeElement !== maxInp) {
+      maxInp.value = Number(pr.maxAutoSellPriceUsd ?? 15.0).toFixed(spec.decimals);
+    }
+  }
+}
+
+document.querySelectorAll('.settings-tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    openSettingsSubtab(btn.dataset.settingsTab || 'accounts');
+  });
+});
+
+document.getElementById('btnOpenGeneralSettings')?.addEventListener('click', () => {
+  openSettingsSubtab('general');
+});
+
+document.getElementById('topCapBadge')?.addEventListener('click', () => {
+  openSettingsSubtab('general');
+});
+
+document.getElementById('btnSettingsCheckUpdates')?.addEventListener('click', () => {
+  document.getElementById('btnCheckUpdates')?.click();
+});
+
+document.getElementById('generalSettingsForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById('btnSaveGeneralSettings');
+  const nextDryRun = Boolean(document.getElementById('settingsDryRun')?.checked);
+  const nextDemoMode = Boolean(document.getElementById('settingsDemoMode')?.checked);
+  const prevDryRun = Boolean(state.config?.general?.dryRun);
+
+  if (prevDryRun && !nextDryRun && !nextDemoMode) {
+    const confirmed = window.confirm(
+      'Disable Dry-Run Mode and switch to LIVE SELLING?\n\nSelling actions will create REAL Steam Community Market listings on your account.'
+    );
+    if (!confirmed) {
+      document.getElementById('settingsDryRun').checked = true;
+      return;
+    }
+  }
+
+  const curSel = document.getElementById('settingsCurrency');
+  const generalPatch = {
+    dryRun: nextDryRun,
+    autoSellEnabled: Boolean(document.getElementById('settingsAutoSellEnabled')?.checked),
+    demoMode: nextDemoMode,
+    autoScheduleEnabled: Boolean(document.getElementById('settingsAutoSchedule')?.checked),
+    scheduleIntervalMinutes: Number(document.getElementById('settingsScheduleMins')?.value || 30),
+    maxListingsPerRun: Number(document.getElementById('settingsMaxListings')?.value || 25),
+    listingDelayMs: Number(document.getElementById('settingsListingDelayMs')?.value || 2500),
+    priceLookupDelayMs: Number(document.getElementById('settingsPriceDelayMs')?.value || 3200),
+    priceCacheTtlMinutes: Number(document.getElementById('settingsPriceCacheMins')?.value || 30),
+  };
+  if (curSel && !curSel.disabled && curSel.value) {
+    generalPatch.currency = Number(curSel.value);
+  }
+
+  const payload = {
+    general: generalPatch,
+    confirmation: {
+      autoConfirmEnabled: Boolean(document.getElementById('settingsAutoConfirm')?.checked),
+      autoConfirmMaxUsd: Number(document.getElementById('settingsConfirmCap')?.value || 1.0),
+      confirmPollIntervalSeconds: Number(document.getElementById('settingsConfirmPollSec')?.value || 20),
+      onlyAutoConfirmOwnListings: Boolean(document.getElementById('settingsOwnListingsOnly')?.checked),
+    },
+    pricing: {
+      defaultStrategy: document.getElementById('settingsDefaultStrategy')?.value || 'week_max',
+      lookbackDays: Number(document.getElementById('settingsLookbackDays')?.value || 7),
+      undercutCents: Number(document.getElementById('settingsUndercutCents')?.value || 1),
+      minBuyerPriceUsd: Number(document.getElementById('settingsMinBuyerPrice')?.value || 0.03),
+      maxAutoSellPriceUsd: Number(document.getElementById('settingsMaxAutoSellPrice')?.value || 15.0),
+      trimOutliers: Boolean(document.getElementById('settingsTrimOutliers')?.checked),
+    },
+  };
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Saving...';
+  }
+  try {
+    await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    await refreshFullState();
+    toast('Saved General & Selling settings!', 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Save General & Selling Settings';
+    }
   }
 });
 
@@ -1997,7 +2200,7 @@ document.getElementById('sidebarAccountSelect').addEventListener('change', async
   if (val === '__add_new__') {
     state.editingAccountId = '__new__';
     renderAccountForm();
-    document.querySelector('.nav-btn[data-tab="setup"]')?.click();
+    openSettingsSubtab('accounts');
     return;
   }
   if (!val || val === state.accounts?.activeAccountId) return;
