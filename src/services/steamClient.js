@@ -32,20 +32,66 @@ export class SteamClientService extends EventEmitter {
     this.sessionId = null;
     this.cookies = [];
     this.timeOffset = 0;
+    this._connectGen = 0;
+    this._inventoryCacheEpoch = 0;
+    this._lastWebLogOnAt = 0;
+    this._usedRefreshToken = false;
+    this._scopedCredentials = null;
+    this._onScopedRefreshTokenUpdated = null;
     this._pendingGuardCallback = null;
     this._pendingGuardDomain = null;
     this._awaitingDeviceConfirm = false;
     this._activeLoginSession = null;
     this._inventoryCache = new Map();
     this._inventoryInFlight = new Map();
+
+    // Automatically refresh expired web cookies when CM client is still connected (debounced)
+    this.community.on('sessionExpired', (err) => {
+      if (!this.client || this.status !== 'connected') return;
+      const now = Date.now();
+      if (now - this._lastWebLogOnAt < 5000) return;
+      this._lastWebLogOnAt = now;
+      logger.warn(
+        'steam',
+        `Steam web session expired${err?.message ? ` (${err.message})` : ''} — requesting fresh web cookies...`
+      );
+      try {
+        this.client.webLogOn();
+      } catch (reErr) {
+        logger.error('steam', `Failed to refresh Steam web session: ${reErr.message}`);
+      }
+    });
   }
 
   isLoggedIn() {
-    return this.status === 'connected' && Boolean(this.steamId) && this.cookies.length > 0;
+    return (
+      this.status === 'connected' &&
+      Boolean(this.steamId) &&
+      Boolean(this.sessionId) &&
+      this.cookies.length > 0
+    );
   }
 
   getStatus() {
-    const secrets = this.configStore.getSafeAccountInfo(this.activeAccountId);
+    let secrets = {};
+    if (this._scopedCredentials) {
+      secrets = {
+        id: this._scopedCredentials.accountId || this.activeAccountId || null,
+        label: this._scopedCredentials.label || 'Scheduled Runner',
+        steamId: this._scopedCredentials.steamId || null,
+        username: this._scopedCredentials.username || '',
+        hasSharedSecret: false,
+        hasIdentitySecret: Boolean(
+          this._scopedCredentials.mode === 'list_and_confirm' && this._scopedCredentials.identitySecret
+        ),
+      };
+    } else {
+      try {
+        secrets = this.configStore.getSafeAccountInfo(this.activeAccountId) || {};
+      } catch {
+        secrets = {};
+      }
+    }
     const cfg = this.configStore.getConfig().general;
     const activeCurrency = this.walletCurrency || getCurrencyInfo(cfg.currency || 1);
     return {
@@ -70,67 +116,170 @@ export class SteamClientService extends EventEmitter {
       awaitingGuardCode: Boolean(this._pendingGuardCallback || this._awaitingDeviceConfirm),
       awaitingDeviceConfirm: Boolean(this._awaitingDeviceConfirm),
       guardDomain: this._pendingGuardDomain,
-      hasSharedSecret: secrets.hasSharedSecret,
-      hasIdentitySecret: secrets.hasIdentitySecret,
-      username: secrets.username,
+      hasSharedSecret: Boolean(secrets.hasSharedSecret),
+      hasIdentitySecret: Boolean(secrets.hasIdentitySecret),
+      username: secrets.username || '',
+      scopedSession: Boolean(this._scopedCredentials),
     };
   }
 
-  async syncSteamTimeOffset() {
+  async syncSteamTimeOffset(timeoutMs = 10_000) {
     return new Promise((resolve) => {
-      SteamTotp.getTimeOffset((err, offset) => {
-        if (!err && Number.isFinite(offset)) {
-          this.timeOffset = offset;
-          logger.info('steam', `Synced Steam server time offset: ${offset}s`);
-        }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        logger.warn(
+          'steam',
+          `Steam time offset sync timed out after ${timeoutMs}ms — using cached offset (${this.timeOffset}s).`
+        );
         resolve(this.timeOffset);
-      });
+      }, timeoutMs);
+      timer.unref?.();
+
+      try {
+        SteamTotp.getTimeOffset((err, offset) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (!err && Number.isFinite(offset)) {
+            this.timeOffset = offset;
+            logger.info('steam', `Synced Steam server time offset: ${offset}s`);
+          }
+          resolve(this.timeOffset);
+        });
+      } catch {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(this.timeOffset);
+        }
+      }
     });
   }
 
-  generateCurrentAuthCode(accountId = null) {
-    const { sharedSecret } = this.configStore.getSecrets(accountId || this.activeAccountId);
-    if (!sharedSecret) return null;
-    return {
-      code: SteamTotp.generateAuthCode(sharedSecret, this.timeOffset),
-      secondsRemaining: 30 - (Math.floor(Date.now() / 1000 + this.timeOffset) % 30),
-    };
+  /**
+   * Generate a live Steam Guard TOTP code for any specified account without switching active session.
+   */
+  getAuthCodeForAccount(accountId) {
+    if (!accountId) return null;
+    try {
+      const secrets = this.configStore.getSecrets(accountId);
+      if (!secrets?.sharedSecret) return null;
+      return {
+        accountId,
+        code: SteamTotp.generateAuthCode(secrets.sharedSecret, this.timeOffset),
+        secondsRemaining: 30 - (Math.floor(Date.now() / 1000 + this.timeOffset) % 30),
+      };
+    } catch {
+      return null;
+    }
   }
 
-  async connect({ manualAuthCode = null, accountId = null } = {}) {
-    if (accountId) {
-      this.configStore.setActiveAccount(accountId);
+  generateCurrentAuthCode(accountId = null) {
+    const targetId = accountId || this.activeAccountId || this.configStore.getActiveAccountId?.();
+    if (!targetId) {
+      try {
+        const { sharedSecret } = this.configStore.getSecrets();
+        if (!sharedSecret) return null;
+        return {
+          code: SteamTotp.generateAuthCode(sharedSecret, this.timeOffset),
+          secondsRemaining: 30 - (Math.floor(Date.now() / 1000 + this.timeOffset) % 30),
+        };
+      } catch {
+        return null;
+      }
     }
-    const secrets = this.configStore.getSecrets(accountId);
-    if (!secrets.username && !secrets.refreshToken) {
-      throw new Error('Steam username/password or .maFile must be configured first.');
+    return this.getAuthCodeForAccount(targetId);
+  }
+
+  async connect({
+    manualAuthCode = null,
+    accountId = null,
+    scopedCredentials = null,
+    onScopedRefreshTokenUpdated = null,
+    _skipRefreshToken = false,
+  } = {}) {
+    const isScoped = Boolean(scopedCredentials && typeof scopedCredentials === 'object');
+    let secrets = null;
+    let targetAccountId = null;
+
+    if (isScoped) {
+      if (!scopedCredentials.refreshToken || typeof scopedCredentials.refreshToken !== 'string') {
+        throw new Error('Scoped runner credentials are missing a valid Steam refreshToken.');
+      }
+      secrets = {
+        id: scopedCredentials.accountId || accountId || null,
+        label: scopedCredentials.label || 'Scheduled Runner',
+        username: scopedCredentials.username || '',
+        password: '',
+        sharedSecret: '',
+        identitySecret:
+          scopedCredentials.mode === 'list_and_confirm' ? scopedCredentials.identitySecret || '' : '',
+        refreshToken: scopedCredentials.refreshToken,
+        steamId: scopedCredentials.steamId || null,
+      };
+      targetAccountId = secrets.id;
+    } else {
+      if (accountId) {
+        this.configStore.setActiveAccount(accountId);
+      }
+      secrets = this.configStore.getSecrets(accountId);
+      const canUseRefresh = Boolean(!_skipRefreshToken && secrets.refreshToken && !manualAuthCode);
+      const canUsePassword = Boolean(secrets.username && secrets.password);
+      if (!canUseRefresh && !canUsePassword) {
+        throw new Error(
+          secrets.username || secrets.refreshToken
+            ? 'Username and password are required to sign in.'
+            : 'Steam username/password or .maFile must be configured first.'
+        );
+      }
+      targetAccountId = secrets.id || this.configStore.getActiveAccountId();
     }
 
-    if (this.client) {
+    // Tear down any previous connection / login session and advance generation BEFORE awaiting
+    if (this.client || this._activeLoginSession || this.status !== 'disconnected') {
       this.disconnect();
     }
+    const gen = ++this._connectGen;
 
-    const targetAccountId = secrets.id || this.configStore.getActiveAccountId();
     this.activeAccountId = targetAccountId;
-
-    await this.syncSteamTimeOffset();
+    this._scopedCredentials = isScoped ? { ...scopedCredentials } : null;
+    this._onScopedRefreshTokenUpdated =
+      isScoped && typeof onScopedRefreshTokenUpdated === 'function' ? onScopedRefreshTokenUpdated : null;
 
     this.status = 'connecting';
     this.lastError = null;
     this._pendingGuardCallback = null;
+    this._awaitingDeviceConfirm = false;
+    this._pendingGuardDomain = null;
     this.emit('status', this.getStatus());
 
-    this.client = new SteamUser({ autoRelogin: true });
+    await this.syncSteamTimeOffset();
 
-    this.client.on('loggedOn', () => {
-      this.steamId = this.client.steamID?.getSteamID64() || null;
-      if (this.steamId && targetAccountId) {
-        this.configStore.updateSecrets({ steamId: this.steamId }, targetAccountId);
+    // Another connect() or disconnect() happened while syncing time offset — abort cleanly!
+    if (gen !== this._connectGen) {
+      return;
+    }
+
+    const client = new SteamUser({ autoRelogin: true });
+    this.client = client;
+
+    client.on('loggedOn', () => {
+      if (gen !== this._connectGen || this.client !== client) return;
+      this.steamId = client.steamID?.getSteamID64() || null;
+      if (this.steamId && targetAccountId && !isScoped) {
+        try {
+          this.configStore.updateSecrets({ steamId: this.steamId }, targetAccountId);
+        } catch {
+          // Vault may have locked mid-connect
+        }
       }
-      logger.success('steam', `Logged into Steam (${secrets.label || secrets.username || targetAccountId})`);
+      logger.success('steam', `Logged into Steam (${secrets.label || secrets.username || targetAccountId || 'scoped'})`);
     });
 
-    this.client.on('accountInfo', (name, country) => {
+    client.on('accountInfo', (name, country) => {
+      if (gen !== this._connectGen || this.client !== client) return;
       this.personaName = name;
       if (country) {
         this.accountCountry = country;
@@ -150,12 +299,18 @@ export class SteamClientService extends EventEmitter {
       this.emit('status', this.getStatus());
     });
 
-    this.client.on('wallet', (hasWallet, currency, balance) => {
+    client.on('wallet', (hasWallet, currency, balance) => {
+      if (gen !== this._connectGen || this.client !== client) return;
       this.hasWallet = Boolean(hasWallet);
       const info = currency
         ? getCurrencyInfo(currency)
         : this.walletCurrency || getCurrencyByCountry(this.accountCountry);
-      this.walletCurrency = info;
+      this.walletCurrency = {
+        ...info,
+        walletFeeMinimum: this.walletCurrency?.id === info.id ? this.walletCurrency.walletFeeMinimum ?? null : null,
+        walletCurrencyIncrement:
+          this.walletCurrency?.id === info.id ? this.walletCurrency.walletCurrencyIncrement ?? null : null,
+      };
       this.walletBalance = Number.isFinite(Number(balance)) ? Number(balance) : 0;
       this.walletUpdatedAt = new Date().toISOString();
       const changed = this.configStore.applyDetectedCurrency(info.id);
@@ -165,18 +320,20 @@ export class SteamClientService extends EventEmitter {
           this.hasWallet ? '' : ', unfunded'
         })`
       );
-      this.emit('walletUpdated', { currency: info, balance: this.walletBalance, currencyChanged: changed });
+      this.emit('walletUpdated', { currency: this.walletCurrency, balance: this.walletBalance, currencyChanged: changed });
       this.emit('status', this.getStatus());
     });
 
     // Also read raw ClientWalletInfoUpdate (EMsg 5528) so 64-bit balances & pending market funds aren't missed
-    if (this.client._handlerManager?.add) {
-      this.client._handlerManager.add(5528, (body) => {
-        if (!body) return;
+    if (client._handlerManager?.add) {
+      client._handlerManager.add(5528, (body) => {
+        if (gen !== this._connectGen || this.client !== client || !body) return;
         const info = body.currency
           ? getCurrencyInfo(body.currency)
           : this.walletCurrency || getCurrencyByCountry(this.accountCountry);
-        const divisor = info.decimals === 0 ? 1 : 100;
+        // Steam ALWAYS encodes EMsg 5528 balance64 / balance64_delayed in hundredths (minor units),
+        // even for zero-decimal currencies (JPY/KRW/VND/IDR/CLP).
+        const divisor = 100;
         const rawBal = Number(body.balance64 ?? body.balance ?? 0);
         const rawPending = Number(body.balance64_delayed ?? body.balance_delayed ?? 0);
         if (Number.isFinite(rawBal)) {
@@ -186,26 +343,59 @@ export class SteamClientService extends EventEmitter {
           this.walletPendingBalance = Number((rawPending / divisor).toFixed(info.decimals));
         }
         if (body.has_wallet) this.hasWallet = true;
-        this.walletCurrency = info;
+        this.walletCurrency = {
+          ...info,
+          walletFeeMinimum: this.walletCurrency?.id === info.id ? this.walletCurrency.walletFeeMinimum ?? null : null,
+          walletCurrencyIncrement:
+            this.walletCurrency?.id === info.id ? this.walletCurrency.walletCurrencyIncrement ?? null : null,
+        };
         this.walletUpdatedAt = new Date().toISOString();
         const changed = this.configStore.applyDetectedCurrency(info.id);
-        this.emit('walletUpdated', { currency: info, balance: this.walletBalance, currencyChanged: changed });
+        this.emit('walletUpdated', {
+          currency: this.walletCurrency,
+          balance: this.walletBalance,
+          currencyChanged: changed,
+        });
         this.emit('status', this.getStatus());
       });
     }
 
-    this.client.on('refreshToken', (token) => {
-      this.configStore.updateSecrets({ refreshToken: token }, targetAccountId);
-      logger.info('steam', 'Saved Steam refresh token locally for automatic re-login.');
+    client.on('refreshToken', (token) => {
+      if (gen !== this._connectGen || this.client !== client) return;
+      if (isScoped) {
+        if (this._scopedCredentials) {
+          this._scopedCredentials.refreshToken = token;
+        }
+        if (this._onScopedRefreshTokenUpdated) {
+          Promise.resolve(this._onScopedRefreshTokenUpdated(token)).catch((err) => {
+            logger.warn('steam', `Could not persist rotated scoped refresh token: ${err.message}`);
+          });
+        }
+        logger.info('steam', 'Rotated scoped Steam refresh token for scheduled runner.');
+        return;
+      }
+      try {
+        this.configStore.updateSecrets({ refreshToken: token }, targetAccountId);
+        logger.info('steam', 'Saved Steam refresh token locally for automatic re-login.');
+      } catch (err) {
+        logger.warn('steam', `Could not save refreshed token (vault locked?): ${err.message}`);
+      }
     });
 
-    this.client.on('steamGuard', (domain, callback, lastCodeWrong) => {
-      const currentSecrets = this.configStore.getSecrets(targetAccountId);
-      if (currentSecrets.sharedSecret && !lastCodeWrong) {
-        const code = SteamTotp.generateAuthCode(currentSecrets.sharedSecret, this.timeOffset);
-        logger.info('steam', 'Auto-generated Steam Guard 2FA login code from shared_secret.');
-        callback(code);
-        return;
+    client.on('steamGuard', (domain, callback, lastCodeWrong) => {
+      if (gen !== this._connectGen || this.client !== client) return;
+      if (!isScoped) {
+        try {
+          const currentSecrets = this.configStore.getSecrets(targetAccountId);
+          if (currentSecrets.sharedSecret && !lastCodeWrong) {
+            const code = SteamTotp.generateAuthCode(currentSecrets.sharedSecret, this.timeOffset);
+            logger.info('steam', 'Auto-generated Steam Guard 2FA login code from shared_secret.');
+            callback(code);
+            return;
+          }
+        } catch {
+          // Fall through to manual guard code
+        }
       }
 
       if (manualAuthCode && !lastCodeWrong) {
@@ -223,27 +413,38 @@ export class SteamClientService extends EventEmitter {
       this.emit('status', this.getStatus());
     });
 
-    this.client.on('webSession', (sessionID, cookies) => {
+    client.on('webSession', (sessionID, cookies) => {
+      if (gen !== this._connectGen || this.client !== client) return;
       this.sessionId = sessionID;
       this.cookies = cookies;
       this.community.setCookies(cookies);
       this.status = 'connected';
       this.lastError = null;
       this._pendingGuardCallback = null;
+      this._awaitingDeviceConfirm = false;
 
       // Sync wallet immediately if steam-user already populated client.wallet before webSession
-      if (this.client?.wallet) {
-        this.hasWallet = Boolean(this.client.wallet.hasWallet);
-        const info = this.client.wallet.currency
-          ? getCurrencyInfo(this.client.wallet.currency)
+      if (client.wallet) {
+        this.hasWallet = Boolean(client.wallet.hasWallet);
+        const info = client.wallet.currency
+          ? getCurrencyInfo(client.wallet.currency)
           : this.walletCurrency || getCurrencyByCountry(this.accountCountry);
-        this.walletCurrency = info;
-        this.walletBalance = Number.isFinite(Number(this.client.wallet.balance))
-          ? Number(this.client.wallet.balance)
+        this.walletCurrency = {
+          ...info,
+          walletFeeMinimum: this.walletCurrency?.id === info.id ? this.walletCurrency.walletFeeMinimum ?? null : null,
+          walletCurrencyIncrement:
+            this.walletCurrency?.id === info.id ? this.walletCurrency.walletCurrencyIncrement ?? null : null,
+        };
+        this.walletBalance = Number.isFinite(Number(client.wallet.balance))
+          ? Number(client.wallet.balance)
           : 0;
         this.walletUpdatedAt = new Date().toISOString();
         const changed = this.configStore.applyDetectedCurrency(info.id);
-        this.emit('walletUpdated', { currency: info, balance: this.walletBalance, currencyChanged: changed });
+        this.emit('walletUpdated', {
+          currency: this.walletCurrency,
+          balance: this.walletBalance,
+          currencyChanged: changed,
+        });
       }
 
       logger.success('steam', 'Steam web session ready — inventory, pricing, and market listing enabled.');
@@ -254,7 +455,8 @@ export class SteamClientService extends EventEmitter {
       });
     });
 
-    this.client.on('disconnected', (eresult, msg) => {
+    client.on('disconnected', (eresult, msg) => {
+      if (gen !== this._connectGen || this.client !== client) return;
       logger.warn('steam', `Disconnected from Steam (${eresult}: ${msg || 'no reason'})`);
       if (this.status !== 'disconnected') {
         this.status = 'disconnected';
@@ -262,11 +464,44 @@ export class SteamClientService extends EventEmitter {
       }
     });
 
-    this.client.on('error', (err) => {
-      if (this._usedRefreshToken && /InvalidPassword|Expired|AccessDenied|LogonDenied|Revoked/i.test(err.message)) {
-        this.configStore.updateSecrets({ refreshToken: '' }, targetAccountId);
+    client.on('error', (err) => {
+      if (gen !== this._connectGen || this.client !== client) return;
+      const isTokenRejected =
+        this._usedRefreshToken &&
+        /InvalidPassword|Expired|AccessDenied|LogonDenied|Revoked|InvalidLoginAuthCode/i.test(err.message);
+
+      if (isTokenRejected && !isScoped) {
+        try {
+          this.configStore.updateSecrets({ refreshToken: '' }, targetAccountId);
+        } catch {
+          // Ignore if vault locked
+        }
+
+        // Automatically fall back to saved username + password + sharedSecret if available!
+        try {
+          const freshSecrets = this.configStore.getSecrets(targetAccountId);
+          if (!_skipRefreshToken && freshSecrets.username && freshSecrets.password && freshSecrets.sharedSecret) {
+            logger.warn(
+              'steam',
+              'Saved Steam session token expired — automatically re-authenticating with saved credentials + 2FA secret...'
+            );
+            this.connect({ accountId: targetAccountId, _skipRefreshToken: true }).catch((fallbackErr) => {
+              if (gen === this._connectGen) {
+                this.status = 'error';
+                this.lastError = fallbackErr.message;
+                logger.error('steam', `Fallback Steam re-authentication failed: ${fallbackErr.message}`);
+                this.emit('status', this.getStatus());
+              }
+            });
+            return;
+          }
+        } catch {
+          // Vault locked — fall through to error state
+        }
+
         logger.warn('steam', 'Saved Steam session token expired — please reconnect in Steam & .maFile Setup.');
       }
+
       this.status = 'error';
       this.lastError = err.message;
       logger.error('steam', `Steam client error: ${err.message}`);
@@ -275,19 +510,12 @@ export class SteamClientService extends EventEmitter {
 
     const logOnOptions = {};
     this._usedRefreshToken = false;
-    if (secrets.refreshToken && !manualAuthCode) {
+    if (!_skipRefreshToken && secrets.refreshToken && !manualAuthCode) {
       logOnOptions.refreshToken = secrets.refreshToken;
       this._usedRefreshToken = true;
-      logger.info('steam', `Connecting to Steam as "${secrets.username || 'saved token'}"...`);
-      this.client.logOn(logOnOptions);
+      logger.info('steam', `Connecting to Steam as "${secrets.username || secrets.label || 'saved token'}"...`);
+      client.logOn(logOnOptions);
       return;
-    }
-
-    if (!secrets.username || !secrets.password) {
-      this.status = 'error';
-      this.lastError = 'Username and password are required to sign in.';
-      this.emit('status', this.getStatus());
-      throw new Error(this.lastError);
     }
 
     // If shared_secret is available, sign in directly using auto-generated TOTP code
@@ -296,7 +524,7 @@ export class SteamClientService extends EventEmitter {
       logOnOptions.password = secrets.password;
       logOnOptions.twoFactorCode = SteamTotp.generateAuthCode(secrets.sharedSecret, this.timeOffset);
       logger.info('steam', `Connecting to Steam as "${secrets.username}" with 2FA secret...`);
-      this.client.logOn(logOnOptions);
+      client.logOn(logOnOptions);
       return;
     }
 
@@ -307,30 +535,60 @@ export class SteamClientService extends EventEmitter {
     session.loginTimeout = 120000;
     this._activeLoginSession = session;
 
+    const cleanupSession = (cancel = false) => {
+      if (this._activeLoginSession === session) {
+        this._activeLoginSession = null;
+      }
+      if (cancel) {
+        try {
+          session.cancelLoginAttempt();
+        } catch {
+          // Ignore cancel errors
+        }
+      }
+      try {
+        session.removeAllListeners();
+      } catch {
+        // Ignore
+      }
+    };
+
     session.on('remoteInteraction', () => {
-      if (this._activeLoginSession !== session) return;
+      if (gen !== this._connectGen || this._activeLoginSession !== session) return;
       logger.info('steam', 'Sign-in prompt opened on your Steam Mobile app — tap Approve to finish signing in.');
     });
 
     session.on('authenticated', () => {
-      if (this._activeLoginSession !== session) return;
+      if (gen !== this._connectGen || this._activeLoginSession !== session) {
+        cleanupSession(false);
+        return;
+      }
       const token = session.refreshToken;
-      this._activeLoginSession = null;
+      cleanupSession(false);
       this._pendingGuardCallback = null;
       this._awaitingDeviceConfirm = false;
       this._pendingGuardDomain = null;
       this.status = 'connecting';
       this.lastError = null;
-      this.configStore.updateSecrets({ refreshToken: token }, targetAccountId);
+      try {
+        this.configStore.updateSecrets({ refreshToken: token }, targetAccountId);
+      } catch {
+        // Ignore if vault locked
+      }
       logger.success('steam', 'Steam sign-in approved! Connecting session...');
       this.emit('status', this.getStatus());
       this._usedRefreshToken = true;
-      this.client?.logOn({ refreshToken: token });
+      if (this.client === client) {
+        client.logOn({ refreshToken: token });
+      }
     });
 
     session.on('timeout', () => {
-      if (this._activeLoginSession !== session) return;
-      this._activeLoginSession = null;
+      if (gen !== this._connectGen || this._activeLoginSession !== session) {
+        cleanupSession(false);
+        return;
+      }
+      cleanupSession(false);
       this._pendingGuardCallback = null;
       this._awaitingDeviceConfirm = false;
       this.status = 'error';
@@ -340,8 +598,11 @@ export class SteamClientService extends EventEmitter {
     });
 
     session.on('error', (err) => {
-      if (this._activeLoginSession !== session) return;
-      this._activeLoginSession = null;
+      if (gen !== this._connectGen || this._activeLoginSession !== session) {
+        cleanupSession(false);
+        return;
+      }
+      cleanupSession(false);
       this._pendingGuardCallback = null;
       this._awaitingDeviceConfirm = false;
       this.status = 'error';
@@ -357,25 +618,36 @@ export class SteamClientService extends EventEmitter {
         steamGuardCode: manualAuthCode || undefined,
       });
 
+      // Discard continuation if disconnect() or a newer connect() occurred mid-request!
+      if (gen !== this._connectGen || this._activeLoginSession !== session) {
+        cleanupSession(true);
+        return;
+      }
+
       if (startRes.actionRequired) {
         const actions = Array.isArray(startRes.validActions) ? startRes.validActions : [];
         const hasDeviceConfirm = actions.some((a) => a.type === EAuthSessionGuardType.DeviceConfirmation);
+        const hasEmailConfirm = actions.some((a) => a.type === EAuthSessionGuardType.EmailConfirmation);
         const hasDeviceCode = actions.some((a) => a.type === EAuthSessionGuardType.DeviceCode);
         const emailAction = actions.find((a) => a.type === EAuthSessionGuardType.EmailCode);
 
         this.status = 'awaiting_guard';
-        this._awaitingDeviceConfirm = hasDeviceConfirm;
+        this._awaitingDeviceConfirm = hasDeviceConfirm || hasEmailConfirm;
         this._pendingGuardDomain = emailAction?.detail
           ? `email (${emailAction.detail})`
+          : hasEmailConfirm
+          ? 'Steam Email Confirmation (click the approval link sent to your email)'
           : hasDeviceConfirm
           ? 'Steam Mobile App (tap Approve on your phone, or enter code)'
           : 'Steam Mobile Authenticator';
 
         if (hasDeviceCode || emailAction) {
           this._pendingGuardCallback = async (code) => {
+            if (gen !== this._connectGen || this._activeLoginSession !== session) return;
             try {
               await session.submitSteamGuardCode(code);
             } catch (err) {
+              if (gen !== this._connectGen || this._activeLoginSession !== session) return;
               this.status = 'awaiting_guard';
               this.lastError = `Steam Guard code rejected (${err.message}). Try again or tap Approve on your phone.`;
               logger.warn('steam', this.lastError);
@@ -388,19 +660,15 @@ export class SteamClientService extends EventEmitter {
           'steam',
           hasDeviceConfirm
             ? 'Steam sent a sign-in approval notification to your phone — tap Approve (or enter a 5-character Guard code).'
+            : hasEmailConfirm
+            ? 'Steam sent a sign-in confirmation email — click Approve in your email to finish signing in.'
             : `Waiting for Steam Guard code (${this._pendingGuardDomain})...`
         );
         this.emit('status', this.getStatus());
       }
     } catch (err) {
-      if (this._activeLoginSession === session) {
-        this._activeLoginSession = null;
-      }
-      try {
-        session.cancelLoginAttempt();
-      } catch {
-        // Ignore cancel errors
-      }
+      cleanupSession(true);
+      if (gen !== this._connectGen) return;
       this.status = 'error';
       this.lastError = err.message;
       logger.error('steam', `Steam login failed: ${err.message}`);
@@ -425,11 +693,21 @@ export class SteamClientService extends EventEmitter {
   }
 
   /**
-   * Connect to a specific account (or active account) and wait until webSession is ready.
+   * Connect to a specific account (or active account, or scoped runner credentials)
+   * and wait until webSession is ready.
    */
-  async connectAndWait({ accountId = null, timeoutMs = 30000 } = {}) {
-    const targetId = accountId || this.configStore.getActiveAccountId();
-    if (this.isLoggedIn() && this.activeAccountId === targetId) {
+  async connectAndWait({
+    accountId = null,
+    timeoutMs = 30000,
+    scopedCredentials = null,
+    onScopedRefreshTokenUpdated = null,
+  } = {}) {
+    const isScoped = Boolean(scopedCredentials && typeof scopedCredentials === 'object');
+    const targetId = isScoped
+      ? scopedCredentials.accountId || accountId || null
+      : accountId || this.configStore.getActiveAccountId();
+
+    if (!isScoped && this.isLoggedIn() && this.activeAccountId === targetId && !this._scopedCredentials) {
       return this.getStatus();
     }
 
@@ -475,7 +753,11 @@ export class SteamClientService extends EventEmitter {
       this.on('webSessionReady', onReady);
       this.on('status', onStatus);
 
-      this.connect({ accountId: targetId }).catch((err) => {
+      this.connect({
+        accountId: targetId,
+        scopedCredentials,
+        onScopedRefreshTokenUpdated,
+      }).catch((err) => {
         if (settled) return;
         settled = true;
         cleanup();
@@ -485,22 +767,36 @@ export class SteamClientService extends EventEmitter {
   }
 
   disconnect() {
+    this._connectGen += 1;
+    this._inventoryCacheEpoch += 1;
+
     if (this._activeLoginSession) {
+      const sess = this._activeLoginSession;
+      this._activeLoginSession = null;
       try {
-        this._activeLoginSession.cancelLoginAttempt();
+        sess.cancelLoginAttempt();
       } catch {
         // Ignore cancel errors
       }
-      this._activeLoginSession = null;
+      try {
+        sess.removeAllListeners();
+      } catch {
+        // Ignore
+      }
     }
     if (this.client) {
+      const cli = this.client;
+      this.client = null;
       try {
-        this.client.logOff();
+        cli.logOff();
       } catch {
         // Ignore shutdown errors
       }
-      this.client.removeAllListeners();
-      this.client = null;
+      try {
+        cli.removeAllListeners();
+      } catch {
+        // Ignore
+      }
     }
     this.status = 'disconnected';
     this.sessionId = null;
@@ -513,6 +809,9 @@ export class SteamClientService extends EventEmitter {
     this.walletPendingBalance = 0;
     this.walletCurrency = null;
     this.walletUpdatedAt = null;
+    this._usedRefreshToken = false;
+    this._scopedCredentials = null;
+    this._onScopedRefreshTokenUpdated = null;
     this._pendingGuardCallback = null;
     this._awaitingDeviceConfirm = false;
     this._pendingGuardDomain = null;
@@ -543,13 +842,18 @@ export class SteamClientService extends EventEmitter {
       throw new Error('Not logged into Steam.');
     }
 
+    const reqGen = this._connectGen;
+    const reqSteamId = this.steamId;
     let parsedInv = null;
     let parsedStore = null;
 
     try {
       const invHtml = await this._httpGetText(
-        `https://steamcommunity.com/profiles/${this.steamId}/inventory/`
+        `https://steamcommunity.com/profiles/${reqSteamId}/inventory/`
       );
+      if (reqGen !== this._connectGen || reqSteamId !== this.steamId || !this.isLoggedIn()) {
+        return this.getStatus();
+      }
       parsedInv = parseSteamWalletInfoHtml(invHtml);
     } catch {
       // Fall through to store account page
@@ -557,9 +861,17 @@ export class SteamClientService extends EventEmitter {
 
     try {
       const storeHtml = await this._httpGetText('https://store.steampowered.com/account/');
-      parsedStore = parseStoreAccountWalletHtml(storeHtml);
+      if (reqGen !== this._connectGen || reqSteamId !== this.steamId || !this.isLoggedIn()) {
+        return this.getStatus();
+      }
+      const countryHint = parsedInv?.country || this.accountCountry;
+      parsedStore = parseStoreAccountWalletHtml(storeHtml, countryHint);
     } catch {
       // Keep inventory / CM wallet values
+    }
+
+    if (reqGen !== this._connectGen || reqSteamId !== this.steamId || !this.isLoggedIn()) {
+      return this.getStatus();
     }
 
     if (!parsedInv && !parsedStore) {
@@ -567,9 +879,16 @@ export class SteamClientService extends EventEmitter {
     }
 
     const currencyId = parsedInv?.currencyId || parsedStore?.currencyId || null;
-    const info = currencyId
+    const baseInfo = currencyId
       ? getCurrencyInfo(currencyId)
-      : this.walletCurrency || getCurrencyByCountry(this.accountCountry);
+      : this.walletCurrency || getCurrencyByCountry(parsedInv?.country || this.accountCountry);
+
+    const info = {
+      ...baseInfo,
+      walletFeeMinimum: parsedInv?.walletFeeMinimum ?? this.walletCurrency?.walletFeeMinimum ?? null,
+      walletCurrencyIncrement:
+        parsedInv?.walletCurrencyIncrement ?? this.walletCurrency?.walletCurrencyIncrement ?? null,
+    };
 
     // Prefer non-null inventory balance, or higher of store/inv if one shows actual funds
     const balCandidates = [parsedInv?.balance, parsedStore?.balance].filter(
@@ -579,6 +898,9 @@ export class SteamClientService extends EventEmitter {
       (v) => v !== null && v !== undefined && Number.isFinite(v)
     );
 
+    if (parsedInv?.country) {
+      this.accountCountry = parsedInv.country;
+    }
     this.walletCurrency = info;
     if (balCandidates.length > 0) {
       const bestBal = parsedInv?.balance ?? parsedStore?.balance;
@@ -620,14 +942,17 @@ export class SteamClientService extends EventEmitter {
       throw new Error('Not logged into Steam. Connect your account or enable Demo Mode.');
     }
 
+    const reqEpoch = this._inventoryCacheEpoch;
+    const reqGen = this._connectGen;
     const cacheKey = `${this.steamId}:${appId}:${contextId}`;
     const cached = this._inventoryCache.get(cacheKey);
-    if (cached && Date.now() - cached.fetchedAt < 10_000) {
+    if (cached && cached.epoch === reqEpoch && Date.now() - cached.fetchedAt < 10_000) {
       return cached.items;
     }
 
-    if (this._inventoryInFlight.has(cacheKey)) {
-      return this._inventoryInFlight.get(cacheKey);
+    const inFlight = this._inventoryInFlight.get(cacheKey);
+    if (inFlight && inFlight.epoch === reqEpoch) {
+      return inFlight.promise;
     }
 
     const reqPromise = new Promise((resolve, reject) => {
@@ -643,6 +968,7 @@ export class SteamClientService extends EventEmitter {
             if (
               msg.includes('already occurred in the past') &&
               cached &&
+              cached.epoch === this._inventoryCacheEpoch &&
               Date.now() - cached.fetchedAt < 300_000
             ) {
               return resolve(cached.items);
@@ -650,17 +976,21 @@ export class SteamClientService extends EventEmitter {
             return reject(err);
           }
           const items = inventory || [];
-          this._inventoryCache.set(cacheKey, { fetchedAt: Date.now(), items });
+          // Only populate cache if no sale or disconnect invalidated the cache epoch mid-request!
+          if (reqEpoch === this._inventoryCacheEpoch && reqGen === this._connectGen) {
+            this._inventoryCache.set(cacheKey, { fetchedAt: Date.now(), epoch: reqEpoch, items });
+          }
           resolve(items);
         }
       );
     }).finally(() => {
-      if (this._inventoryInFlight.get(cacheKey) === reqPromise) {
+      const current = this._inventoryInFlight.get(cacheKey);
+      if (current && current.promise === reqPromise) {
         this._inventoryInFlight.delete(cacheKey);
       }
     });
 
-    this._inventoryInFlight.set(cacheKey, reqPromise);
+    this._inventoryInFlight.set(cacheKey, { epoch: reqEpoch, promise: reqPromise });
     return reqPromise;
   }
 
@@ -721,12 +1051,15 @@ export class SteamClientService extends EventEmitter {
   }
 
   /**
-   * List a single item on the Steam Community Market.
+   * List an item on the Steam Community Market.
    * NOTE: `sellerReceivesCents` is what YOU receive (excluding Steam & game fees).
    */
   async sellMarketItem({ appId, contextId, assetId, amount = 1, sellerReceivesCents }) {
     if (!this.isLoggedIn()) {
       throw new Error('Not logged into Steam.');
+    }
+    if (!this.sessionId) {
+      throw new Error('Steam web session ID is not ready. Reconnect and try again.');
     }
 
     const form = {
@@ -758,9 +1091,12 @@ export class SteamClientService extends EventEmitter {
             const msg = body?.message || `Steam rejected listing (HTTP ${response.statusCode})`;
             return reject(new Error(msg));
           }
+          this._inventoryCacheEpoch += 1;
           this._inventoryCache.clear();
+          this._inventoryInFlight.clear();
           resolve({
             success: true,
+            listingId: body.listingid ? String(body.listingid) : null,
             requiresConfirmation: Boolean(
               body.requires_confirmation || body.needs_mobile_confirmation || body.needs_email_confirmation
             ),
@@ -772,11 +1108,29 @@ export class SteamClientService extends EventEmitter {
     });
   }
 
+  _resolveIdentitySecret(scopedCredentials = null) {
+    if (scopedCredentials && typeof scopedCredentials === 'object') {
+      if (scopedCredentials.identitySecret && (!scopedCredentials.mode || scopedCredentials.mode === 'list_and_confirm')) {
+        return scopedCredentials.identitySecret;
+      }
+      return '';
+    }
+    if (this._scopedCredentials) {
+      if (this._scopedCredentials.mode === 'list_and_confirm' && this._scopedCredentials.identitySecret) {
+        return this._scopedCredentials.identitySecret;
+      }
+      return '';
+    }
+    if (!this.activeAccountId) return '';
+    const secrets = this.configStore.getSecrets(this.activeAccountId);
+    return secrets?.identitySecret || '';
+  }
+
   /**
    * Fetch pending Steam Mobile Authenticator confirmations using identity_secret.
    */
-  async getConfirmations() {
-    const { identitySecret } = this.configStore.getSecrets();
+  async getConfirmations({ scopedCredentials = null } = {}) {
+    const identitySecret = this._resolveIdentitySecret(scopedCredentials);
     if (!identitySecret) {
       throw new Error('identity_secret is required to check mobile confirmations. Import your .maFile in Setup.');
     }
@@ -798,8 +1152,8 @@ export class SteamClientService extends EventEmitter {
   /**
    * Accept (confirm) or Cancel (reject) a Steam Mobile confirmation.
    */
-  async respondToConfirmation(confId, confKey, accept = true) {
-    const { identitySecret } = this.configStore.getSecrets();
+  async respondToConfirmation(confId, confKey, accept = true, { scopedCredentials = null } = {}) {
+    const identitySecret = this._resolveIdentitySecret(scopedCredentials);
     if (!identitySecret) {
       throw new Error('identity_secret is required to respond to confirmations.');
     }

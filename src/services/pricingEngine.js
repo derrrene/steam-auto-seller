@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { formatCurrencyAmount, getCurrencyInfo } from '../utils/currencies.js';
 import { calculateSellerPriceFromBuyer, parseSteamPriceString, usdToCents } from '../utils/steamFees.js';
 import { DATA_DIR } from './configStore.js';
 import { logger } from './logger.js';
@@ -7,6 +9,36 @@ import { logger } from './logger.js';
 const DEFAULT_PRICE_CACHE_PATH = path.join(DATA_DIR, 'price-cache.json');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function syncSleepMs(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback busy wait
+    }
+  }
+}
+
+function atomicRenameWithRetry(tmpPath, destPath, maxAttempts = 5) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      fs.renameSync(tmpPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err?.code;
+      if ((code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') && attempt < maxAttempts) {
+        syncSleepMs(25 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
 
 const RANGE_DAYS = {
   '7d': 7,
@@ -17,15 +49,21 @@ const RANGE_DAYS = {
 };
 
 /**
- * Parse Steam pricehistory date strings like "Dec 01 2026 01: +0" into epoch ms.
+ * Parse Steam pricehistory date strings like "Dec 01 2026 01: +0" or "Dec 01 2026 01: +1" into epoch ms.
  */
 export function parseSteamHistoryDate(dateStr) {
   if (!dateStr || typeof dateStr !== 'string') return NaN;
   const match = dateStr.match(/^([A-Za-z]{3}\s+\d{1,2}\s+\d{4})\s+(\d{1,2}):\s*([+-]\d+)$/);
   if (match) {
-    const [, datePart, hourPart] = match;
+    const [, datePart, hourPart, offsetPart] = match;
     const hour = hourPart.padStart(2, '0');
-    return Date.parse(`${datePart} ${hour}:00:00 GMT`);
+    const baseUtcMs = Date.parse(`${datePart} ${hour}:00:00 GMT`);
+    if (!Number.isFinite(baseUtcMs)) return NaN;
+    const offsetHours = Number.parseInt(offsetPart, 10);
+    if (Number.isFinite(offsetHours) && offsetHours !== 0) {
+      return baseUtcMs - offsetHours * 60 * 60 * 1000;
+    }
+    return baseUtcMs;
   }
   return Date.parse(dateStr);
 }
@@ -125,12 +163,18 @@ export function analyzePriceHistory(rawPrices, lookbackDays = 7, nowMs = Date.no
 
   const cutoffMs = nowMs - lookbackDays * 24 * 60 * 60 * 1000;
   let recent = allPoints.filter((pt) => pt.ts >= cutoffMs);
+  let isFallbackHistory = false;
 
   if (recent.length === 0) {
     recent = allPoints.slice(-10);
+    isFallbackHistory = true;
   }
 
-  return summarizePoints(recent, lookbackDays);
+  const summary = summarizePoints(recent, lookbackDays);
+  if (summary) {
+    summary.isFallbackHistory = isFallbackHistory;
+  }
+  return summary;
 }
 
 /**
@@ -186,33 +230,45 @@ export function buildChartSeries(allPoints, rangeKey = '30d', nowMs = Date.now()
 }
 
 /**
- * Determine target buyer price (USD) and Steam fee breakdown using the selected strategy.
+ * Determine target buyer price and Steam fee breakdown using the selected strategy.
  */
-export function computeTargetListingPrice(marketData, pricingConfig, publisherFeeRate = 0.10) {
+export function computeTargetListingPrice(
+  marketData,
+  pricingConfig,
+  publisherFeeRate = 0.10,
+  currencyInfo = null
+) {
   const strategy = pricingConfig.strategy || 'week_max';
-  const minBuyerUsd = Number(pricingConfig.minBuyerPriceUsd ?? 0.03);
-  const undercutUsd = Number(pricingConfig.undercutCents ?? 1) / 100;
+  const curInfo = currencyInfo || getCurrencyInfo(1);
+  const isZeroDecimal = curInfo && Number(curInfo.decimals) === 0;
+  const minBuyerUsd = Number(pricingConfig.minBuyerPriceUsd ?? (isZeroDecimal ? 3 : 0.03));
+  const rawUndercut = Number(pricingConfig.undercutCents ?? 1);
+  const undercutUsd = isZeroDecimal ? Math.max(0, Math.round(rawUndercut)) : rawUndercut / 100;
 
   let chosenBuyerUsd = null;
   let basisLabel = '';
 
   const hist = marketData?.history;
   const overview = marketData?.overview;
+  const fallbackTag = hist?.isFallbackHistory ? ' (older fallback)' : '';
 
   if (strategy === 'week_max' && hist) {
     chosenBuyerUsd = pricingConfig.trimOutliers ? hist.trimmedMax : hist.max;
     basisLabel = pricingConfig.trimOutliers
-      ? `${hist.lookbackDays}d 95th-pct max`
-      : `${hist.lookbackDays}d max`;
+      ? `${hist.lookbackDays}d 95th-pct max${fallbackTag}`
+      : `${hist.lookbackDays}d max${fallbackTag}`;
   } else if (strategy === 'week_avg' && hist) {
     chosenBuyerUsd = hist.avg;
-    basisLabel = `${hist.lookbackDays}d weighted avg`;
+    basisLabel = `${hist.lookbackDays}d weighted avg${fallbackTag}`;
   } else if (strategy === 'week_median' && hist) {
     chosenBuyerUsd = hist.median;
-    basisLabel = `${hist.lookbackDays}d median`;
+    basisLabel = `${hist.lookbackDays}d median${fallbackTag}`;
   } else if (strategy === 'lowest_undercut' && overview?.lowestPrice) {
     chosenBuyerUsd = Math.max(minBuyerUsd, overview.lowestPrice - undercutUsd);
-    basisLabel = `lowest ($${overview.lowestPrice.toFixed(2)}) - $${undercutUsd.toFixed(2)}`;
+    basisLabel = `lowest (${formatCurrencyAmount(overview.lowestPrice, curInfo)}) - ${formatCurrencyAmount(
+      undercutUsd,
+      curInfo
+    )}`;
   } else if (strategy === 'lowest_match' && overview?.lowestPrice) {
     chosenBuyerUsd = overview.lowestPrice;
     basisLabel = `lowest listing`;
@@ -227,7 +283,7 @@ export function computeTargetListingPrice(marketData, pricingConfig, publisherFe
       basisLabel = 'fallback: median price';
     } else if (hist?.max) {
       chosenBuyerUsd = hist.max;
-      basisLabel = `fallback: ${hist.lookbackDays}d max`;
+      basisLabel = `fallback: ${hist.lookbackDays}d max${fallbackTag}`;
     }
   }
 
@@ -236,12 +292,17 @@ export function computeTargetListingPrice(marketData, pricingConfig, publisherFe
   }
 
   const clampedBuyerUsd = Math.max(minBuyerUsd, chosenBuyerUsd);
-  const feeBreakdown = calculateSellerPriceFromBuyer(usdToCents(clampedBuyerUsd), publisherFeeRate);
+  const feeBreakdown = calculateSellerPriceFromBuyer(
+    usdToCents(clampedBuyerUsd),
+    publisherFeeRate,
+    currencyInfo
+  );
 
   return {
     strategy,
     basisLabel,
     ...feeBreakdown,
+    isFallbackHistory: Boolean(hist?.isFallbackHistory),
     history: hist || null,
     overview: overview || null,
   };
@@ -255,6 +316,7 @@ export class PricingEngine {
     // accountKey -> Map<`${appId}:${marketHashName}`, entry>
     this.accountCaches = new Map();
     this.lastRequestAt = 0;
+    this._rateLimitChain = Promise.resolve();
     this._saveTimer = null;
     this._loadFromDisk();
   }
@@ -294,6 +356,8 @@ export class PricingEngine {
           const allPoints = Array.isArray(entry.allPoints) ? entry.allPoints : [];
           bucket.set(itemKey, {
             appId: Number(entry.appId || String(itemKey).split(':')[0] || 0),
+            contextId:
+              entry.contextId !== undefined && entry.contextId !== null ? Number(entry.contextId) : null,
             marketHashName: String(entry.marketHashName || String(itemKey).split(':').slice(1).join(':')),
             fetchedAt: Number(entry.fetchedAt || Date.now()),
             currency: Number(entry.currency || 1),
@@ -327,6 +391,7 @@ export class PricingEngine {
       this._saveTimer = null;
     }
     if (!this.cacheFilePath) return;
+    let tmpPath = null;
     try {
       const dir = path.dirname(this.cacheFilePath);
       if (!fs.existsSync(dir)) {
@@ -339,6 +404,7 @@ export class PricingEngine {
         for (const [itemKey, entry] of bucket.entries()) {
           items[itemKey] = {
             appId: entry.appId,
+            contextId: entry.contextId ?? null,
             marketHashName: entry.marketHashName,
             fetchedAt: entry.fetchedAt,
             currency: entry.currency,
@@ -352,10 +418,24 @@ export class PricingEngine {
       }
 
       const payload = JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), accounts });
-      const tmpPath = `${this.cacheFilePath}.tmp`;
-      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmpPath, this.cacheFilePath);
+      tmpPath = `${this.cacheFilePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+      const fd = fs.openSync(tmpPath, 'w', 0o600);
+      try {
+        fs.writeFileSync(fd, payload, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      atomicRenameWithRetry(tmpPath, this.cacheFilePath);
+      tmpPath = null;
     } catch (err) {
+      if (tmpPath) {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // Ignore temp cleanup error
+        }
+      }
       logger.warn('pricing', `Could not save price cache: ${err.message}`);
     }
   }
@@ -398,7 +478,13 @@ export class PricingEngine {
    * Automatically remove saved prices & trends for any item the active account no longer owns
    * within games whose inventories loaded cleanly (never touches other accounts or errored games).
    */
-  pruneUnownedItems({ accountKey = null, loadedAppIds = [], ownedKeys = new Set() } = {}) {
+  pruneUnownedItems({
+    accountKey = null,
+    loadedAppIds = [],
+    loadedContexts = null,
+    ownedKeys = new Set(),
+    allowEmptyPrune = false,
+  } = {}) {
     const key = String(accountKey || this.getActiveAccountCacheKey());
     if (key === 'demo') return { removedCount: 0, removedNames: [] };
     const bucket = this.accountCaches.get(key);
@@ -406,13 +492,24 @@ export class PricingEngine {
       return { removedCount: 0, removedNames: [] };
     }
 
-    const loadedSet = new Set(loadedAppIds.map((id) => Number(id)));
     const ownedSet = ownedKeys instanceof Set ? ownedKeys : new Set(ownedKeys);
+    // Guard against transient empty Steam inventory responses wiping the entire price cache
+    if (ownedSet.size === 0 && !allowEmptyPrune) {
+      return { removedCount: 0, removedNames: [] };
+    }
+
+    const loadedSet = new Set(loadedAppIds.map((id) => Number(id)));
+    const loadedContextSet = Array.isArray(loadedContexts) && loadedContexts.length > 0
+      ? new Set(loadedContexts.map((c) => String(c)))
+      : null;
     const removedNames = [];
 
     for (const [itemKey, entry] of Array.from(bucket.entries())) {
       const entryAppId = Number(entry.appId || String(itemKey).split(':')[0] || 0);
       if (!loadedSet.has(entryAppId)) continue;
+      if (loadedContextSet && entry.contextId !== null && entry.contextId !== undefined) {
+        if (!loadedContextSet.has(`${entryAppId}:${entry.contextId}`)) continue;
+      }
       if (!ownedSet.has(itemKey)) {
         bucket.delete(itemKey);
         removedNames.push(entry.marketHashName || itemKey);
@@ -435,13 +532,27 @@ export class PricingEngine {
     return { removedCount: removedNames.length, removedNames };
   }
 
+  /**
+   * Serialized rate-limit gate via promise chain so concurrent callers never burst past Steam limits.
+   */
   async _rateLimitWait() {
-    const delayMs = this.configStore.getConfig().general.priceLookupDelayMs || 3200;
-    const elapsed = Date.now() - this.lastRequestAt;
-    if (elapsed < delayMs) {
-      await sleep(delayMs - elapsed);
+    const run = this._rateLimitChain.then(async () => {
+      const delayMs = this.configStore.getConfig().general.priceLookupDelayMs || 3200;
+      const elapsed = Date.now() - this.lastRequestAt;
+      if (elapsed < delayMs) {
+        await sleep(delayMs - elapsed);
+      }
+      this.lastRequestAt = Date.now();
+    });
+    this._rateLimitChain = run.catch(() => {});
+    return run;
+  }
+
+  _resolveActiveCurrencyId(config) {
+    if (config?.general?.demoMode) {
+      return Number(config.general.currency || 1);
     }
-    this.lastRequestAt = Date.now();
+    return Number(this.steamClient?.walletCurrency?.id || config?.general?.currency || 1);
   }
 
   /**
@@ -451,12 +562,13 @@ export class PricingEngine {
     const config = this.configStore.getConfig();
     const days = lookbackDays ?? config.pricing.lookbackDays ?? 7;
     const ttlMs = (config.general.priceCacheTtlMinutes || 30) * 60 * 1000;
+    const activeCurrency = this._resolveActiveCurrencyId(config);
     const bucket = this._getBucket(null, false);
     if (!bucket) return null;
 
     const entry = bucket.get(`${appId}:${marketHashName}`);
     if (!entry) return null;
-    if (!config.general.demoMode && entry.currency && entry.currency !== (config.general.currency || 1)) {
+    if (!config.general.demoMode && entry.currency && entry.currency !== activeCurrency) {
       return null;
     }
 
@@ -481,13 +593,21 @@ export class PricingEngine {
   async getMarketData(
     appId,
     marketHashName,
-    { needHistory = true, needOverview = true, demoPriceHint = null, lookbackDays = null, forceRefresh = false } = {}
+    {
+      contextId = null,
+      needHistory = true,
+      needOverview = true,
+      demoPriceHint = null,
+      lookbackDays = null,
+      forceRefresh = false,
+    } = {}
   ) {
     const config = this.configStore.getConfig();
     const days = lookbackDays ?? config.pricing.lookbackDays ?? 7;
     const cacheKey = `${appId}:${marketHashName}`;
     const ttlMs = (config.general.priceCacheTtlMinutes || 30) * 60 * 1000;
-    const currency = config.general.currency || 1;
+    const currency = this._resolveActiveCurrencyId(config);
+    const currencyInfo = this.steamClient?.walletCurrency || getCurrencyInfo(currency);
     const accKey = this.getActiveAccountCacheKey();
     const bucket = this._getBucket(accKey, true);
 
@@ -503,6 +623,7 @@ export class PricingEngine {
       if (!isFresh || !entry?.hasHistory) {
         entry = {
           appId: Number(appId),
+          contextId: contextId !== null && contextId !== undefined ? Number(contextId) : null,
           marketHashName,
           currency,
           ...this._buildDemoCacheEntry(marketHashName, demoPriceHint),
@@ -518,29 +639,49 @@ export class PricingEngine {
       };
     }
 
+    // Preserve previous allPoints & overview on partial refresh so a 429 on one endpoint never wipes the other!
+    const preservedPoints = prevEntry && sameCurrency && Array.isArray(prevEntry.allPoints) ? prevEntry.allPoints : [];
+    const preservedOverview = prevEntry && sameCurrency ? prevEntry.overview || null : null;
+
     let entry = isFresh
-      ? prevEntry
+      ? {
+          ...prevEntry,
+          contextId:
+            contextId !== null && contextId !== undefined ? Number(contextId) : prevEntry.contextId ?? null,
+        }
       : {
           appId: Number(appId),
+          contextId:
+            contextId !== null && contextId !== undefined ? Number(contextId) : prevEntry?.contextId ?? null,
           marketHashName,
           currency,
-          fetchedAt: Date.now(),
-          allPoints: [],
-          overview: null,
+          fetchedAt: prevEntry && sameCurrency ? prevEntry.fetchedAt : Date.now(),
+          allPoints: preservedPoints,
+          overview: preservedOverview,
           hasHistory: false,
           hasOverview: false,
         };
 
-    let updated = false;
+    let updatedHistory = false;
+    let updatedOverview = false;
 
     if (needHistory && !entry.hasHistory && this.steamClient.isLoggedIn()) {
       try {
         await this._rateLimitWait();
+        if (this.getActiveAccountCacheKey() !== accKey) {
+          return {
+            history: entry.allPoints.length > 0 ? analyzePriceHistory(entry.allPoints, days) : null,
+            overview: entry.overview,
+            allPoints: entry.allPoints,
+            hasFullHistory: entry.allPoints.length > 0,
+            fetchedAt: new Date(entry.fetchedAt).toISOString(),
+          };
+        }
         const rawHist = await this.steamClient.fetchPriceHistory(appId, marketHashName);
         if (rawHist?.success && Array.isArray(rawHist.prices)) {
           entry.allPoints = parseRawHistoryPoints(rawHist.prices);
           entry.hasHistory = true;
-          updated = true;
+          updatedHistory = true;
         }
       } catch (err) {
         logger.warn('pricing', `Price history failed for "${marketHashName}": ${err.message}`);
@@ -550,29 +691,50 @@ export class PricingEngine {
     if ((needOverview || entry.allPoints.length === 0) && !entry.hasOverview) {
       try {
         await this._rateLimitWait();
+        if (this.getActiveAccountCacheKey() !== accKey) {
+          return {
+            history: entry.allPoints.length > 0 ? analyzePriceHistory(entry.allPoints, days) : null,
+            overview: entry.overview,
+            allPoints: entry.allPoints,
+            hasFullHistory: entry.allPoints.length > 0,
+            fetchedAt: new Date(entry.fetchedAt).toISOString(),
+          };
+        }
         const rawOverview = await this.steamClient.fetchPriceOverview(appId, marketHashName, currency);
         if (rawOverview?.success) {
           entry.overview = {
-            lowestPrice: parseSteamPriceString(rawOverview.lowest_price),
-            medianPrice: parseSteamPriceString(rawOverview.median_price),
-            volume24h: Number.parseInt(String(rawOverview.volume || '0').replace(/,/g, ''), 10) || 0,
+            lowestPrice: parseSteamPriceString(rawOverview.lowest_price, currencyInfo),
+            medianPrice: parseSteamPriceString(rawOverview.median_price, currencyInfo),
+            volume24h: Number.parseInt(String(rawOverview.volume || '0').replace(/[^0-9]/g, ''), 10) || 0,
           };
           entry.hasOverview = true;
-          updated = true;
+          updatedOverview = true;
         }
       } catch (err) {
         logger.warn('pricing', `Price overview failed for "${marketHashName}": ${err.message}`);
       }
     }
 
-    // If Steam refresh failed (e.g. offline/429), fall back to previously saved disk data instead of losing it
-    if (!updated && !isFresh && prevEntry && sameCurrency) {
-      entry = prevEntry;
-    } else if (updated) {
-      entry.fetchedAt = Date.now();
-      entry.currency = currency;
-      bucket.set(cacheKey, entry);
-      this._scheduleSave();
+    const updated = updatedHistory || updatedOverview;
+
+    // Verify account did not switch before writing to disk cache!
+    if (this.getActiveAccountCacheKey() === accKey) {
+      if (!updated && !isFresh && prevEntry && sameCurrency) {
+        entry = prevEntry;
+      } else if (updated) {
+        // Keep previously valid flags if the other portion wasn't requested on a fresh entry
+        if (!updatedHistory && preservedPoints.length > 0 && !needHistory) {
+          entry.hasHistory = Boolean(prevEntry?.hasHistory);
+        }
+        if (!updatedOverview && preservedOverview && !needOverview) {
+          entry.hasOverview = Boolean(prevEntry?.hasOverview);
+        }
+        entry.fetchedAt = Date.now();
+        entry.currency = currency;
+        const targetBucket = this._getBucket(accKey, true);
+        targetBucket.set(cacheKey, entry);
+        this._scheduleSave();
+      }
     }
 
     return {
@@ -592,6 +754,8 @@ export class PricingEngine {
     marketHashName,
     { demoPriceHint = null, publisherFeeRate = 0.10, lookbackDays = 7 } = {}
   ) {
+    const config = this.configStore.getConfig();
+    const curInfo = this.steamClient?.walletCurrency || getCurrencyInfo(config.general.currency || 1);
     const data = await this.getMarketData(appId, marketHashName, {
       needHistory: true,
       needOverview: true,
@@ -615,9 +779,10 @@ export class PricingEngine {
       data.overview?.medianPrice ??
       null;
 
+    const minFloor = curInfo.decimals === 0 ? 3 : 0.03;
     const feePreview =
       refBuyerUsd !== null
-        ? calculateSellerPriceFromBuyer(usdToCents(Math.max(0.03, refBuyerUsd)), publisherFeeRate)
+        ? calculateSellerPriceFromBuyer(usdToCents(Math.max(minFloor, refBuyerUsd)), publisherFeeRate, curInfo)
         : null;
 
     return {

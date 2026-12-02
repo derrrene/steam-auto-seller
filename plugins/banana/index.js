@@ -8,11 +8,26 @@ const RARITY_OPTIONS = [
   { value: 'Legendary', label: 'Legendary / Ultra Rare', color: '#e4ae39' },
 ];
 
-const RARITY_COLOR_MAP = Object.fromEntries(RARITY_OPTIONS.map((r) => [r.value, r.color]));
+const RARITY_COLOR_MAP = {
+  ...Object.fromEntries(RARITY_OPTIONS.map((r) => [r.value, r.color])),
+  Unknown: '#94a3b8',
+};
+
+function normalizeBananaRarityTag(tag) {
+  const lower = String(tag || '').trim().toLowerCase();
+  if (!lower || lower === 'banana') return null;
+  if (lower === 'ultra rare' || lower === 'ultrarare' || lower === 'legendary') return 'Legendary';
+  if (lower === 'epic') return 'Epic';
+  if (lower === 'rare') return 'Rare';
+  if (lower === 'uncommon') return 'Uncommon';
+  if (lower === 'common') return 'Common';
+  return String(tag).trim();
+}
 
 function detectBananaRarity(rawItem) {
   const tagRarity = getSteamTag(rawItem, 'Rarity') || getSteamTag(rawItem, 'rarity');
-  if (tagRarity && tagRarity.toLowerCase() !== 'banana') return tagRarity;
+  const normalizedTag = normalizeBananaRarityTag(tagRarity);
+  if (normalizedTag) return normalizedTag;
 
   const text = [
     rawItem.type || '',
@@ -21,11 +36,21 @@ function detectBananaRarity(rawItem) {
     .join(' ')
     .toLowerCase();
 
-  if (text.includes('legendary') || text.includes('ultra rare')) return 'Legendary';
-  if (text.includes('epic')) return 'Epic';
-  if (text.includes('rare') && !text.includes('uncommon')) return 'Rare';
-  if (text.includes('uncommon')) return 'Uncommon';
-  return 'Common';
+  if (/\b(?:legendary|ultra\s*rare)\b/i.test(text)) return 'Legendary';
+  if (/\bepic\b/i.test(text)) return 'Epic';
+  if (/\brare\b/i.test(text) && !/\buncommon\b/i.test(text)) return 'Rare';
+  if (/\buncommon\b/i.test(text)) return 'Uncommon';
+  if (/\bcommon\b/i.test(text)) return 'Common';
+
+  // Standard Common Banana items on Steam carry Rarity tag "Banana" or type "Banana"
+  if (
+    (tagRarity && tagRarity.trim().toLowerCase() === 'banana') ||
+    String(rawItem.type || '').trim().toLowerCase() === 'banana'
+  ) {
+    return 'Common';
+  }
+
+  return 'Unknown';
 }
 
 const bananaPlugin = {
@@ -137,7 +162,7 @@ const bananaPlugin = {
       amount,
       name,
       marketHashName,
-      marketable: rawItem.marketable !== 0 && rawItem.marketable !== false,
+      marketable: rawItem.marketable === 1 || rawItem.marketable === true || rawItem.marketable === '1',
       iconUrl: rawItem.icon_url
         ? rawItem.icon_url.startsWith('http')
           ? rawItem.icon_url

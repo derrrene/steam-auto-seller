@@ -1,17 +1,27 @@
 # Dependencies
 node_modules/
 
-# Local secrets, auth tokens, and user data (NEVER commit!)
+# Local secrets, vault, auth tokens, and user data (NEVER commit!)
 data/
+data/vault.json
+data/*.enc
+data/*.dpapi
+data/*.bak
+secrets.json
+.key
 *.maFile
 *.mafile
+*.MAFILE
 .env
 .env.local
+.env.*
+!.env.example
 
 # Compiled local Windows tray executable (built automatically by install.ps1)
 SteamAutoSeller.exe
 
 # Logs & OS files
+logs/
 *.log
 .DS_Store
 Thumbs.db

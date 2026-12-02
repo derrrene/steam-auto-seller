@@ -71,14 +71,28 @@ function detectType(rawItem) {
   if (/Container|Case/i.test(typeLine)) return 'Container';
   if (/Graffiti/i.test(typeLine)) return 'Graffiti';
   if (/Sticker/i.test(typeLine)) return 'Sticker';
-  return 'Weapon';
+  if (/Charm|Keychain/i.test(typeLine)) return 'Charm';
+  if (/Patch/i.test(typeLine)) return 'Patch';
+  if (/Agent/i.test(typeLine)) return 'Agent';
+  if (/Music Kit/i.test(typeLine)) return 'Music Kit';
+  if (/Collectible|Pin|Coin|Medal/i.test(typeLine)) return 'Collectible';
+  if (/\b(?:Pistol|Rifle|SMG|Shotgun|Machinegun|Sniper|Weapon)\b/i.test(typeLine)) return 'Weapon';
+  return 'Other';
 }
 
 function hasAppliedStickers(rawItem) {
-  if (!Array.isArray(rawItem.descriptions)) return false;
-  return rawItem.descriptions.some(
-    (d) => typeof d.value === 'string' && d.value.includes('id="sticker_info"')
+  const descriptions = Array.isArray(rawItem.descriptions) ? rawItem.descriptions : [];
+  const hasDescCustomization = descriptions.some(
+    (d) =>
+      typeof d?.value === 'string' &&
+      (d.value.includes('id="sticker_info"') ||
+        d.value.includes('id="keychain_info"') ||
+        /Name Tag:/i.test(d.value))
   );
+  if (hasDescCustomization) return true;
+
+  const fraudWarnings = Array.isArray(rawItem.fraudwarnings) ? rawItem.fraudwarnings : [];
+  return fraudWarnings.some((w) => typeof w === 'string' && /Name Tag:/i.test(w));
 }
 
 const cs2Plugin = {
@@ -104,7 +118,7 @@ const cs2Plugin = {
       // "any" = matches rarity OR exterior (e.g. ALL gray items OR anything Well-Worn/Battle-Scarred)
       // "all" = must match BOTH selected rarity AND selected exterior
       matchLogic: 'any',
-      rarities: ['Consumer Grade'],
+      rarities: ['Consumer Grade', 'Base Grade'],
       exteriors: ['Well-Worn', 'Battle-Scarred'],
       allowedTypes: ['Weapon', 'Graffiti'],
       excludeStatTrak: true,
@@ -120,12 +134,12 @@ const cs2Plugin = {
     {
       id: 'gray_or_ww_below',
       label: 'Gray OR ≤ Well-Worn (Default)',
-      description: 'All Consumer Grade (Gray) skins plus any Well-Worn / Battle-Scarred weapons, priced at 7d max',
+      description: 'All Consumer/Base Grade (Gray) skins & graffiti plus any Well-Worn / Battle-Scarred weapons, priced at 7d max',
       patch: {
         pricingStrategy: 'week_max',
         criteria: {
           matchLogic: 'any',
-          rarities: ['Consumer Grade'],
+          rarities: ['Consumer Grade', 'Base Grade'],
           exteriors: ['Well-Worn', 'Battle-Scarred'],
           allowedTypes: ['Weapon', 'Graffiti'],
           excludeStatTrak: true,
@@ -221,7 +235,7 @@ const cs2Plugin = {
     },
     {
       key: 'excludeWithStickers',
-      label: 'Protect skins that have stickers applied',
+      label: 'Protect skins with applied stickers, charms, or name tags',
       type: 'boolean',
     },
     {
@@ -259,7 +273,7 @@ const cs2Plugin = {
       amount: Math.max(1, Number.parseInt(rawItem.amount, 10) || 1),
       name: rawItem.name || name,
       marketHashName: name,
-      marketable: rawItem.marketable !== 0 && rawItem.marketable !== false,
+      marketable: rawItem.marketable === 1 || rawItem.marketable === true || rawItem.marketable === '1',
       iconUrl: rawItem.icon_url
         ? rawItem.icon_url.startsWith('http')
           ? rawItem.icon_url
@@ -289,27 +303,27 @@ const cs2Plugin = {
     const reasons = [];
 
     if (!item.marketable) {
-      return { matched: false, reasons: ['Not marketable on Steam'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Not marketable on Steam'] };
     }
 
     // Hard safety guards
     if (c.excludeKnivesAndGloves !== false && item.isKnifeOrGloves) {
-      return { matched: false, reasons: ['Protected: Knife/Gloves'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Protected: Knife/Gloves'] };
     }
     if (c.excludeStatTrak && item.isStatTrak) {
-      return { matched: false, reasons: ['Protected: StatTrak™'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Protected: StatTrak™'] };
     }
     if (c.excludeSouvenir && item.isSouvenir) {
-      return { matched: false, reasons: ['Protected: Souvenir'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Protected: Souvenir'] };
     }
     if (c.excludeWithStickers && item.stickersApplied) {
-      return { matched: false, reasons: ['Protected: Has applied stickers'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Protected: Has applied stickers, charm, or name tag'] };
     }
 
     // Category filter
     const allowedTypes = Array.isArray(c.allowedTypes) ? c.allowedTypes : [];
     if (allowedTypes.length > 0 && !allowedTypes.includes(item.category)) {
-      return { matched: false, reasons: [`Category "${item.category}" not in allowed list`] };
+      return { matched: false, sellableAmount: 0, reasons: [`Category "${item.category}" not in allowed list`] };
     }
 
     // Name whitelist / blacklist
@@ -317,20 +331,28 @@ const cs2Plugin = {
     const excludes = parseKeywordList(c.nameExcludes);
     const hitExclude = excludes.find((kw) => lowerName.includes(kw));
     if (hitExclude) {
-      return { matched: false, reasons: [`Protected by keyword "${hitExclude}"`] };
+      return { matched: false, sellableAmount: 0, reasons: [`Protected by keyword "${hitExclude}"`] };
     }
 
     const includes = parseKeywordList(c.nameIncludes);
     if (includes.length > 0 && !includes.some((kw) => lowerName.includes(kw))) {
-      return { matched: false, reasons: ['Name did not match required keywords'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Name did not match required keywords'] };
     }
 
-    // Keep-at-least-N copies guard
-    const keepAtLeast = Number(pluginConfig.keepAtLeast || 0);
-    if (keepAtLeast > 0 && context.copyIndexFromZero !== undefined) {
-      if (context.copyIndexFromZero < keepAtLeast) {
-        return { matched: false, reasons: [`Keeping copy #${context.copyIndexFromZero + 1} (keep ${keepAtLeast})`] };
-      }
+    // Stack-aware keep-at-least-N copies guard
+    const stackAmount = Math.max(1, Number(context.stackAmount ?? item.amount ?? 1));
+    const totalCopies = Math.max(stackAmount, Number(context.totalCopies ?? stackAmount));
+    const seenBefore = Number(context.seenUnitsBefore ?? context.copyIndexFromZero ?? 0);
+    const keepAtLeast = Math.max(0, Number(pluginConfig.keepAtLeast || 0));
+    const keepInThisStack = Math.max(0, keepAtLeast - seenBefore);
+    const sellableAmount = Math.max(0, stackAmount - keepInThisStack);
+
+    if (sellableAmount <= 0) {
+      return {
+        matched: false,
+        sellableAmount: 0,
+        reasons: [`Keeping copy #${seenBefore + 1} of ${totalCopies.toLocaleString()} (keep ${keepAtLeast})`],
+      };
     }
 
     // Rarity & Exterior logic (AND vs OR)
@@ -361,11 +383,12 @@ const cs2Plugin = {
     if (!passed) {
       return {
         matched: false,
+        sellableAmount: 0,
         reasons: [`Did not match rarity (${item.rarity}) / wear (${item.exterior})`],
       };
     }
 
-    return { matched: true, reasons };
+    return { matched: true, sellableAmount, reasons };
   },
 
   getDemoInventory() {

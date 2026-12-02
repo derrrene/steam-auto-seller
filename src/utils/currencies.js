@@ -1,3 +1,5 @@
+import { parseSteamPriceString } from './steamFees.js';
+
 /**
  * Steam ECurrencyCode mapping -> ISO code, display symbol, and decimal precision.
  * Reference: Steamworks ECurrencyCode enum.
@@ -62,7 +64,7 @@ export const COUNTRY_TO_CURRENCY_ID = {
   TH: 14,
   VN: 15,
   KR: 16,
-  TR: 17,
+  TR: 1,
   UA: 18,
   MX: 19,
   CA: 20,
@@ -78,7 +80,7 @@ export const COUNTRY_TO_CURRENCY_ID = {
   TW: 30,
   SA: 31,
   AE: 32,
-  AR: 34,
+  AR: 1,
   IL: 35,
   KZ: 37,
   KW: 38,
@@ -119,13 +121,17 @@ export function parseSteamWalletInfoHtml(html) {
     const currencyId = Number(raw.wallet_currency || 0);
     if (!currencyId) return null;
     const info = getCurrencyInfo(currencyId);
-    const divisor = info.decimals === 0 ? 1 : 100;
+    // Steam ALWAYS transmits wallet_balance / wallet_delayed_balance in hundredths (minor units),
+    // including for zero-decimal currencies like JPY/KRW/VND/IDR/CLP (e.g. 50000 = ¥500).
+    const divisor = 100;
     const balanceRaw = Number(raw.wallet_balance);
     const delayedRaw = Number(raw.wallet_delayed_balance);
     const balance = Number.isFinite(balanceRaw) ? Number((balanceRaw / divisor).toFixed(info.decimals)) : null;
     const pendingBalance = Number.isFinite(delayedRaw)
       ? Number((delayedRaw / divisor).toFixed(info.decimals))
       : 0;
+    const feeMinRaw = Number(raw.wallet_fee_minimum);
+    const incRaw = Number(raw.wallet_currency_increment);
     return {
       currencyId: info.id,
       currencyCode: info.code,
@@ -135,55 +141,86 @@ export function parseSteamWalletInfoHtml(html) {
       balance,
       pendingBalance,
       country: typeof raw.wallet_country === 'string' ? raw.wallet_country : null,
+      walletFeeMinimum: Number.isFinite(feeMinRaw) && feeMinRaw > 0 ? Math.round(feeMinRaw) : null,
+      walletCurrencyIncrement: Number.isFinite(incRaw) && incRaw > 0 ? Math.round(incRaw) : null,
     };
   } catch {
     return null;
   }
 }
 
+function detectCurrencyIdFromPriceText(rawPrice, accountCountry = null) {
+  if (typeof rawPrice !== 'string' || !rawPrice) return null;
+  const country = String(accountCountry || '').trim().toUpperCase();
+
+  // Match multi-character currency prefixes BEFORE single-character symbols like $ or R
+  if (/CLP\$/i.test(rawPrice)) return 25;
+  if (/COL\$/i.test(rawPrice)) return 27;
+  if (/Mex\$/i.test(rawPrice)) return 19;
+  if (/ARS\$/i.test(rawPrice)) return 34;
+  if (/CDN\$/i.test(rawPrice)) return 20;
+  if (/HK\$/i.test(rawPrice)) return 29;
+  if (/NT\$/i.test(rawPrice)) return 30;
+  if (/NZ\$/i.test(rawPrice)) return 22;
+  if (/\$U/i.test(rawPrice)) return 41;
+  if (/R\$/i.test(rawPrice)) return 7;
+  if (/C\$/i.test(rawPrice)) return 20;
+  if (/A\$/i.test(rawPrice)) return 21;
+  if (/S\$/i.test(rawPrice)) return 13;
+  if (/S\//i.test(rawPrice)) return 26;
+  if (/CHF\b/i.test(rawPrice)) return 4;
+  if (/\bRM\b/i.test(rawPrice) || /^RM\s*\d/i.test(rawPrice)) return 11;
+  if (/\bRp\b/i.test(rawPrice) || /^Rp\s*\d/i.test(rawPrice)) return 10;
+  if (/\bAED\b/i.test(rawPrice)) return 32;
+  if (/\bSR\b/i.test(rawPrice)) return 31;
+  if (/\bKD\b/i.test(rawPrice)) return 38;
+  if (/\bQR\b/i.test(rawPrice)) return 39;
+  if (/\bTL\b/i.test(rawPrice) || /₺/.test(rawPrice)) return 17;
+  if (/zł/i.test(rawPrice)) return 6;
+  if (/₽|[рp]уб\.?/i.test(rawPrice)) return 5;
+  if (/\bkr\b/i.test(rawPrice)) return 9;
+  if (/€/.test(rawPrice)) return 3;
+  if (/£/.test(rawPrice)) return 2;
+  if (/₹/.test(rawPrice)) return 24;
+  if (/₴/.test(rawPrice)) return 18;
+  if (/₱/.test(rawPrice)) return 12;
+  if (/₩/.test(rawPrice)) return 16;
+  if (/₪/.test(rawPrice)) return 35;
+  if (/₫/.test(rawPrice)) return 15;
+  if (/฿/.test(rawPrice)) return 14;
+  if (/₸/.test(rawPrice)) return 37;
+  if (/₡/.test(rawPrice)) return 40;
+  if (/(?:CN¥|RMB)/i.test(rawPrice)) return 23;
+  if (/¥/.test(rawPrice)) return country === 'CN' ? 23 : 8;
+  if (/(?:^|[\s(])R\s+\d/.test(rawPrice)) return 28;
+  if (/\$/.test(rawPrice)) return 1;
+  return null;
+}
+
 /**
  * Parse wallet balance and optional pending funds from `https://store.steampowered.com/account/` HTML.
  */
-export function parseStoreAccountWalletHtml(html) {
+export function parseStoreAccountWalletHtml(html, accountCountry = null) {
   if (typeof html !== 'string' || !html) return null;
   const balMatch = html.match(/class="accountData\s+price"[^>]*>\s*([^<]+?)\s*</i);
   if (!balMatch) return null;
   const rawPrice = balMatch[1].trim();
-  const cleaned = rawPrice.replace(/[^0-9.,]/g, '');
-  if (!cleaned) return null;
-  const lastComma = cleaned.lastIndexOf(',');
-  const lastDot = cleaned.lastIndexOf('.');
-  const normalized =
-    lastComma > lastDot ? cleaned.replace(/\./g, '').replace(',', '.') : cleaned.replace(/,/g, '');
-  const balance = Number.parseFloat(normalized);
-  if (!Number.isFinite(balance)) return null;
+
+  const currencyId = detectCurrencyIdFromPriceText(rawPrice, accountCountry);
+  const currencyInfo = currencyId ? getCurrencyInfo(currencyId) : null;
+
+  const balance = parseSteamPriceString(rawPrice, currencyInfo);
+  if (balance === null || !Number.isFinite(balance)) return null;
 
   // Detect optional pending wallet balance shown on store/account page
   let pendingBalance = 0;
-  const pendMatch = html.match(/class="accountData\s+price\s+pending"[^>]*>\s*([^<]+?)\s*</i) ||
-    html.match(/Pending[^<\d]{0,40}([0-9][0-9.,]*)/i);
+  const pendMatch =
+    html.match(/class="accountData\s+price\s+pending"[^>]*>\s*([^<]+?)\s*</i) ||
+    html.match(/Pending[^<\d]{0,40}([0-9](?:[0-9\s\u00A0\u202F.,]*[0-9])?)/i);
   if (pendMatch) {
-    const pClean = pendMatch[1].replace(/[^0-9.,]/g, '');
-    const pLastComma = pClean.lastIndexOf(',');
-    const pLastDot = pClean.lastIndexOf('.');
-    const pNorm =
-      pLastComma > pLastDot ? pClean.replace(/\./g, '').replace(',', '.') : pClean.replace(/,/g, '');
-    const pVal = Number.parseFloat(pNorm);
-    if (Number.isFinite(pVal)) pendingBalance = pVal;
+    const pVal = parseSteamPriceString(pendMatch[1], currencyInfo);
+    if (pVal !== null && Number.isFinite(pVal)) pendingBalance = pVal;
   }
-
-  // Infer currency from displayed symbol when possible
-  let currencyId = null;
-  if (/C\$/i.test(rawPrice)) currencyId = 20;
-  else if (/A\$/i.test(rawPrice)) currencyId = 21;
-  else if (/NZ\$/i.test(rawPrice)) currencyId = 22;
-  else if (/R\$/i.test(rawPrice)) currencyId = 7;
-  else if (/€/.test(rawPrice)) currencyId = 3;
-  else if (/£/.test(rawPrice)) currencyId = 2;
-  else if (/zł/i.test(rawPrice)) currencyId = 6;
-  else if (/₽/.test(rawPrice)) currencyId = 5;
-  else if (/¥/.test(rawPrice)) currencyId = 8;
-  else if (/\$/.test(rawPrice)) currencyId = 1;
 
   return {
     balance,

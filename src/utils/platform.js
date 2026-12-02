@@ -85,9 +85,10 @@ async function commandWorks(cmd, args = [], timeout = 4000) {
 
 export function findWindowsCscPath() {
   if (process.platform !== 'win32') return null;
+  const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
   const candidates = [
-    'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe',
-    'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe',
+    path.win32.join(systemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    path.win32.join(systemRoot, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
   ];
   return candidates.find((p) => fs.existsSync(p)) || null;
 }
@@ -151,8 +152,11 @@ export async function detectPlatformInfo() {
       hasSystemdUser = await commandWorks('systemctl', ['--user', 'show-environment'], 4000);
     }
 
-    // Check whether crontab binary exists
-    const hasCrontab = await commandWorks('which', ['crontab'], 3000);
+    // Check whether crontab binary exists without relying on `which`
+    const hasCrontab =
+      (await commandWorks('sh', ['-c', 'command -v crontab >/dev/null 2>&1'], 3000)) ||
+      fs.existsSync('/usr/bin/crontab') ||
+      fs.existsSync('/bin/crontab');
     const scheduler = selectTaskSchedulerBackend({ platform, hasSystemdUser, hasCrontab });
 
     const hasGui = Boolean(
@@ -208,18 +212,50 @@ export async function detectPlatformInfo() {
 
 /**
  * Helper to check if a file path should never be overwritten during legacy ZIP/tar updates.
+ * Normalized and lowercased so case variations (DATA/, ./data/.key, .GIT/) cannot bypass.
  */
 export function isProtectedUserPath(relPath = '') {
-  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!norm) return false;
-  return (
-    norm === 'data' ||
-    norm.startsWith('data/') ||
-    norm === 'logs' ||
-    norm.startsWith('logs/') ||
-    norm === 'node_modules' ||
-    norm.startsWith('node_modules/') ||
-    norm === '.git' ||
-    norm.startsWith('.git/')
-  );
+  const raw = String(relPath || '').trim();
+  if (!raw) return false;
+  if (/^[a-zA-Z]:/.test(raw)) return true;
+
+  const slashed = raw.replace(/\\/g, '/').replace(/^\/+/, '');
+  const normalized = path.posix.normalize(slashed).replace(/^\.\/+/, '').replace(/^\/+/, '').toLowerCase();
+  if (!normalized || normalized === '.') return false;
+  if (normalized === '..' || normalized.startsWith('../')) return true;
+
+  if (
+    normalized === 'data' ||
+    normalized.startsWith('data/') ||
+    normalized === 'logs' ||
+    normalized.startsWith('logs/') ||
+    normalized === 'node_modules' ||
+    normalized.startsWith('node_modules/') ||
+    normalized === '.git' ||
+    normalized.startsWith('.git/')
+  ) {
+    return true;
+  }
+
+  const segments = normalized.split('/');
+  if (segments.includes('data') || segments.includes('logs') || segments.includes('.git')) {
+    return true;
+  }
+
+  const base = path.posix.basename(normalized);
+  if (
+    base === 'vault.json' ||
+    base === 'vault.json.bak' ||
+    base === 'secrets.json' ||
+    base === '.key' ||
+    base.endsWith('.enc') ||
+    base.endsWith('.dpapi') ||
+    base.endsWith('.mafile') ||
+    base === '.env' ||
+    (base.startsWith('.env.') && base !== '.env.example')
+  ) {
+    return true;
+  }
+
+  return false;
 }

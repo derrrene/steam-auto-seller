@@ -10,14 +10,31 @@ import { PricingEngine } from './services/pricingEngine.js';
 import { ConfirmationManager } from './services/confirmationManager.js';
 import { AutoSellerService } from './services/autoSeller.js';
 import { UpdaterService } from './services/updater.js';
-import { TimedSellManager } from './services/timedSellManager.js';
+import { TimedSellManager, assertValidJobId } from './services/timedSellManager.js';
+import { SdaManager } from './services/sdaManager.js';
+import { runnerTokenStore } from './services/runnerTokenStore.js';
 import { STEAM_CURRENCIES } from './utils/currencies.js';
-import { isAllowedLocalHost, isAllowedLocalOrigin, verifyCsrfToken } from './utils/security.js';
+import {
+  isAllowedLocalHost,
+  isAllowedLocalOrigin,
+  isLoopbackHost,
+  parseCookie,
+  verifyCsrfToken,
+} from './utils/security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
 const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || '127.0.0.1';
+
+const MAX_SSE_CLIENTS = 20;
+const SSE_MAX_BACKPRESSURE_BYTES = 524_288;
+const SSE_HEARTBEAT_MS = 30_000;
+const AUTO_LOCK_CHECK_MS = 30_000;
+const PLUGIN_ITEMS_CACHE_TTL_MS = 10_000;
+const MAX_ACTIVE_SESSIONS = 16;
+
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function parseCliRunJobId(argv = process.argv) {
   const idx = argv.indexOf('--run-job');
@@ -27,11 +44,58 @@ function parseCliRunJobId(argv = process.argv) {
   return null;
 }
 
+function isPlainObject(val) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizePlainObject(obj, depth = 0) {
+  if (depth > 8 || !isPlainObject(obj)) return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+    if (isPlainObject(v)) {
+      clean[k] = sanitizePlainObject(v, depth + 1);
+    } else if (Array.isArray(v)) {
+      clean[k] = v.map((item) => (isPlainObject(item) ? sanitizePlainObject(item, depth + 1) : item));
+    } else {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+function isAllowedLocalReferer(refererHeader, port, expectedHost) {
+  if (!refererHeader) return true;
+  if (typeof refererHeader !== 'string') return false;
+  try {
+    const parsed = new URL(refererHeader);
+    if (parsed.protocol !== 'http:') return false;
+    return isAllowedLocalOrigin(parsed.origin, port, expectedHost);
+  } catch {
+    return false;
+  }
+}
+
+function safeErrMsg(err) {
+  return logger.redactText(err?.message || 'Unexpected error');
+}
+
 async function bootstrap() {
+  if (!isLoopbackHost(HOST)) {
+    throw new Error(
+      `Refusing to bind to non-loopback host "${HOST}". Only 127.0.0.1, ::1, or localhost are permitted.`
+    );
+  }
+
   await pluginManager.loadAll(configStore);
 
   const startupJobId = parseCliRunJobId();
-  const csrfToken = crypto.randomBytes(32).toString('hex');
+  let csrfToken = crypto.randomBytes(32).toString('hex');
+  const activeSessions = new Set();
+  logger.setRedactedValues([csrfToken]);
+
   const steamClient = new SteamClientService(configStore);
   const pricingEngine = new PricingEngine(steamClient, configStore);
   const confirmationManager = new ConfirmationManager(steamClient, configStore);
@@ -42,23 +106,172 @@ async function bootstrap() {
     pluginManager,
     configStore,
   });
+  const sdaManager = new SdaManager({ configStore, steamClient });
 
-  const performCleanShutdown = (reason = 'Shutdown requested') => {
-    logger.info('server', `${reason} — shutting down cleanly...`);
-    timedSellManager.stopTicker();
-    confirmationManager.stopPolling();
-    pricingEngine.flushToDisk();
-    steamClient.disconnect();
-    setTimeout(() => process.exit(0), 400);
-  };
+  const pluginItemsCache = new Map(); // cacheKey -> { expiresAt, items }
+  const sseClients = new Set(); // { res, authenticated }
+
+  let server = null;
+  let autoLockInterval = null;
+  let sseHeartbeatInterval = null;
+  let shuttingDown = false;
+
+  function setCsrfCookie(res) {
+    res.append('Set-Cookie', `sas_csrf=${csrfToken}; SameSite=Strict; Path=/`);
+  }
+
+  function setSessionCookie(res, token) {
+    res.append('Set-Cookie', `sas_session=${token}; HttpOnly; SameSite=Strict; Path=/`);
+  }
+
+  function clearSessionCookie(res) {
+    res.append('Set-Cookie', 'sas_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+  }
+
+  function issueAuthenticatedSession(res) {
+    csrfToken = crypto.randomBytes(32).toString('hex');
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    if (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
+      const oldest = activeSessions.values().next().value;
+      if (oldest) activeSessions.delete(oldest);
+    }
+    activeSessions.add(sessionToken);
+    logger.setRedactedValues([csrfToken, sessionToken]);
+    setSessionCookie(res, sessionToken);
+    setCsrfCookie(res);
+    return { sessionToken, csrfToken };
+  }
+
+  function isRequestAuthenticated(req) {
+    if (!configStore.isVaultUnlocked()) return false;
+    const provided = parseCookie(req.headers.cookie, 'sas_session');
+    if (!provided) return false;
+    let matched = false;
+    for (const candidate of activeSessions) {
+      if (verifyCsrfToken(candidate, provided)) {
+        matched = true;
+      }
+    }
+    return matched;
+  }
+
+  function broadcast(event, payload) {
+    const msg = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const isPublicVaultEvent = event === 'vaultStatus';
+    const vaultUnlocked = configStore.isVaultUnlocked();
+
+    for (const client of Array.from(sseClients)) {
+      const { res } = client;
+      if (res.writableEnded || res.destroyed || (res.writableLength || 0) > SSE_MAX_BACKPRESSURE_BYTES) {
+        sseClients.delete(client);
+        try {
+          res.end();
+        } catch {}
+        continue;
+      }
+      if (!isPublicVaultEvent && (!client.authenticated || !vaultUnlocked)) {
+        continue;
+      }
+      try {
+        res.write(msg);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }
 
   const timedSellManager = new TimedSellManager({
     configStore,
     steamClient,
     autoSeller,
     confirmationManager,
-    onAutoShutdown: (job) => performCleanShutdown(`Timed sell job "${job.name}" completed`),
+    runnerTokenStore,
+    onAutoShutdown: (job) => performCleanShutdown(`Timed sell job "${job.name}" completed`, 0),
   });
+
+  function resetActiveAccountRuntime({ clearInventoryBroadcast = true } = {}) {
+    autoSeller.stopSelling();
+    autoSeller.stopPriceFetch();
+    timedSellManager.cancelActiveRun();
+    confirmationManager.stopPolling();
+    confirmationManager.resetState();
+    steamClient.disconnect();
+    autoSeller.clearCachedViews();
+    pluginItemsCache.clear();
+    if (clearInventoryBroadcast) {
+      broadcast('inventoryUpdated', null);
+    }
+  }
+
+  function performVaultLock(reason = 'Vault locked') {
+    activeSessions.clear();
+    for (const client of sseClients) {
+      client.authenticated = false;
+    }
+    sdaManager.cancelEnrollment();
+    resetActiveAccountRuntime({ clearInventoryBroadcast: true });
+    const vaultStatus = configStore.lockVault();
+    broadcast('vaultStatus', vaultStatus);
+    logger.info('vault', reason);
+    return vaultStatus;
+  }
+
+  function tryAutoReconnectActiveAccount() {
+    if (!configStore.isVaultUnlocked()) return;
+    if (configStore.getConfig().general.demoMode) return;
+    if (steamClient.isLoggedIn() || timedSellManager.activeRun) return;
+    const saved = configStore.getSecrets();
+    const canAutoReconnect =
+      Boolean(saved.refreshToken) || Boolean(saved.username && saved.password && saved.sharedSecret);
+    if (canAutoReconnect && saved.id) {
+      logger.info(
+        'steam',
+        `Saved Steam session found for "${saved.label || saved.username}" — reconnecting automatically...`
+      );
+      steamClient.connect({ accountId: saved.id }).catch((err) => {
+        logger.warn('steam', `Auto-reconnect did not complete: ${safeErrMsg(err)}`);
+      });
+    }
+  }
+
+  function performCleanShutdown(reason = 'Shutdown requested', exitCode = 0) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info('server', `${reason} — shutting down cleanly...`);
+
+    if (autoLockInterval) {
+      clearInterval(autoLockInterval);
+      autoLockInterval = null;
+    }
+    if (sseHeartbeatInterval) {
+      clearInterval(sseHeartbeatInterval);
+      sseHeartbeatInterval = null;
+    }
+
+    timedSellManager.stopTicker();
+    timedSellManager.cancelActiveRun();
+    confirmationManager.stopPolling();
+    sdaManager.cancelEnrollment();
+    activeSessions.clear();
+    pricingEngine.flushToDisk();
+    steamClient.disconnect();
+    configStore.lockVault();
+
+    for (const client of Array.from(sseClients)) {
+      try {
+        client.res.end();
+      } catch {}
+      sseClients.delete(client);
+    }
+    if (server) {
+      try {
+        server.close();
+      } catch {}
+    }
+
+    const exitTimer = setTimeout(() => process.exit(exitCode), 350);
+    exitTimer.unref?.();
+  }
 
   const updater = new UpdaterService({
     onPostUpdate: async () => {
@@ -90,7 +303,7 @@ async function bootstrap() {
       autoSeller
         .loadFullInventory()
         .then((inv) => broadcast('inventoryUpdated', inv))
-        .catch((err) => logger.warn('scanner', `Auto-load inventory failed: ${err.message}`));
+        .catch((err) => logger.warn('scanner', `Auto-load inventory failed: ${safeErrMsg(err)}`));
     }
   });
 
@@ -127,9 +340,9 @@ async function bootstrap() {
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
 
-    // Issue SameSite=Strict CSRF cookie on page loads
-    if (req.method === 'GET' && !req.path.startsWith('/api/')) {
-      res.setHeader('Set-Cookie', `sas_csrf=${csrfToken}; SameSite=Strict; Path=/`);
+    // Issue SameSite=Strict CSRF cookie on page loads (case-insensitive /api/ check)
+    if (req.method === 'GET' && !req.path.toLowerCase().startsWith('/api/')) {
+      setCsrfCookie(res);
     }
 
     next();
@@ -145,14 +358,21 @@ async function bootstrap() {
       return res.status(403).json({ ok: false, error: 'Cross-site API requests are blocked' });
     }
 
-    if (!isAllowedLocalOrigin(req.headers.origin, PORT)) {
-      return res.status(403).json({ ok: false, error: 'Forbidden origin' });
+    if (req.headers.origin) {
+      if (!isAllowedLocalOrigin(req.headers.origin, PORT, req.headers.host)) {
+        return res.status(403).json({ ok: false, error: 'Forbidden origin' });
+      }
+    } else if (req.method !== 'GET' && req.method !== 'HEAD' && req.headers.referer) {
+      if (!isAllowedLocalReferer(req.headers.referer, PORT, req.headers.host)) {
+        return res.status(403).json({ ok: false, error: 'Forbidden referer' });
+      }
     }
 
-    // Require X-CSRF-Token header on every state-changing request
+    // Require X-CSRF-Token header AND matching sas_csrf double-submit cookie on every state-changing request
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      const provided = req.headers['x-csrf-token'];
-      if (!verifyCsrfToken(csrfToken, provided)) {
+      const providedHeader = req.headers['x-csrf-token'];
+      const providedCookie = parseCookie(req.headers.cookie, 'sas_csrf');
+      if (!verifyCsrfToken(csrfToken, providedHeader) || !verifyCsrfToken(csrfToken, providedCookie)) {
         return res.status(403).json({ ok: false, error: 'Invalid or missing CSRF token. Reload the page.' });
       }
     }
@@ -163,20 +383,29 @@ async function bootstrap() {
   app.use(express.json({ limit: '1mb' }));
   app.use(express.static(PUBLIC_DIR));
 
-  // --- SSE Real-time Event Stream ---
-  const sseClients = new Set();
-
-  function broadcast(event, payload) {
-    const msg = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const res of sseClients) {
-      try {
-        res.write(msg);
-      } catch {
-        sseClients.delete(res);
-      }
+  // Gate for all authenticated + unlocked API endpoints
+  function requireUnlockedSession(req, res, next) {
+    if (!configStore.isVaultUnlocked()) {
+      return res.status(423).json({
+        ok: false,
+        code: 'VAULT_LOCKED',
+        error: 'Vault is locked. Unlock with your Master Passphrase first.',
+        vault: configStore.getVaultStatus(),
+      });
     }
+    if (!isRequestAuthenticated(req)) {
+      return res.status(401).json({
+        ok: false,
+        code: 'AUTH_REQUIRED',
+        error: 'Authentication required. Unlock the dashboard with your Master Passphrase.',
+        vault: configStore.getVaultStatus(),
+      });
+    }
+    configStore.touchVaultActivity();
+    next();
   }
 
+  // --- SSE Real-time Event Stream ---
   logger.on('log', (entry) => broadcast('log', entry));
   steamClient.on('status', (st) => broadcast('steamStatus', st));
   steamClient.on('walletUpdated', (info) => {
@@ -191,20 +420,177 @@ async function bootstrap() {
   confirmationManager.on('updated', (st) => broadcast('confirmations', st));
   updater.on('status', (st) => broadcast('updateStatus', st));
   timedSellManager.on('updated', (st) => broadcast('timedSells', st));
+  sdaManager.on('status', (st) => broadcast('sdaStatus', st));
+
+  sseHeartbeatInterval = setInterval(() => {
+    for (const client of Array.from(sseClients)) {
+      const { res } = client;
+      if (res.writableEnded || res.destroyed || (res.writableLength || 0) > SSE_MAX_BACKPRESSURE_BYTES) {
+        sseClients.delete(client);
+        try {
+          res.end();
+        } catch {}
+        continue;
+      }
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }, SSE_HEARTBEAT_MS);
+  sseHeartbeatInterval.unref?.();
+
+  autoLockInterval = setInterval(() => {
+    const sdaState = sdaManager.getState();
+    const busy = Boolean(
+      autoSeller.isSelling ||
+        autoSeller.isScanning ||
+        timedSellManager.activeRun ||
+        (sdaState && sdaState.state && sdaState.state !== 'idle')
+    );
+    if (configStore.checkAutoLock({ busy })) {
+      performVaultLock('Vault auto-locked due to inactivity.');
+    }
+  }, AUTO_LOCK_CHECK_MS);
+  autoLockInterval.unref?.();
 
   app.get('/api/events', (req, res) => {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      return res.status(503).json({ ok: false, error: 'Too many active event stream connections.' });
+    }
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
-    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
-    sseClients.add(res);
-    req.on('close', () => sseClients.delete(res));
+
+    const authenticated = isRequestAuthenticated(req);
+    const client = { res, authenticated };
+    sseClients.add(client);
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, authenticated })}\n\n`);
+    req.on('close', () => sseClients.delete(client));
   });
 
-  // --- Full Dashboard State ---
-  app.get('/api/state', (_req, res) => {
+  // --- Public-while-locked Vault Lifecycle Routes ---
+  app.get('/api/vault/status', (req, res) => {
+    if (!parseCookie(req.headers.cookie, 'sas_csrf')) {
+      setCsrfCookie(res);
+    }
     res.json({
+      ok: true,
+      vault: configStore.getVaultStatus(),
+      authenticated: isRequestAuthenticated(req),
+      csrfToken,
+      runnerTokenSupport: runnerTokenStore.getSupportInfo(),
+    });
+  });
+
+  app.post('/api/vault/setup', (req, res) => {
+    try {
+      const vault = configStore.setupVault(req.body?.passphrase);
+      issueAuthenticatedSession(res);
+      broadcast('vaultStatus', vault);
+      tryAutoReconnectActiveAccount();
+      logger.success('vault', 'Master Passphrase vault initialized and unlocked.');
+      res.json({ ok: true, vault, csrfToken });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        error: safeErrMsg(err),
+        vault: configStore.getVaultStatus(),
+      });
+    }
+  });
+
+  app.post('/api/vault/unlock', (req, res) => {
+    try {
+      const vault = configStore.unlockVault(req.body?.passphrase);
+      issueAuthenticatedSession(res);
+      broadcast('vaultStatus', vault);
+      tryAutoReconnectActiveAccount();
+      logger.success('vault', 'Vault unlocked.');
+      res.json({ ok: true, vault, csrfToken });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        retryAfterMs: err.retryAfterMs,
+        error: safeErrMsg(err),
+        vault: configStore.getVaultStatus(),
+      });
+    }
+  });
+
+  app.post('/api/vault/lock', (_req, res) => {
+    const vault = performVaultLock('Vault locked.');
+    clearSessionCookie(res);
+    res.json({ ok: true, vault, csrfToken });
+  });
+
+  app.post('/api/vault/restore-backup', (_req, res) => {
+    try {
+      activeSessions.clear();
+      for (const client of sseClients) {
+        client.authenticated = false;
+      }
+      const vault = configStore.restoreFromBackup();
+      clearSessionCookie(res);
+      broadcast('vaultStatus', vault);
+      logger.warn('vault', 'Restored vault from vault.json.bak. Enter Master Passphrase to unlock.');
+      res.json({ ok: true, vault });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        error: safeErrMsg(err),
+        vault: configStore.getVaultStatus(),
+      });
+    }
+  });
+
+  // --- Full Dashboard State (safe minimal payload when locked/unauthenticated) ---
+  app.get('/api/state', (req, res) => {
+    if (!parseCookie(req.headers.cookie, 'sas_csrf')) {
+      setCsrfCookie(res);
+    }
+
+    const vaultUnlocked = configStore.isVaultUnlocked();
+    const authenticated = isRequestAuthenticated(req);
+
+    if (!vaultUnlocked || !authenticated) {
+      return res.json({
+        ok: true,
+        locked: true,
+        authRequired: vaultUnlocked,
+        vault: configStore.getVaultStatus(),
+        csrfToken,
+        config: {
+          general: {
+            dryRun: true,
+            demoMode: false,
+            currency: 1,
+            currencyCode: 'USD',
+            currencySymbol: '$',
+            currencyDecimals: 2,
+            currencySuffix: false,
+          },
+        },
+        currencies: Object.values(STEAM_CURRENCIES),
+        runnerTokenSupport: runnerTokenStore.getSupportInfo(),
+        timedSells: {
+          activeRun: timedSellManager.activeRun ? { phase: timedSellManager.activeRun.phase } : null,
+        },
+      });
+    }
+
+    configStore.touchVaultActivity();
+    res.json({
+      ok: true,
+      locked: false,
+      authRequired: false,
+      vault: configStore.getVaultStatus(),
+      sda: sdaManager.getState(),
+      runnerTokenSupport: runnerTokenStore.getSupportInfo(),
       csrfToken,
       config: configStore.getConfig(),
       currencies: Object.values(STEAM_CURRENCIES),
@@ -223,8 +609,188 @@ async function bootstrap() {
     });
   });
 
+  // System shutdown (allowed from tray & browser; CSRF + double-submit cookie + Origin already enforced)
+  app.post('/api/system/shutdown', (_req, res) => {
+    res.json({ ok: true, message: 'Shutting down Steam Auto-Seller...' });
+    performCleanShutdown('Shutdown requested from dashboard', 0);
+  });
+
+  // --- Authenticated + Unlocked Vault Operations ---
+  app.post('/api/vault/change-passphrase', requireUnlockedSession, (req, res) => {
+    try {
+      const vault = configStore.changePassphrase(req.body?.oldPassphrase, req.body?.newPassphrase);
+      broadcast('vaultStatus', vault);
+      logger.success('vault', 'Master Passphrase updated.');
+      res.json({ ok: true, vault });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        retryAfterMs: err.retryAfterMs,
+        error: safeErrMsg(err),
+        vault: configStore.getVaultStatus(),
+      });
+    }
+  });
+
+  app.post('/api/vault/step-up', requireUnlockedSession, (req, res) => {
+    try {
+      const stepUp = configStore.createStepUpToken(req.body?.passphrase);
+      res.json({
+        ok: true,
+        stepUpToken: stepUp.token,
+        expiresAt: stepUp.expiresAt,
+        ttlSeconds: stepUp.ttlSeconds,
+      });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        retryAfterMs: err.retryAfterMs,
+        error: safeErrMsg(err),
+      });
+    }
+  });
+
+  // --- Built-in SDA Authenticator Routes (Authenticated + Unlocked) ---
+  app.get('/api/sda/status', requireUnlockedSession, (_req, res) => {
+    res.json({ ok: true, sda: sdaManager.getState() });
+  });
+
+  app.post('/api/sda/enroll/start', requireUnlockedSession, async (req, res) => {
+    try {
+      const result = await sdaManager.startEnrollment(req.body || {});
+      res.json({ ok: true, ...result, sda: sdaManager.getState() });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        error: safeErrMsg(err),
+        sda: sdaManager.getState(),
+      });
+    }
+  });
+
+  app.post('/api/sda/enroll/guard-code', requireUnlockedSession, async (req, res) => {
+    try {
+      const result = await sdaManager.submitLoginGuardCode(req.body?.code);
+      res.json({ ok: true, ...result, sda: sdaManager.getState() });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        error: safeErrMsg(err),
+        sda: sdaManager.getState(),
+      });
+    }
+  });
+
+  app.post('/api/sda/enroll/confirm-revocation', requireUnlockedSession, (req, res) => {
+    try {
+      const result = sdaManager.confirmRevocationCode(req.body?.revocationCode);
+      res.json({ ok: true, ...result, sda: sdaManager.getState() });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        error: safeErrMsg(err),
+        sda: sdaManager.getState(),
+      });
+    }
+  });
+
+  app.post('/api/sda/enroll/finalize', requireUnlockedSession, async (req, res) => {
+    try {
+      const result = await sdaManager.finalizeEnrollment(req.body || {});
+      const accounts = configStore.getAllSafeAccounts();
+      broadcast('accountsUpdated', accounts);
+      res.json({ ok: true, ...result, accounts, sda: sdaManager.getState() });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        retryable: err.retryable,
+        enrollmentState: err.enrollmentState,
+        error: safeErrMsg(err),
+        sda: sdaManager.getState(),
+      });
+    }
+  });
+
+  app.post('/api/sda/enroll/resume', requireUnlockedSession, (req, res) => {
+    try {
+      const result = sdaManager.resumePendingEnrollment(req.body?.accountId || null);
+      res.json({ ok: true, ...result, sda: sdaManager.getState() });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        error: safeErrMsg(err),
+        sda: sdaManager.getState(),
+      });
+    }
+  });
+
+  app.post('/api/sda/enroll/cancel', requireUnlockedSession, (_req, res) => {
+    const sda = sdaManager.cancelEnrollment();
+    res.json({ ok: true, sda });
+  });
+
+  app.post('/api/sda/:accountId/disable', requireUnlockedSession, async (req, res) => {
+    try {
+      const result = await sdaManager.disableTwoFactor({
+        ...(req.body || {}),
+        accountId: req.params.accountId,
+      });
+      const accounts = configStore.getAllSafeAccounts();
+      broadcast('accountsUpdated', accounts);
+      res.json({ ok: true, ...result, accounts, sda: sdaManager.getState() });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        error: safeErrMsg(err),
+        sda: sdaManager.getState(),
+      });
+    }
+  });
+
+  app.post('/api/sda/:accountId/export-mafile', requireUnlockedSession, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    try {
+      const result = sdaManager.exportMaFile({
+        ...(req.body || {}),
+        accountId: req.params.accountId,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        error: safeErrMsg(err),
+      });
+    }
+  });
+
+  app.post('/api/sda/:accountId/reveal-revocation', requireUnlockedSession, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    try {
+      const result = sdaManager.revealRevocationCode({
+        accountId: req.params.accountId,
+        stepUpToken: req.body?.stepUpToken,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        code: err.code,
+        error: safeErrMsg(err),
+      });
+    }
+  });
+
   // --- Config Updates ---
-  app.post('/api/config', (req, res) => {
+  app.post('/api/config', requireUnlockedSession, (req, res) => {
     try {
       const prevCurrency = configStore.getConfig().general.currency;
       const prevDemo = configStore.getConfig().general.demoMode;
@@ -236,24 +802,32 @@ async function bootstrap() {
       if (prevDemo !== updated.general.demoMode) {
         autoSeller.lastScanResult = null;
         autoSeller.lastFullInventory = null;
+        pluginItemsCache.clear();
       }
-      if (steamClient.isLoggedIn() && configStore.getSecrets().identitySecret) {
+      if (steamClient.isLoggedIn() && configStore.getSecrets(steamClient.activeAccountId).identitySecret) {
         confirmationManager.startPolling();
       }
       logger.info('config', 'Updated global settings.');
       res.json({ ok: true, config: updated, seller: autoSeller.getStatus() });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
   // --- Plugin Config & Presets ---
-  app.post('/api/plugins/:id/config', (req, res) => {
+  app.post('/api/plugins/:id/config', requireUnlockedSession, (req, res) => {
     const plugin = pluginManager.get(req.params.id);
     if (!plugin) return res.status(404).json({ ok: false, error: 'Plugin not found' });
 
+    if (req.body !== undefined && !isPlainObject(req.body)) {
+      return res.status(400).json({ ok: false, error: 'Plugin config body must be a JSON object.' });
+    }
+    if (req.body?.criteria !== undefined && !isPlainObject(req.body.criteria)) {
+      return res.status(400).json({ ok: false, error: 'Plugin criteria must be a JSON object.' });
+    }
+
     const existing = configStore.getConfig().plugins[plugin.id] || plugin.defaultConfig;
-    const incoming = req.body || {};
+    const incoming = sanitizePlainObject(req.body || {});
     const merged = {
       ...existing,
       ...incoming,
@@ -267,7 +841,7 @@ async function bootstrap() {
     res.json({ ok: true, pluginId: plugin.id, config: saved });
   });
 
-  app.post('/api/plugins/:id/toggle', (req, res) => {
+  app.post('/api/plugins/:id/toggle', requireUnlockedSession, (req, res) => {
     const plugin = pluginManager.get(req.params.id);
     if (!plugin) return res.status(404).json({ ok: false, error: 'Plugin not found' });
 
@@ -286,7 +860,7 @@ async function bootstrap() {
     });
   });
 
-  app.post('/api/plugins/:id/preset/:presetId', (req, res) => {
+  app.post('/api/plugins/:id/preset/:presetId', requireUnlockedSession, (req, res) => {
     const plugin = pluginManager.get(req.params.id);
     if (!plugin) return res.status(404).json({ ok: false, error: 'Plugin not found' });
 
@@ -308,33 +882,35 @@ async function bootstrap() {
   });
 
   // --- Multi-Account & .maFile Setup ---
-  app.get('/api/accounts', (_req, res) => {
+  app.get('/api/accounts', requireUnlockedSession, (_req, res) => {
     res.json({ ok: true, accounts: configStore.getAllSafeAccounts() });
   });
 
-  app.post('/api/accounts', (req, res) => {
+  app.post('/api/accounts', requireUnlockedSession, (req, res) => {
     try {
+      const prevActiveId = configStore.getActiveAccountId();
       const created = configStore.addAccount(req.body || {}, {
         setActive: req.body?.setActive !== false,
       });
+      const newActiveId = configStore.getActiveAccountId();
+      if (newActiveId !== prevActiveId) {
+        resetActiveAccountRuntime();
+      }
       const accounts = configStore.getAllSafeAccounts();
       broadcast('accountsUpdated', accounts);
       logger.success('account', `Added Steam account "${created.label}" (encrypted locally).`);
       res.json({ ok: true, account: created, accounts });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(err.statusCode || 400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/accounts/:id/select', async (req, res) => {
+  app.post('/api/accounts/:id/select', requireUnlockedSession, async (req, res) => {
     try {
       const prevId = configStore.getActiveAccountId();
       const accounts = configStore.setActiveAccount(req.params.id);
       if (prevId !== req.params.id || steamClient.activeAccountId !== req.params.id) {
-        confirmationManager.stopPolling();
-        steamClient.disconnect();
-        autoSeller.clearCachedViews();
-        broadcast('inventoryUpdated', null);
+        resetActiveAccountRuntime();
       }
       broadcast('accountsUpdated', accounts);
       logger.info('account', `Switched active Steam account to "${configStore.getSafeAccountInfo().label}".`);
@@ -343,124 +919,149 @@ async function bootstrap() {
         const secrets = configStore.getSecrets(req.params.id);
         if (secrets.refreshToken || (secrets.username && secrets.password)) {
           steamClient.connect({ accountId: req.params.id }).catch((err) => {
-            logger.warn('steam', `Could not connect switched account: ${err.message}`);
+            logger.warn('steam', `Could not connect switched account: ${safeErrMsg(err)}`);
           });
         }
       }
       res.json({ ok: true, account: configStore.getSafeAccountInfo(), accounts, steam: steamClient.getStatus() });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(err.statusCode || 400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/accounts/:id', (req, res) => {
+  app.post('/api/accounts/:id', requireUnlockedSession, (req, res) => {
     try {
       const updated = configStore.updateAccount(req.params.id, req.body || {});
+      const isConnectedAccount = steamClient.isLoggedIn() && steamClient.activeAccountId === req.params.id;
+      const credentialChanged = Boolean(
+        req.body &&
+          (req.body.username !== undefined ||
+            req.body.password !== undefined ||
+            req.body.sharedSecret !== undefined ||
+            req.body.identitySecret !== undefined ||
+            req.body.refreshToken !== undefined)
+      );
+      if (isConnectedAccount && credentialChanged) {
+        resetActiveAccountRuntime();
+      }
       const accounts = configStore.getAllSafeAccounts();
       broadcast('accountsUpdated', accounts);
       logger.info('account', `Updated credentials for "${updated.label}".`);
       res.json({ ok: true, account: updated, accounts });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(err.statusCode || 400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.delete('/api/accounts/:id', (req, res) => {
+  app.delete('/api/accounts/:id', requireUnlockedSession, (req, res) => {
     try {
-      const wasActive = configStore.getActiveAccountId() === req.params.id;
+      const wasActive =
+        configStore.getActiveAccountId() === req.params.id || steamClient.activeAccountId === req.params.id;
       const accounts = configStore.deleteAccount(req.params.id);
       pricingEngine.deleteAccountCache(req.params.id);
       if (wasActive) {
-        confirmationManager.stopPolling();
-        steamClient.disconnect();
-        autoSeller.clearCachedViews();
-        broadcast('inventoryUpdated', null);
+        resetActiveAccountRuntime();
       }
       broadcast('accountsUpdated', accounts);
       logger.warn('account', 'Removed Steam account from local encrypted vault.');
       res.json({ ok: true, account: configStore.getSafeAccountInfo(), accounts });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(err.statusCode || 400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/account/credentials', (req, res) => {
+  app.post('/api/account/credentials', requireUnlockedSession, (req, res) => {
     try {
+      const prevActiveId = configStore.getActiveAccountId();
       const accountId = req.body?.accountId || null;
       const safe = configStore.updateSecrets(req.body || {}, accountId);
+      const targetId = accountId || safe.id;
+      const activeChanged = configStore.getActiveAccountId() !== prevActiveId;
+      const isConnectedAccount = steamClient.isLoggedIn() && steamClient.activeAccountId === targetId;
+      if (activeChanged || isConnectedAccount) {
+        resetActiveAccountRuntime();
+      }
       const accounts = configStore.getAllSafeAccounts();
       broadcast('accountsUpdated', accounts);
       logger.info('account', `Saved encrypted Steam credentials locally for "${safe.label}".`);
       res.json({ ok: true, account: safe, accounts });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(err.statusCode || 400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/account/mafile', (req, res) => {
+  app.post('/api/account/mafile', requireUnlockedSession, (req, res) => {
     try {
+      const prevActiveId = configStore.getActiveAccountId();
       const safe = configStore.importMaFile(req.body?.maFile ?? req.body, {
         accountId: req.body?.accountId || null,
         createNew: Boolean(req.body?.createNew),
         label: req.body?.label || '',
       });
+      if (configStore.getActiveAccountId() !== prevActiveId) {
+        resetActiveAccountRuntime();
+      }
       const accounts = configStore.getAllSafeAccounts();
       broadcast('accountsUpdated', accounts);
       logger.success('account', `Imported Steam Guard .maFile for "${safe.label}" (encrypted locally).`);
       res.json({ ok: true, account: safe, accounts });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(err.statusCode || 400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.delete('/api/account/secrets', (_req, res) => {
-    steamClient.disconnect();
-    confirmationManager.stopPolling();
-    autoSeller.clearCachedViews();
+  app.delete('/api/account/secrets', requireUnlockedSession, (_req, res) => {
+    resetActiveAccountRuntime();
     pricingEngine.clearCache('__all__');
+    runnerTokenStore.deleteAllScopedTokens();
     const accounts = configStore.clearSecrets();
     broadcast('accountsUpdated', accounts);
-    broadcast('inventoryUpdated', null);
     logger.warn('account', 'Cleared all locally stored Steam accounts and secrets.');
     res.json({ ok: true, account: configStore.getSafeAccountInfo(), accounts });
   });
 
   // --- Steam Connection & Wallet ---
-  app.post('/api/steam/connect', async (req, res) => {
+  app.post('/api/steam/connect', requireUnlockedSession, async (req, res) => {
     try {
       await steamClient.connect({ manualAuthCode: req.body?.authCode || null });
       res.json({ ok: true, steam: steamClient.getStatus() });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message, steam: steamClient.getStatus() });
+      res.status(400).json({ ok: false, error: safeErrMsg(err), steam: steamClient.getStatus() });
     }
   });
 
-  app.post('/api/steam/guard-code', (req, res) => {
+  app.post('/api/steam/guard-code', requireUnlockedSession, (req, res) => {
     try {
       steamClient.submitGuardCode(req.body?.code || '');
       res.json({ ok: true, steam: steamClient.getStatus() });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/steam/disconnect', (_req, res) => {
+  app.post('/api/steam/disconnect', requireUnlockedSession, (_req, res) => {
     confirmationManager.stopPolling();
     steamClient.disconnect();
     res.json({ ok: true, steam: steamClient.getStatus() });
   });
 
-  app.post('/api/steam/refresh-wallet', async (_req, res) => {
+  app.post('/api/steam/refresh-wallet', requireUnlockedSession, async (_req, res) => {
     try {
       const steam = await steamClient.refreshWalletInfo();
       res.json({ ok: true, steam, config: configStore.getConfig() });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.get('/api/steam/auth-code', (_req, res) => {
-    const code = steamClient.generateCurrentAuthCode();
+  app.get('/api/steam/auth-code', requireUnlockedSession, (req, res) => {
+    const accountId =
+      typeof req.query?.accountId === 'string' && req.query.accountId.trim()
+        ? req.query.accountId.trim()
+        : null;
+    const code = accountId
+      ? steamClient.getAuthCodeForAccount(accountId)
+      : steamClient.generateCurrentAuthCode();
     if (!code) {
       return res.status(404).json({ ok: false, error: 'No shared_secret configured.' });
     }
@@ -468,17 +1069,17 @@ async function bootstrap() {
   });
 
   // --- Scanning & Selling ---
-  app.post('/api/scan', async (req, res) => {
+  app.post('/api/scan', requireUnlockedSession, async (req, res) => {
     try {
       const pluginIds = Array.isArray(req.body?.pluginIds) ? req.body.pluginIds : null;
       const result = await autoSeller.scanInventory(pluginIds);
       res.json({ ok: true, scan: result });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/sell', async (req, res) => {
+  app.post('/api/sell', requireUnlockedSession, async (req, res) => {
     try {
       const lastScan = autoSeller.lastScanResult;
       if (!lastScan || !Array.isArray(lastScan.matched) || lastScan.matched.length === 0) {
@@ -498,42 +1099,42 @@ async function bootstrap() {
         confirmations: confirmationManager.getState(),
       });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/sell/stop', (_req, res) => {
+  app.post('/api/sell/stop', requireUnlockedSession, (_req, res) => {
     autoSeller.stopSelling();
     res.json({ ok: true });
   });
 
   // --- Full Inventory Explorer & Price History Graphs ---
-  app.post('/api/inventory/load', async (req, res) => {
+  app.post('/api/inventory/load', requireUnlockedSession, async (req, res) => {
     try {
       const pluginIds = Array.isArray(req.body?.pluginIds) ? req.body.pluginIds : null;
       const inventory = await autoSeller.loadFullInventory(pluginIds);
       res.json({ ok: true, inventory });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/inventory/fetch-prices', async (req, res) => {
+  app.post('/api/inventory/fetch-prices', requireUnlockedSession, async (req, res) => {
     try {
       const items = Array.isArray(req.body?.items) ? req.body.items : null;
       const summary = await autoSeller.fetchPricesForInventory(items);
       res.json({ ok: true, summary, inventory: autoSeller.lastFullInventory });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/inventory/fetch-prices/stop', (_req, res) => {
+  app.post('/api/inventory/fetch-prices/stop', requireUnlockedSession, (_req, res) => {
     autoSeller.stopPriceFetch();
     res.json({ ok: true });
   });
 
-  app.post('/api/inventory/sell', async (req, res) => {
+  app.post('/api/inventory/sell', requireUnlockedSession, async (req, res) => {
     try {
       const items = Array.isArray(req.body?.items) ? req.body.items : [];
       const result = await autoSeller.sellFromInventory(items);
@@ -545,11 +1146,11 @@ async function bootstrap() {
         confirmations: confirmationManager.getState(),
       });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/market/history', async (req, res) => {
+  app.post('/api/market/history', requireUnlockedSession, async (req, res) => {
     try {
       const appId = Number(req.body?.appId);
       const marketHashName = String(req.body?.marketHashName || '').trim();
@@ -585,21 +1186,21 @@ async function bootstrap() {
 
       res.json({ ok: true, chart: detailed });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
   // --- Confirmations (Safety Cap Queue) ---
-  app.post('/api/confirmations/check', async (_req, res) => {
+  app.post('/api/confirmations/check', requireUnlockedSession, async (_req, res) => {
     try {
       const state = await confirmationManager.checkAndProcess();
       res.json({ ok: true, confirmations: state, history: configStore.getHistory() });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/confirmations/:id/respond', async (req, res) => {
+  app.post('/api/confirmations/:id/respond', requireUnlockedSession, async (req, res) => {
     try {
       const accept = Boolean(req.body?.accept);
       const outcome = await confirmationManager.manualRespond(req.params.id, accept);
@@ -610,39 +1211,77 @@ async function bootstrap() {
         history: configStore.getHistory(),
       });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
   // --- History ---
-  app.get('/api/history', (_req, res) => {
+  app.get('/api/history', requireUnlockedSession, (_req, res) => {
     res.json({ ok: true, history: configStore.getHistory() });
   });
 
-  app.delete('/api/history', (_req, res) => {
+  app.delete('/api/history', requireUnlockedSession, (_req, res) => {
     const history = configStore.clearHistory();
     logger.info('history', 'Cleared listing and confirmation history.');
     res.json({ ok: true, history });
   });
 
   // --- Timed Sell Jobs (auto-start at warmup time, sell N items, auto-shutdown) ---
-  app.get('/api/timed-sells', (_req, res) => {
+  app.get('/api/timed-sells', requireUnlockedSession, (_req, res) => {
     res.json({ ok: true, timedSells: timedSellManager.getState() });
   });
 
-  app.post('/api/timed-sells', async (req, res) => {
+  app.post('/api/timed-sells', requireUnlockedSession, async (req, res) => {
     try {
       const saved = configStore.upsertTimedSell(req.body || {});
       await timedSellManager.syncWindowsTask(saved);
+
+      const shouldStoreScoped =
+        Boolean(saved.enabled) &&
+        Boolean(saved.autoStartWithWindowsTask) &&
+        saved.unattendedMode &&
+        saved.unattendedMode !== 'none';
+
+      if (shouldStoreScoped) {
+        if (saved.accountId === 'all') {
+          runnerTokenStore.deleteScopedToken(saved.id);
+          throw new Error(
+            'Unattended scoped runner tokens require a specific or active Steam account (not "All Accounts").'
+          );
+        }
+        const targetAcc =
+          saved.accountId && saved.accountId !== 'active'
+            ? configStore.getAccountRaw(saved.accountId)
+            : configStore.getAccountRaw() || configStore.getAllAccountsRaw()[0] || null;
+        if (!targetAcc) {
+          runnerTokenStore.deleteScopedToken(saved.id);
+          throw new Error('No Steam account found in the vault to create an unattended runner token.');
+        }
+        runnerTokenStore.saveScopedToken(saved.id, {
+          accountId: targetAcc.id,
+          label: targetAcc.label || targetAcc.username || '',
+          steamId: targetAcc.steamId || '',
+          refreshToken: targetAcc.refreshToken || '',
+          identitySecret:
+            saved.unattendedMode === 'list_and_confirm' ? targetAcc.identitySecret || '' : '',
+          deviceId: targetAcc.deviceId || '',
+          mode: saved.unattendedMode,
+        });
+      } else {
+        runnerTokenStore.deleteScopedToken(saved.id);
+      }
+
       const updatedCfg = configStore.getConfig();
+      const timedState = timedSellManager.getState();
+      broadcast('timedSells', timedState);
       broadcast('configUpdated', updatedCfg);
-      res.json({ ok: true, job: saved, config: updatedCfg, timedSells: timedSellManager.getState() });
+      res.json({ ok: true, job: saved, config: updatedCfg, timedSells: timedState });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.get('/api/plugins/:id/items', async (req, res) => {
+  app.get('/api/plugins/:id/items', requireUnlockedSession, async (req, res) => {
     try {
       const pluginId = String(req.params.id || '').trim();
       const targetPlugins =
@@ -656,6 +1295,54 @@ async function bootstrap() {
       const config = configStore.getConfig();
       if (!config.general.demoMode && !steamClient.isLoggedIn()) {
         return res.json({ ok: true, items: [] });
+      }
+
+      const accountKey = config.general.demoMode
+        ? 'demo'
+        : steamClient.activeAccountId || configStore.getActiveAccountId() || 'active';
+      const cacheKey = `${accountKey}:${pluginId}`;
+      const now = Date.now();
+      const cached = pluginItemsCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return res.json({ ok: true, items: cached.items, cached: true });
+      }
+
+      // Reuse fresh autoSeller.lastFullInventory when loaded within the last 10s
+      // Only reuse when requesting 'all' or when lastFullInventory actually contains items for targetPlugins
+      const inv = autoSeller.lastFullInventory;
+      const invLoadedAt = inv?.loadedAt ? Date.parse(inv.loadedAt) : 0;
+      const allowedPluginIds = new Set(targetPlugins.map((p) => p.id));
+      const invCoversTarget =
+        inv &&
+        Array.isArray(inv.items) &&
+        (pluginId === 'all' || inv.items.some((i) => allowedPluginIds.has(i.pluginId)));
+      if (
+        invCoversTarget &&
+        invLoadedAt > 0 &&
+        now - invLoadedAt <= PLUGIN_ITEMS_CACHE_TTL_MS &&
+        Boolean(inv.demoMode) === Boolean(config.general.demoMode)
+      ) {
+        const grouped = new Map();
+        for (const item of inv.items) {
+          if (!item.marketable || !allowedPluginIds.has(item.pluginId) || !item.marketHashName) continue;
+          const key = `${item.pluginId}:${item.marketHashName}`;
+          const amt = Math.max(1, Number(item.amount || 1));
+          if (!grouped.has(key)) {
+            grouped.set(key, {
+              pluginId: item.pluginId,
+              appId: item.appId,
+              marketHashName: item.marketHashName,
+              qty: amt,
+            });
+          } else {
+            grouped.get(key).qty += amt;
+          }
+        }
+        const items = Array.from(grouped.values()).sort(
+          (a, b) => b.qty - a.qty || a.marketHashName.localeCompare(b.marketHashName)
+        );
+        pluginItemsCache.set(cacheKey, { expiresAt: now + PLUGIN_ITEMS_CACHE_TTL_MS, items });
+        return res.json({ ok: true, items, cached: true });
       }
 
       const grouped = new Map();
@@ -691,23 +1378,33 @@ async function bootstrap() {
       const items = Array.from(grouped.values()).sort(
         (a, b) => b.qty - a.qty || a.marketHashName.localeCompare(b.marketHashName)
       );
+      pluginItemsCache.set(cacheKey, { expiresAt: now + PLUGIN_ITEMS_CACHE_TTL_MS, items });
       res.json({ ok: true, items });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.delete('/api/timed-sells/:id', async (req, res) => {
+  app.delete('/api/timed-sells/:id', requireUnlockedSession, async (req, res) => {
     try {
-      await timedSellManager.deleteWindowsTask(req.params.id);
-      configStore.deleteTimedSell(req.params.id);
-      res.json({ ok: true, timedSells: timedSellManager.getState() });
+      const safeId = assertValidJobId(req.params.id);
+      const existing = configStore.getTimedSellById(safeId);
+      if (!existing) {
+        return res.status(404).json({ ok: false, error: 'Timed sell job not found.' });
+      }
+      await timedSellManager.deleteWindowsTask(safeId);
+      runnerTokenStore.deleteScopedToken(safeId);
+      configStore.deleteTimedSell(safeId);
+      const timedState = timedSellManager.getState();
+      broadcast('timedSells', timedState);
+      broadcast('configUpdated', configStore.getConfig());
+      res.json({ ok: true, timedSells: timedState });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message });
+      res.status(400).json({ ok: false, error: safeErrMsg(err) });
     }
   });
 
-  app.post('/api/timed-sells/:id/run-now', (req, res) => {
+  app.post('/api/timed-sells/:id/run-now', requireUnlockedSession, (req, res) => {
     const job = configStore.getTimedSellById(req.params.id);
     if (!job) return res.status(404).json({ ok: false, error: 'Timed sell job not found.' });
     if (timedSellManager.activeRun) {
@@ -720,56 +1417,49 @@ async function bootstrap() {
     res.json({ ok: true, timedSells: timedSellManager.getState() });
   });
 
-  app.post('/api/timed-sells/cancel', (_req, res) => {
+  app.post('/api/timed-sells/cancel', requireUnlockedSession, (_req, res) => {
     timedSellManager.cancelActiveRun();
     res.json({ ok: true, timedSells: timedSellManager.getState() });
   });
 
   // --- Updates (manual button + automatic only on Steam interface errors) ---
-  app.get('/api/updates/status', (_req, res) => {
+  app.get('/api/updates/status', requireUnlockedSession, (_req, res) => {
     res.json({ ok: true, update: updater.getState() });
   });
 
-  app.post('/api/updates/check', async (_req, res) => {
+  app.post('/api/updates/check', requireUnlockedSession, async (_req, res) => {
     try {
       const update = await updater.checkForUpdates({ triggerReason: 'manual' });
       res.json({ ok: true, update });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message, update: updater.getState() });
+      res.status(400).json({ ok: false, error: safeErrMsg(err), update: updater.getState() });
     }
   });
 
-  app.post('/api/updates/apply', async (_req, res) => {
+  app.post('/api/updates/apply', requireUnlockedSession, async (_req, res) => {
     try {
       const update = await updater.applyUpdate();
       res.json({ ok: true, update });
     } catch (err) {
-      res.status(400).json({ ok: false, error: err.message, update: updater.getState() });
+      res.status(400).json({ ok: false, error: safeErrMsg(err), update: updater.getState() });
     }
   });
 
-  app.post('/api/updates/restart', (_req, res) => {
+  app.post('/api/updates/restart', requireUnlockedSession, (_req, res) => {
     res.json({ ok: true, message: 'Restarting server...' });
-    logger.info('updater', 'Restarting server to load updated files...');
-    setTimeout(() => {
-      pricingEngine.flushToDisk();
-      steamClient.disconnect();
-      process.exit(42);
-    }, 350);
+    performCleanShutdown('Restarting server to load updated files', 42);
   });
 
   process.on('SIGINT', () => {
-    pricingEngine.flushToDisk();
-    process.exit(0);
+    performCleanShutdown('Received SIGINT', 0);
   });
   process.on('SIGTERM', () => {
-    pricingEngine.flushToDisk();
-    process.exit(0);
+    performCleanShutdown('Received SIGTERM', 0);
   });
 
-  app.post('/api/system/shutdown', (_req, res) => {
-    res.json({ ok: true, message: 'Shutting down Steam Auto-Seller...' });
-    performCleanShutdown('Shutdown requested from dashboard');
+  // API 404 JSON fallback (before SPA HTML catch-all)
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API endpoint not found.' });
   });
 
   // Fallback to Dashboard SPA
@@ -777,40 +1467,64 @@ async function bootstrap() {
     res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
   });
 
-  app.listen(PORT, HOST, () => {
+  // Terminal 4-argument Express JSON error handler (never leaks HTML stack traces or secrets)
+  app.use((err, _req, res, _next) => {
+    const status =
+      err?.type === 'entity.parse.failed'
+        ? 400
+        : err?.type === 'entity.too.large'
+        ? 413
+        : Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+    const message =
+      err?.type === 'entity.parse.failed'
+        ? 'Malformed JSON request body.'
+        : err?.type === 'entity.too.large'
+        ? 'Request payload too large.'
+        : safeErrMsg(err);
+    if (status >= 500) {
+      logger.error('server', `Unhandled HTTP error (${status}): ${message}`);
+    }
+    if (res.headersSent) return;
+    res.status(status).json({ ok: false, error: message });
+  });
+
+  server = app.listen(PORT, HOST, () => {
+    const vaultStatus = configStore.getVaultStatus();
     logger.success('server', `Steam Auto-Seller Dashboard running at http://${HOST}:${PORT}`);
     logger.info(
       'server',
-      `Mode: ${configStore.getConfig().general.dryRun ? 'DRY-RUN (Preview)' : 'LIVE SELLING'} | Currency: ${
-        configStore.getConfig().general.currencyCode
-      } | Safety Cap: ${configStore.getConfig().general.currencySymbol}${Number(
-        configStore.getConfig().confirmation.autoConfirmMaxUsd
-      ).toFixed(2)}`
+      `Vault: ${vaultStatus.state} | Mode: ${
+        configStore.getConfig().general.dryRun ? 'DRY-RUN (Preview)' : 'LIVE SELLING'
+      } | Currency: ${configStore.getConfig().general.currencyCode} | Safety Cap: ${
+        configStore.getConfig().general.currencySymbol
+      }${Number(configStore.getConfig().confirmation.autoConfirmMaxUsd).toFixed(2)}`
     );
 
     if (startupJobId) {
-      logger.info('timed-sell', `Server auto-started by Windows Task Scheduler for job "${startupJobId}"...`);
+      logger.info(
+        'timed-sell',
+        `Server auto-started by OS scheduler for job "${startupJobId}" (web UI remains locked)...`
+      );
       timedSellManager
         .executeJob(startupJobId, { launchedForJob: true, skipWarmupWait: false })
-        .catch((err) => logger.error('timed-sell', `Startup timed job failed: ${err.message}`));
+        .catch((err) => logger.error('timed-sell', `Startup timed job failed: ${safeErrMsg(err)}`));
       return;
     }
 
-    // Start in-process timed-sell ticker & ensure Windows scheduled tasks are synced
+    // Start in-process timed-sell ticker & ensure OS scheduled tasks are synced
     timedSellManager.startTicker();
     timedSellManager.syncAllWindowsTasks().catch(() => {});
+  });
 
-    // Auto-reconnect active account on startup when a saved Steam session or 2FA secrets exist
-    const saved = configStore.getSecrets();
-    const canAutoReconnect =
-      Boolean(saved.refreshToken) ||
-      Boolean(saved.username && saved.password && saved.sharedSecret);
-    if (canAutoReconnect && !configStore.getConfig().general.demoMode) {
-      logger.info('steam', `Saved Steam session found for "${saved.label || saved.username}" — reconnecting automatically...`);
-      steamClient.connect({ accountId: saved.id }).catch((err) => {
-        logger.warn('steam', `Auto-reconnect did not complete: ${err.message}`);
-      });
+  server.on('error', (err) => {
+    if (err?.code === 'EADDRINUSE') {
+      logger.error('server', `Port ${PORT} on ${HOST} is already in use by another process.`);
+    } else {
+      logger.error('server', `HTTP server error: ${safeErrMsg(err)}`);
     }
+    process.exit(1);
   });
 }
 
@@ -819,7 +1533,7 @@ const isDirectRun =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isDirectRun) {
   bootstrap().catch((err) => {
-    console.error('Fatal startup error:', err);
+    console.error('Fatal startup error:', logger.redactText(err?.message || String(err)));
     process.exit(1);
   });
 }

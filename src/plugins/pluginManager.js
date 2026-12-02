@@ -59,6 +59,9 @@ class PluginManager {
         const mod = await import(pathToFileURL(entryFile).href);
         const plugin = mod.default || mod.plugin;
         this._validatePlugin(plugin, entry.name);
+        if (this.plugins.has(plugin.id)) {
+          throw new Error(`Duplicate plugin ID "${plugin.id}" in folder "${entry.name}"`);
+        }
         this.plugins.set(plugin.id, plugin);
         logger.info('plugins', `Loaded game plugin: ${plugin.name} (${plugin.id}, AppID ${plugin.appId})`);
       } catch (err) {
@@ -82,6 +85,21 @@ class PluginManager {
       if (plugin[field] === undefined) {
         throw new Error(`Plugin "${folderName}" missing required property "${field}"`);
       }
+    }
+    if (typeof plugin.id !== 'string' || !plugin.id.trim()) {
+      throw new Error(`Plugin "${folderName}" must have a non-empty string "id"`);
+    }
+    if (typeof plugin.name !== 'string' || !plugin.name.trim()) {
+      throw new Error(`Plugin "${folderName}" must have a non-empty string "name"`);
+    }
+    if (!plugin.defaultConfig || typeof plugin.defaultConfig !== 'object' || Array.isArray(plugin.defaultConfig)) {
+      throw new Error(`Plugin "${folderName}" property "defaultConfig" must be an object`);
+    }
+    if (typeof plugin.parseItem !== 'function') {
+      throw new Error(`Plugin "${folderName}" property "parseItem" must be a function`);
+    }
+    if (typeof plugin.matchesCriteria !== 'function') {
+      throw new Error(`Plugin "${folderName}" property "matchesCriteria" must be a function`);
     }
   }
 

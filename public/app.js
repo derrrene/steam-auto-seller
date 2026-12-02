@@ -1,5 +1,13 @@
 const state = {
   csrfToken: null,
+  vault: null,
+  locked: false,
+  authRequired: false,
+  runnerTokenSupport: null,
+  sda: null,
+  sdaRevocationCode: null,
+  sdaConfirmedRevCode: '',
+  sdaTotpCache: {},
   config: null,
   currencies: [],
   account: null,
@@ -24,29 +32,61 @@ const state = {
   chartItem: null,
   chartData: null,
   chartTimeframe: '30d',
+  chartRequestId: 0,
+  stepUpAction: null,
 };
 
+let eventSource = null;
+let totpIntervalId = null;
+let vaultThrottleTimerId = null;
+let sdaRevealTimerId = null;
+let priceProgressHideTimer = null;
+let isShuttingDown = false;
+let lastEditingAccountId = undefined;
+
+function getCurrencyInputSpec() {
+  const cur = getActiveCurrency();
+  const decimals = Number.isInteger(cur.decimals) ? cur.decimals : 2;
+  if (decimals === 0) {
+    return { decimals: 0, min: 3, step: 1, capMin: 1, capStep: 10 };
+  }
+  const unit = Math.pow(10, -decimals);
+  return {
+    decimals,
+    min: Number((3 * unit).toFixed(decimals)),
+    step: Number(unit.toFixed(decimals)),
+    capMin: Number(unit.toFixed(decimals)),
+    capStep: Number((5 * unit).toFixed(decimals)),
+  };
+}
+
 function estimateSellerReceivesUsd(buyerUsd, publisherFeeRate = 0.10) {
-  const buyerCents = Math.max(3, Math.round(Number(buyerUsd || 0.03) * 100));
-  const approx = Math.max(1, Math.floor(buyerCents / (1.05 + publisherFeeRate)) + 4);
-  for (let s = Math.min(buyerCents - 2, approx); s >= 1; s--) {
+  const cur = getActiveCurrency();
+  const decimals = Number.isInteger(cur.decimals) ? cur.decimals : 2;
+  const factor = Math.pow(10, decimals);
+  const buyerMinor = Math.max(3, Math.round(Number(buyerUsd || 0) * factor));
+  const approx = Math.max(1, Math.floor(buyerMinor / (1.05 + publisherFeeRate)) + 4);
+  for (let s = Math.min(buyerMinor - 2, approx); s >= 1; s--) {
     const steamFee = Math.max(1, Math.floor(s * 0.05));
     const pubFee = Math.max(1, Math.floor(s * publisherFeeRate));
-    if (s + steamFee + pubFee <= buyerCents) {
-      return s / 100;
+    if (s + steamFee + pubFee <= buyerMinor) {
+      return s / factor;
     }
   }
-  return 0.01;
+  return 1 / factor;
 }
 
 // --- Helpers ---
 function getCsrfToken() {
-  if (state.csrfToken) return state.csrfToken;
   const match = document.cookie.match(/(?:^|;\s*)sas_csrf=([a-f0-9]+)/i);
-  return match ? match[1] : '';
+  if (match && match[1]) {
+    state.csrfToken = match[1];
+    return match[1];
+  }
+  return state.csrfToken || '';
 }
 
-async function api(url, options = {}) {
+async function api(url, options = {}, _retriedCsrf = false) {
   const method = String(options.method || 'GET').toUpperCase();
   const headers = {
     'Content-Type': 'application/json',
@@ -63,8 +103,50 @@ async function api(url, options = {}) {
     headers,
   });
   const data = await res.json().catch(() => ({}));
+  if (data.csrfToken) {
+    state.csrfToken = data.csrfToken;
+  }
+
+  // Retry once on 403 CSRF mismatch by refreshing token from /api/vault/status
+  if (res.status === 403 && !_retriedCsrf && method !== 'GET' && method !== 'HEAD') {
+    try {
+      const stRes = await fetch('/api/vault/status', { credentials: 'same-origin' });
+      const stData = await stRes.json().catch(() => ({}));
+      if (stData.csrfToken) {
+        state.csrfToken = stData.csrfToken;
+        return api(url, options, true);
+      }
+    } catch {
+      // fall through to error
+    }
+  }
+
+  if (res.status === 423) {
+    state.locked = true;
+    if (data.vault) state.vault = data.vault;
+    renderVaultOverlay();
+    const err = new Error(data.error || 'Vault is locked. Unlock it to continue.');
+    err.status = 423;
+    err.data = data;
+    throw err;
+  }
+
+  if (res.status === 401) {
+    state.locked = true;
+    state.authRequired = true;
+    if (data.vault) state.vault = data.vault;
+    renderVaultOverlay();
+    const err = new Error(data.error || 'Session expired. Please unlock the vault.');
+    err.status = 401;
+    err.data = data;
+    throw err;
+  }
+
   if (!res.ok || data.ok === false) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -163,6 +245,10 @@ document.querySelectorAll('.nav-btn').forEach((btn) => {
     if (activeTab === 'timed') {
       populateTimedItemDropdown({ preserveValue: true, fetchIfMissing: true });
     }
+    if (activeTab === 'authenticator') {
+      renderAuthenticatorTab();
+      pollAllSdaTotpCodes();
+    }
   });
 });
 
@@ -247,11 +333,32 @@ function renderTopAndSidebar() {
   document.getElementById('topCapValue').textContent = capStr;
   document.getElementById('confCapDisplay').textContent = capStr;
 
-  // Schedule & quick controls
-  document.getElementById('toggleAutoSchedule').checked = Boolean(cfg.general.autoScheduleEnabled);
-  document.getElementById('inputScheduleMins').value = cfg.general.scheduleIntervalMinutes || 30;
-  document.getElementById('toggleAutoConfirm').checked = Boolean(cfg.confirmation.autoConfirmEnabled);
-  document.getElementById('inputConfirmCap').value = Number(cfg.confirmation.autoConfirmMaxUsd || 1.0).toFixed(2);
+  // Schedule & quick controls (skip overwriting if user is actively editing)
+  const spec = getCurrencyInputSpec();
+  const schedToggle = document.getElementById('toggleAutoSchedule');
+  const schedMins = document.getElementById('inputScheduleMins');
+  const autoConfToggle = document.getElementById('toggleAutoConfirm');
+  const capInput = document.getElementById('inputConfirmCap');
+  if (schedToggle && document.activeElement !== schedToggle) {
+    schedToggle.checked = Boolean(cfg.general.autoScheduleEnabled);
+  }
+  if (schedMins && document.activeElement !== schedMins) {
+    schedMins.value = cfg.general.scheduleIntervalMinutes || 30;
+  }
+  if (autoConfToggle && document.activeElement !== autoConfToggle) {
+    autoConfToggle.checked = Boolean(cfg.confirmation.autoConfirmEnabled);
+  }
+  if (capInput) {
+    capInput.min = String(spec.capMin);
+    capInput.step = String(spec.capStep);
+    if (document.activeElement !== capInput) {
+      capInput.value = Number(cfg.confirmation.autoConfirmMaxUsd ?? 1.0).toFixed(spec.decimals);
+    }
+  }
+  const autoLockInp = document.getElementById('inputVaultAutoLockMins');
+  if (autoLockInp && document.activeElement !== autoLockInp) {
+    autoLockInp.value = String(cfg.general.vaultAutoLockMinutes ?? state.vault?.autoLockMinutes ?? 15);
+  }
   document.getElementById('nextScheduleLabel').textContent = seller?.nextScheduledRunAt
     ? `Next run: ${new Date(seller.nextScheduledRunAt).toLocaleTimeString()}`
     : '';
@@ -336,6 +443,14 @@ function renderTopAndSidebar() {
   const badge = document.getElementById('navPendingBadge');
   badge.textContent = String(pendingCount);
   badge.classList.toggle('hidden', pendingCount === 0);
+
+  // Built-in SDA badge (enrolled accounts count)
+  const sdaEnrolledCount = (state.accounts?.accounts || []).filter((a) => a.hasSharedSecret).length;
+  const sdaBadge = document.getElementById('navSdaBadge');
+  if (sdaBadge) {
+    sdaBadge.textContent = String(sdaEnrolledCount);
+    sdaBadge.classList.toggle('hidden', sdaEnrolledCount === 0);
+  }
 
   // Plugin count (active / total)
   const activePluginCount = state.plugins.filter((p) => (p.config || p.defaultConfig)?.enabled !== false).length;
@@ -490,6 +605,12 @@ function renderScanResults() {
         const id = chk.dataset.assetId;
         if (chk.checked) state.selectedAssetIds.add(id);
         else state.selectedAssetIds.delete(id);
+        const selectAll = document.getElementById('chkSelectAll');
+        if (selectAll && Array.isArray(scan.matched)) {
+          selectAll.checked =
+            scan.matched.length > 0 &&
+            scan.matched.every((m) => state.selectedAssetIds.has(String(m.assetId)));
+        }
         updateSellButtonLabel();
       });
     });
@@ -1144,16 +1265,23 @@ function syncTimedSellModeFields() {
   }
 
   const cur = getActiveCurrency();
+  const spec = getCurrencyInputSpec();
   const symEl = document.getElementById('timedCurrencySym');
   if (symEl) symEl.textContent = cur.symbol.trim() || cur.code;
 
-  const rawFixed = document.getElementById('timedJobFixedPrice')?.value ?? '';
+  const fixedInp = document.getElementById('timedJobFixedPrice');
+  if (fixedInp) {
+    fixedInp.min = String(spec.min);
+    fixedInp.step = String(spec.step);
+  }
+
+  const rawFixed = fixedInp?.value ?? '';
   const feeHint = document.getElementById('timedFixedFeeHint');
   if (feeHint) {
     if (rawFixed === '' || !Number.isFinite(Number(rawFixed))) {
       feeHint.textContent = '';
     } else {
-      const fixedVal = Math.max(0.03, Number(rawFixed));
+      const fixedVal = Math.max(spec.min, Number(rawFixed));
       const netVal = estimateSellerReceivesUsd(fixedVal, 0.10);
       feeHint.textContent = `Buyer pays ${formatUsd(fixedVal)} → You receive ${formatUsd(netVal)}`;
     }
@@ -1247,6 +1375,27 @@ function renderTimedSells() {
     if (Array.from(plugSel.options).some((o) => o.value === prev)) plugSel.value = prev;
   }
 
+  // Sync unattended runner token availability note
+  const unattendedSel = document.getElementById('timedJobUnattendedMode');
+  const unattendedNote = document.getElementById('timedJobUnattendedNote');
+  const rSupport = state.runnerTokenSupport;
+  if (unattendedSel && unattendedNote) {
+    const supported = Boolean(rSupport?.supported);
+    Array.from(unattendedSel.options).forEach((opt) => {
+      if (opt.value !== 'none') {
+        opt.disabled = !supported;
+      }
+    });
+    if (!supported && unattendedSel.value !== 'none') {
+      unattendedSel.value = 'none';
+    }
+    if (rSupport) {
+      unattendedNote.textContent = supported
+        ? `Protected by ${rSupport.label || rSupport.backend}. Master Vault & Web UI stay locked while scoped jobs run.`
+        : rSupport.reason || 'OS secure token storage unavailable on this platform; Mode 1 (unlocked vault) only.';
+    }
+  }
+
   // Apply saved last-used defaults once on initial load (leaving Schedule Name & Exact Item Name blank)
   if (!state.timedFormInitialized && state.config) {
     state.timedFormInitialized = true;
@@ -1306,6 +1455,13 @@ function renderTimedSells() {
             }</strong>`
           : `<strong>${Number(j.maxItems || 0).toLocaleString()}</strong> ${esc(gameLabel)} item(s)`;
 
+      const unattendedBadge =
+        j.unattendedMode === 'list_and_confirm'
+          ? '<span class="tag-badge" style="color:var(--green)">Unattended: List + Confirm</span>'
+          : j.unattendedMode === 'list_only'
+          ? '<span class="tag-badge" style="color:var(--accent)">Unattended: List Only</span>'
+          : '<span class="tag-badge">Vault Unlock Required</span>';
+
       return `
         <div class="timed-job-card ${j.enabled ? '' : 'disabled'}">
           <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap">
@@ -1323,6 +1479,7 @@ function renderTimedSells() {
             <span class="tag-badge">${j.mode === 'specific_item' ? 'Specific Item' : 'Plugin Rules'}</span>
             <span class="tag-badge">Account: ${esc(accLabel)}</span>
             ${j.mode === 'specific_item' ? `<span class="tag-badge">Keep: ${Number(j.keepAtLeast || 0)}</span>` : ''}
+            ${unattendedBadge}
             <span class="tag-badge">${esc(shutLabels[j.shutdownMode] || j.shutdownMode)}</span>
             ${j.enabled ? '<span class="plan-badge auto">Enabled</span>' : '<span class="tag-badge">Paused</span>'}
           </div>
@@ -1389,13 +1546,16 @@ function renderTimedSells() {
       document.getElementById('timedJobPlugin').value = job.pluginId || 'banana';
       populateTimedItemDropdown({ forcedValue: job.targetItemName || '', fetchIfMissing: true });
       document.getElementById('timedJobPricingMode').value = job.pricingMode || 'fixed';
-      document.getElementById('timedJobFixedPrice').value = Number(job.fixedPriceUsd || 0.03).toFixed(2);
+      const editSpec = getCurrencyInputSpec();
+      document.getElementById('timedJobFixedPrice').value = Number(job.fixedPriceUsd || editSpec.min).toFixed(editSpec.decimals);
       document.getElementById('timedJobKeepAtLeast').value = job.keepAtLeast ?? 0;
       document.getElementById('timedJobMaxItems').value = job.maxItems || 100;
       document.getElementById('timedJobFrequency').value = job.frequency || 'daily';
       document.getElementById('timedJobSellTime').value = job.sellTime || '11:00';
       document.getElementById('timedJobWarmup').value = job.warmupMinutes ?? 5;
       document.getElementById('timedJobShutdownMode').value = job.shutdownMode || 'auto_started_only';
+      const unSel = document.getElementById('timedJobUnattendedMode');
+      if (unSel) unSel.value = job.unattendedMode || 'none';
       document.getElementById('timedJobWindowsTask').checked = job.autoStartWithWindowsTask !== false;
       document.getElementById('timedJobEnabled').checked = job.enabled !== false;
       document.getElementById('timedFormHeading').textContent = `Edit Schedule: ${job.name}`;
@@ -1812,8 +1972,9 @@ function resetTimedSellForm() {
   populateTimedItemDropdown({ forcedValue: '', preserveValue: false, fetchIfMissing: true });
 
   document.getElementById('timedJobPricingMode').value = d?.pricingMode || 'fixed';
+  const resetSpec = getCurrencyInputSpec();
   document.getElementById('timedJobFixedPrice').value =
-    d?.fixedPriceUsd !== undefined && d?.fixedPriceUsd !== null ? Number(d.fixedPriceUsd).toFixed(2) : '';
+    d?.fixedPriceUsd !== undefined && d?.fixedPriceUsd !== null ? Number(d.fixedPriceUsd).toFixed(resetSpec.decimals) : '';
   document.getElementById('timedJobKeepAtLeast').value =
     d?.keepAtLeast !== undefined && d?.keepAtLeast !== null ? String(d.keepAtLeast) : '';
   document.getElementById('timedJobMaxItems').value =
@@ -1823,6 +1984,11 @@ function resetTimedSellForm() {
     d?.warmupMinutes !== undefined && d?.warmupMinutes !== null ? String(d.warmupMinutes) : '';
   document.getElementById('timedJobFrequency').value = d?.frequency || 'daily';
   document.getElementById('timedJobShutdownMode').value = d?.shutdownMode || 'auto_started_only';
+  const unSelReset = document.getElementById('timedJobUnattendedMode');
+  if (unSelReset) {
+    const defUn = d?.unattendedMode || 'none';
+    unSelReset.value = state.runnerTokenSupport?.supported ? defUn : 'none';
+  }
   document.getElementById('timedJobWindowsTask').checked = d ? d.autoStartWithWindowsTask !== false : true;
   document.getElementById('timedJobEnabled').checked = d ? d.enabled !== false : true;
   document.getElementById('timedFormHeading').textContent = 'Create Timed Sell Schedule';
@@ -1842,8 +2008,9 @@ document.getElementById('timedSellForm').addEventListener('submit', async (e) =>
   }
   const pricingMode = document.getElementById('timedJobPricingMode').value;
   const rawFixed = document.getElementById('timedJobFixedPrice').value;
-  if (mode === 'specific_item' && pricingMode === 'fixed' && (rawFixed === '' || Number(rawFixed) < 0.03)) {
-    toast('Enter a Fixed Price of at least 0.03.', 'error');
+  const submitSpec = getCurrencyInputSpec();
+  if (mode === 'specific_item' && pricingMode === 'fixed' && (rawFixed === '' || Number(rawFixed) < submitSpec.min)) {
+    toast(`Enter a Fixed Price of at least ${submitSpec.min}.`, 'error');
     return;
   }
 
@@ -1855,13 +2022,14 @@ document.getElementById('timedSellForm').addEventListener('submit', async (e) =>
     pluginId: document.getElementById('timedJobPlugin').value,
     targetItemName,
     pricingMode,
-    fixedPriceUsd: rawFixed === '' ? 0.03 : Number(rawFixed),
+    fixedPriceUsd: rawFixed === '' ? submitSpec.min : Number(rawFixed),
     keepAtLeast: document.getElementById('timedJobKeepAtLeast').value === '' ? 0 : Number(document.getElementById('timedJobKeepAtLeast').value),
     maxItems: Number(document.getElementById('timedJobMaxItems').value),
     frequency: document.getElementById('timedJobFrequency').value,
     sellTime: document.getElementById('timedJobSellTime').value,
     warmupMinutes: Number(document.getElementById('timedJobWarmup').value),
     shutdownMode: document.getElementById('timedJobShutdownMode').value,
+    unattendedMode: document.getElementById('timedJobUnattendedMode')?.value || 'none',
     autoStartWithWindowsTask: document.getElementById('timedJobWindowsTask').checked,
     enabled: document.getElementById('timedJobEnabled').checked,
   };
@@ -2002,10 +2170,20 @@ document.getElementById('btnDismissUpdate').addEventListener('click', () => {
 document.getElementById('btnQuitApp').addEventListener('click', async () => {
   if (!window.confirm('Stop the Steam Auto-Seller background app?')) return;
   try {
+    isShuttingDown = true;
+    if (eventSource) {
+      try { eventSource.close(); } catch {}
+      eventSource = null;
+    }
+    if (totpIntervalId) {
+      clearInterval(totpIntervalId);
+      totpIntervalId = null;
+    }
     await api('/api/system/shutdown', { method: 'POST' });
     document.body.innerHTML =
       '<div style="display:grid;place-items:center;min-height:100vh;color:#e6edf3;font-family:sans-serif;text-align:center;padding:24px"><div><h2>Steam Auto-Seller Stopped</h2><p style="color:#8b949e">You can close this browser tab. Double-click the Desktop icon anytime to open it again.</p></div></div>';
   } catch (err) {
+    isShuttingDown = false;
     toast(err.message, 'error');
   }
 });
@@ -2392,7 +2570,8 @@ function openDirectSellModal(rowsToSell) {
     const max7d = getItem7dMax(full);
     const lowest = getItemUnitPrice(full);
     const defaultMode = max7d !== null ? 'week_max' : lowest !== null ? 'lowest_match' : 'fixed';
-    const defaultFixed = Number(Math.max(0.03, lowest ?? max7d ?? 0.03).toFixed(2));
+    const spec = getCurrencyInputSpec();
+    const defaultFixed = Number(Math.max(spec.min, lowest ?? max7d ?? spec.min).toFixed(spec.decimals));
     const defaultQty = owned <= 10 ? owned : Math.min(owned, 100);
 
     draft.push({
@@ -2429,7 +2608,8 @@ function closeDirectSellModal() {
 }
 
 function getDraftUnitBuyerPrice(d) {
-  if (d.pricingMode === 'fixed') return Math.max(0.03, Number(d.fixedPriceUsd || 0.03));
+  const spec = getCurrencyInputSpec();
+  if (d.pricingMode === 'fixed') return Math.max(spec.min, Number(d.fixedPriceUsd || spec.min));
   if (d.pricingMode === 'week_max') return d.max7d ?? d.lowest ?? null;
   return d.lowest ?? d.max7d ?? null;
 }
@@ -2555,10 +2735,10 @@ function renderDirectSellModal() {
               type="number"
               class="ds-fixed ${d.pricingMode === 'fixed' ? '' : 'hidden'}"
               data-idx="${idx}"
-              min="0.03"
-              max="10000"
-              step="0.01"
-              value="${Number(d.fixedPriceUsd || 0.03).toFixed(2)}"
+              min="${getCurrencyInputSpec().min}"
+              max="100000"
+              step="${getCurrencyInputSpec().step}"
+              value="${Number(d.fixedPriceUsd || getCurrencyInputSpec().min).toFixed(getCurrencyInputSpec().decimals)}"
             />
           </div>
         </div>
@@ -2621,7 +2801,8 @@ function renderDirectSellModal() {
       const idx = Number(inp.dataset.idx);
       const d = state.directSellDraft[idx];
       if (!d) return;
-      d.fixedPriceUsd = Math.max(0.03, Number(inp.value || 0.03));
+      const spec = getCurrencyInputSpec();
+      d.fixedPriceUsd = Math.max(spec.min, Number(inp.value || spec.min));
       refreshRowSummary(idx);
     });
   });
@@ -2661,8 +2842,9 @@ document.getElementById('directSellBulkMode')?.addEventListener('change', (e) =>
 });
 
 document.getElementById('btnDirectSellApplyAll')?.addEventListener('click', () => {
+  const spec = getCurrencyInputSpec();
   const mode = document.getElementById('directSellBulkMode')?.value || 'fixed';
-  const price = Math.max(0.03, Number(document.getElementById('directSellBulkPrice')?.value || 0.03));
+  const price = Math.max(spec.min, Number(document.getElementById('directSellBulkPrice')?.value || spec.min));
   for (const d of state.directSellDraft) {
     d.pricingMode = mode;
     if (mode === 'fixed') d.fixedPriceUsd = price;
@@ -3136,23 +3318,965 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeChartModal();
     closeDirectSellModal();
+    closeStepUpModal();
+  }
+});
+
+// --- Master-Password Vault Overlay & Security Settings ---
+function clearVaultThrottleTimer() {
+  if (vaultThrottleTimerId) {
+    clearInterval(vaultThrottleTimerId);
+    vaultThrottleTimerId = null;
+  }
+}
+
+function updateVaultThrottleBanner() {
+  const noteEl = document.getElementById('vaultThrottleNote');
+  const submitBtn = document.getElementById('btnVaultUnlockSubmit');
+  if (!noteEl || !submitBtn) return;
+
+  const lockedUntil = Number(state.vault?.lockedUntilMs || 0);
+  const remMs = lockedUntil - Date.now();
+  if (remMs > 0) {
+    const secs = Math.ceil(remMs / 1000);
+    noteEl.textContent = `Too many failed attempts. Try again in ${secs}s...`;
+    noteEl.classList.remove('hidden');
+    submitBtn.disabled = true;
+  } else {
+    noteEl.classList.add('hidden');
+    noteEl.textContent = '';
+    submitBtn.disabled = false;
+    clearVaultThrottleTimer();
+  }
+}
+
+function renderVaultOverlay() {
+  const overlay = document.getElementById('vaultOverlay');
+  if (!overlay) return;
+
+  const vault = state.vault || { state: 'locked', unlocked: false };
+  const needsOverlay = Boolean(state.locked || state.authRequired || !vault.unlocked || vault.state !== 'unlocked');
+
+  overlay.classList.toggle('hidden', !needsOverlay);
+  if (!needsOverlay) {
+    clearVaultThrottleTimer();
+    return;
+  }
+
+  const titleEl = document.getElementById('vaultOverlayTitle');
+  const subEl = document.getElementById('vaultOverlaySubtitle');
+  const migBanner = document.getElementById('vaultMigrationBanner');
+  const corruptBox = document.getElementById('vaultCorruptBox');
+  const corruptMsg = document.getElementById('vaultCorruptMsg');
+  const restoreBtn = document.getElementById('btnVaultRestoreBackup');
+  const setupForm = document.getElementById('vaultSetupForm');
+  const setupBtn = document.getElementById('btnVaultSetupSubmit');
+  const unlockForm = document.getElementById('vaultUnlockForm');
+
+  migBanner?.classList.add('hidden');
+  corruptBox?.classList.add('hidden');
+  setupForm?.classList.add('hidden');
+  unlockForm?.classList.add('hidden');
+  clearVaultThrottleTimer();
+
+  if (vault.state === 'corrupt') {
+    titleEl.textContent = 'Encrypted Vault Damaged';
+    subEl.textContent = 'Your vault file could not be verified. Nothing was overwritten.';
+    corruptBox?.classList.remove('hidden');
+    if (corruptMsg) {
+      corruptMsg.textContent =
+        vault.error || 'Your encrypted vault file (data/vault.json) appears damaged or unreadable.';
+    }
+    if (restoreBtn) {
+      restoreBtn.disabled = !vault.hasBackup;
+      restoreBtn.textContent = vault.hasBackup ? 'Restore From vault.json.bak' : 'No Valid Backup Available';
+    }
+  } else if (vault.state === 'needs_migration') {
+    titleEl.textContent = 'Upgrade to Master-Password Vault';
+    subEl.textContent = 'Set a Master Passphrase to encrypt your existing saved Steam accounts.';
+    migBanner?.classList.remove('hidden');
+    setupForm?.classList.remove('hidden');
+    if (setupBtn) setupBtn.textContent = 'Encrypt & Migrate Accounts';
+    setTimeout(() => document.getElementById('vaultSetupPass')?.focus(), 50);
+  } else if (vault.state === 'needs_setup') {
+    titleEl.textContent = 'Create Master Passphrase';
+    subEl.textContent = 'Protect your Steam accounts, tokens, and built-in SDA authenticator keys.';
+    setupForm?.classList.remove('hidden');
+    if (setupBtn) setupBtn.textContent = 'Create Vault & Continue';
+    setTimeout(() => document.getElementById('vaultSetupPass')?.focus(), 50);
+  } else {
+    titleEl.textContent = state.authRequired ? 'Unlock Dashboard Session' : 'Encrypted Vault Locked';
+    subEl.textContent =
+      'Enter your Master Passphrase to unlock your saved Steam accounts and built-in SDA keys.';
+    unlockForm?.classList.remove('hidden');
+    updateVaultThrottleBanner();
+    if (Number(vault.lockedUntilMs || 0) > Date.now()) {
+      vaultThrottleTimerId = setInterval(updateVaultThrottleBanner, 500);
+    }
+    setTimeout(() => document.getElementById('vaultUnlockPass')?.focus(), 50);
+  }
+}
+
+function clearSensitiveClientState() {
+  state.account = null;
+  state.accounts = { activeAccountId: null, accounts: [] };
+  state.lastScan = null;
+  state.inventory = null;
+  state.confirmations = null;
+  state.sda = null;
+  state.sdaRevocationCode = null;
+  state.sdaConfirmedRevCode = '';
+  state.sdaTotpCache = {};
+  hideSdaRevealBox();
+  closeStepUpModal();
+  const sidebarTotp = document.getElementById('sidebarTotpBox');
+  if (sidebarTotp) sidebarTotp.classList.add('hidden');
+}
+
+document.getElementById('vaultSetupForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const passInp = document.getElementById('vaultSetupPass');
+  const confirmInp = document.getElementById('vaultSetupConfirm');
+  const errEl = document.getElementById('vaultSetupError');
+  const btn = document.getElementById('btnVaultSetupSubmit');
+
+  const pass = passInp.value;
+  const confirm = confirmInp.value;
+  errEl.classList.add('hidden');
+
+  if (pass.length < 8) {
+    errEl.textContent = 'Master Passphrase must be at least 8 characters long.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  if (pass !== confirm) {
+    errEl.textContent = 'Passphrases do not match.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+
+  btn.disabled = true;
+  const origLabel = btn.textContent;
+  btn.textContent = 'Encrypting Vault...';
+  try {
+    await api('/api/vault/setup', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase: pass }),
+    });
+    passInp.value = '';
+    confirmInp.value = '';
+    state.locked = false;
+    state.authRequired = false;
+    await refreshFullState();
+    connectSse();
+    toast('Encrypted vault unlocked!', 'success');
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+    if (err.data?.vault) {
+      state.vault = err.data.vault;
+      renderVaultOverlay();
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origLabel;
+  }
+});
+
+document.getElementById('vaultUnlockForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const passInp = document.getElementById('vaultUnlockPass');
+  const errEl = document.getElementById('vaultUnlockError');
+  const btn = document.getElementById('btnVaultUnlockSubmit');
+
+  const pass = passInp.value;
+  errEl.classList.add('hidden');
+  if (!pass) return;
+
+  btn.disabled = true;
+  btn.textContent = 'Unlocking...';
+  try {
+    await api('/api/vault/unlock', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase: pass }),
+    });
+    passInp.value = '';
+    state.locked = false;
+    state.authRequired = false;
+    await refreshFullState();
+    connectSse();
+    toast('Vault unlocked!', 'success');
+  } catch (err) {
+    passInp.value = '';
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+    if (err.data?.vault) {
+      state.vault = err.data.vault;
+      renderVaultOverlay();
+    }
+    passInp.focus();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Unlock Vault';
+    updateVaultThrottleBanner();
+  }
+});
+
+document.getElementById('btnVaultRestoreBackup')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btnVaultRestoreBackup');
+  if (!window.confirm('Restore data/vault.json from the last known good backup (data/vault.json.bak)?')) return;
+  btn.disabled = true;
+  try {
+    const res = await api('/api/vault/restore-backup', { method: 'POST', body: JSON.stringify({}) });
+    state.vault = res.vault;
+    renderVaultOverlay();
+    toast('Vault restored from backup! Enter your Master Passphrase to unlock.', 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+async function lockVaultNow() {
+  try {
+    const res = await api('/api/vault/lock', { method: 'POST', body: JSON.stringify({}) });
+    state.vault = res.vault || { state: 'locked', unlocked: false };
+    state.locked = true;
+    state.authRequired = false;
+    clearSensitiveClientState();
+    renderVaultOverlay();
+    toast('Vault locked and keys wiped from memory.', 'info');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+document.getElementById('btnLockVault')?.addEventListener('click', lockVaultNow);
+document.getElementById('btnSetupLockVault')?.addEventListener('click', lockVaultNow);
+
+document.getElementById('btnSaveVaultAutoLock')?.addEventListener('click', async () => {
+  const mins = Math.max(0, Math.min(1440, Math.round(Number(document.getElementById('inputVaultAutoLockMins')?.value || 0))));
+  try {
+    await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({ general: { vaultAutoLockMinutes: mins } }),
+    });
+    await refreshFullState();
+    toast(
+      mins === 0 ? 'Auto-lock disabled (manual lock only).' : `Vault auto-lock set to ${mins} minute(s).`,
+      'success'
+    );
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+document.getElementById('changePassphraseForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const oldInp = document.getElementById('vaultOldPass');
+  const newInp = document.getElementById('vaultNewPass');
+  const confirmInp = document.getElementById('vaultNewPassConfirm');
+  const btn = document.getElementById('btnChangePassphrase');
+
+  if (newInp.value.length < 8) {
+    toast('New Master Passphrase must be at least 8 characters long.', 'error');
+    return;
+  }
+  if (newInp.value !== confirmInp.value) {
+    toast('New passphrases do not match.', 'error');
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = 'Re-encrypting...';
+  try {
+    const res = await api('/api/vault/change-passphrase', {
+      method: 'POST',
+      body: JSON.stringify({ oldPassphrase: oldInp.value, newPassphrase: newInp.value }),
+    });
+    state.vault = res.vault || state.vault;
+    oldInp.value = '';
+    newInp.value = '';
+    confirmInp.value = '';
+    toast('Master Passphrase updated and vault re-encrypted!', 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Update Master Passphrase';
+  }
+});
+
+// --- Built-in Authenticator (SDA) Tab & Step-Up Modal ---
+function hideSdaRevealBox() {
+  if (sdaRevealTimerId) {
+    clearInterval(sdaRevealTimerId);
+    sdaRevealTimerId = null;
+  }
+  const box = document.getElementById('sdaRevealBox');
+  const codeEl = document.getElementById('sdaRevealCode');
+  if (codeEl) codeEl.textContent = 'R-----';
+  if (box) box.classList.add('hidden');
+}
+
+function showSdaRevealBox(label, revocationCode) {
+  hideSdaRevealBox();
+  const box = document.getElementById('sdaRevealBox');
+  const labelEl = document.getElementById('sdaRevealLabel');
+  const codeEl = document.getElementById('sdaRevealCode');
+  const timerEl = document.getElementById('sdaRevealTimer');
+  if (!box || !codeEl) return;
+
+  labelEl.textContent = `Revocation Code for ${label} — Write this down safely!`;
+  codeEl.textContent = revocationCode;
+  box.classList.remove('hidden');
+
+  let remaining = 15;
+  if (timerEl) timerEl.textContent = `Auto-hides in ${remaining}s`;
+  sdaRevealTimerId = setInterval(() => {
+    remaining -= 1;
+    if (remaining <= 0) {
+      hideSdaRevealBox();
+    } else if (timerEl) {
+      timerEl.textContent = `Auto-hides in ${remaining}s`;
+    }
+  }, 1000);
+}
+
+document.getElementById('btnSdaHideReveal')?.addEventListener('click', hideSdaRevealBox);
+document.getElementById('btnSdaCopyReveal')?.addEventListener('click', async () => {
+  const code = document.getElementById('sdaRevealCode')?.textContent || '';
+  if (!code || code === 'R-----') return;
+  try {
+    await navigator.clipboard.writeText(code);
+    toast('Revocation code copied to clipboard.', 'info');
+  } catch {
+    toast('Could not copy to clipboard — copy manually.', 'error');
+  }
+});
+
+function downloadTextFile(filename, content, contentType = 'application/json; charset=utf-8') {
+  const blob = new Blob([content], { type: contentType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function closeStepUpModal() {
+  state.stepUpAction = null;
+  document.getElementById('stepUpModal')?.classList.add('hidden');
+  ['stepUpMasterPass', 'stepUpExportPass', 'stepUpDisableRevCode', 'stepUpDisableSteamPass'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const errEl = document.getElementById('stepUpError');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+}
+
+function syncStepUpExportFields() {
+  const fmt = document.getElementById('stepUpExportFormat')?.value || 'encrypted';
+  document.getElementById('stepUpExportPassWrap')?.classList.toggle('hidden', fmt !== 'encrypted');
+  document.getElementById('stepUpPlaintextWarn')?.classList.toggle('hidden', fmt !== 'plaintext');
+}
+
+function openStepUpModal(actionType, account) {
+  state.stepUpAction = { type: actionType, accountId: account.id, accountLabel: account.label || account.username || account.id };
+  const modal = document.getElementById('stepUpModal');
+  const titleEl = document.getElementById('stepUpTitle');
+  const subEl = document.getElementById('stepUpSubtitle');
+  const warnEl = document.getElementById('stepUpWarning');
+  const exportFields = document.getElementById('stepUpExportFields');
+  const disableFields = document.getElementById('stepUpDisableFields');
+  const submitBtn = document.getElementById('btnConfirmStepUp');
+  const errEl = document.getElementById('stepUpError');
+
+  errEl.classList.add('hidden');
+  warnEl.classList.add('hidden');
+  exportFields.classList.add('hidden');
+  disableFields.classList.add('hidden');
+
+  if (actionType === 'reveal') {
+    titleEl.textContent = 'Reveal Revocation Code (Rxxxxx)';
+    subEl.textContent = `Verify your Master Passphrase to briefly reveal the recovery code for ${state.stepUpAction.accountLabel}.`;
+    submitBtn.textContent = 'Reveal Code';
+    submitBtn.className = 'btn primary';
+  } else if (actionType === 'export') {
+    titleEl.textContent = 'Export Authenticator Backup (.maFile)';
+    subEl.textContent = `Export Steam Guard secrets for ${state.stepUpAction.accountLabel}.`;
+    exportFields.classList.remove('hidden');
+    document.getElementById('stepUpExportFormat').value = 'encrypted';
+    syncStepUpExportFields();
+    submitBtn.textContent = 'Download Backup';
+    submitBtn.className = 'btn primary';
+  } else if (actionType === 'disable') {
+    titleEl.textContent = 'Disable Steam Guard Authenticator';
+    subEl.textContent = `Remove built-in Mobile Authenticator from ${state.stepUpAction.accountLabel}.`;
+    disableFields.classList.remove('hidden');
+    submitBtn.textContent = 'Disable 2FA on Steam';
+    submitBtn.className = 'btn danger';
+  }
+
+  modal.classList.remove('hidden');
+  setTimeout(() => document.getElementById('stepUpMasterPass')?.focus(), 50);
+}
+
+document.getElementById('stepUpExportFormat')?.addEventListener('change', syncStepUpExportFields);
+document.getElementById('btnCloseStepUpModal')?.addEventListener('click', closeStepUpModal);
+document.getElementById('btnCancelStepUp')?.addEventListener('click', closeStepUpModal);
+document.getElementById('stepUpModal')?.addEventListener('click', (e) => {
+  if (e.target.id === 'stepUpModal') closeStepUpModal();
+});
+
+document.getElementById('stepUpForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const action = state.stepUpAction;
+  if (!action) return;
+
+  const masterPass = document.getElementById('stepUpMasterPass').value;
+  const errEl = document.getElementById('stepUpError');
+  const submitBtn = document.getElementById('btnConfirmStepUp');
+  errEl.classList.add('hidden');
+
+  if (!masterPass) {
+    errEl.textContent = 'Master Passphrase is required.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+
+  if (action.type === 'export') {
+    const fmt = document.getElementById('stepUpExportFormat').value;
+    const expPass = document.getElementById('stepUpExportPass').value;
+    if (fmt === 'encrypted' && expPass.length < 8) {
+      errEl.textContent = 'Backup encryption passphrase must be at least 8 characters long.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+  }
+  if (action.type === 'disable') {
+    const rev = document.getElementById('stepUpDisableRevCode').value.trim();
+    if (!rev) {
+      errEl.textContent = 'Enter your Rxxxxx revocation code to confirm disabling 2FA.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+  }
+
+  submitBtn.disabled = true;
+  const prevText = submitBtn.textContent;
+  submitBtn.textContent = 'Verifying...';
+  try {
+    const stepRes = await api('/api/vault/step-up', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase: masterPass }),
+    });
+    const stepUpToken = stepRes.stepUpToken;
+
+    if (action.type === 'reveal') {
+      const res = await api(`/api/sda/${encodeURIComponent(action.accountId)}/reveal-revocation`, {
+        method: 'POST',
+        body: JSON.stringify({ stepUpToken }),
+      });
+      const label = action.accountLabel;
+      closeStepUpModal();
+      showSdaRevealBox(label, res.revocationCode);
+    } else if (action.type === 'export') {
+      const format = document.getElementById('stepUpExportFormat').value;
+      const exportPassphrase = document.getElementById('stepUpExportPass').value;
+      const res = await api(`/api/sda/${encodeURIComponent(action.accountId)}/export-mafile`, {
+        method: 'POST',
+        body: JSON.stringify({ format, exportPassphrase, stepUpToken }),
+      });
+      closeStepUpModal();
+      downloadTextFile(res.filename, res.content, res.contentType);
+      toast(`Downloaded ${res.filename}`, 'success');
+    } else if (action.type === 'disable') {
+      const revocationCode = document.getElementById('stepUpDisableRevCode').value.trim();
+      const password = document.getElementById('stepUpDisableSteamPass').value || undefined;
+      submitBtn.textContent = 'Disabling 2FA...';
+      await api(`/api/sda/${encodeURIComponent(action.accountId)}/disable`, {
+        method: 'POST',
+        body: JSON.stringify({ revocationCode, password, stepUpToken }),
+      });
+      closeStepUpModal();
+      await refreshFullState();
+      toast('Steam Guard Mobile Authenticator disabled and archived in vault.', 'info');
+    }
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = prevText;
+  }
+});
+
+async function pollAllSdaTotpCodes() {
+  if (state.locked || isShuttingDown) return;
+  const accounts = (state.accounts?.accounts || []).filter((a) => a.hasSharedSecret);
+  if (accounts.length === 0) return;
+
+  await Promise.all(
+    accounts.map(async (acc) => {
+      try {
+        const res = await api(`/api/steam/auth-code?accountId=${encodeURIComponent(acc.id)}`);
+        state.sdaTotpCache[acc.id] = { code: res.code, secondsRemaining: res.secondsRemaining };
+      } catch {
+        // Ignore transient errors
+      }
+    })
+  );
+
+  for (const acc of accounts) {
+    const cached = state.sdaTotpCache[acc.id];
+    const codeEl = document.getElementById(`sdaTotpCode-${acc.id}`);
+    const timerEl = document.getElementById(`sdaTotpTimer-${acc.id}`);
+    if (cached && codeEl) codeEl.textContent = cached.code;
+    if (cached && timerEl) timerEl.textContent = `${cached.secondsRemaining}s`;
+  }
+}
+
+function renderAuthenticatorTab() {
+  const accounts = state.accounts?.accounts || [];
+  const enrolledAccounts = accounts.filter((a) => a.hasSharedSecret);
+  const pendingIncomplete = accounts.filter((a) => a.hasSharedSecret && !a.fullyEnrolled);
+  const sda = state.sda || { state: 'idle' };
+
+  // 1. Unfinished enrollment recovery banner
+  const resumeBanner = document.getElementById('sdaResumeBanner');
+  const resumeActions = document.getElementById('sdaResumeActions');
+  if (resumeBanner && resumeActions) {
+    const showResume = pendingIncomplete.length > 0 && sda.state === 'idle';
+    resumeBanner.classList.toggle('hidden', !showResume);
+    if (showResume) {
+      resumeActions.innerHTML = pendingIncomplete
+        .map(
+          (acc) =>
+            `<button type="button" class="btn primary btn-sm btn-sda-resume" data-id="${esc(acc.id)}">Resume ${esc(
+              acc.label || acc.username
+            )}</button>`
+        )
+        .join('');
+      resumeActions.querySelectorAll('.btn-sda-resume').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            const res = await api('/api/sda/enroll/resume', {
+              method: 'POST',
+              body: JSON.stringify({ accountId: btn.dataset.id }),
+            });
+            state.sda = res.sda || state.sda;
+            state.sdaRevocationCode = res.revocationCode || null;
+            state.sdaConfirmedRevCode = '';
+            renderAuthenticatorTab();
+            toast('Resumed pending authenticator enrollment.', 'info');
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+      });
+    }
+  }
+
+  // 2. Live Multi-Account TOTP Grid
+  const countBadge = document.getElementById('sdaActiveCountBadge');
+  if (countBadge) countBadge.textContent = `${enrolledAccounts.length} Enrolled`;
+  const totpGrid = document.getElementById('sdaTotpGrid');
+  if (totpGrid) {
+    if (enrolledAccounts.length === 0) {
+      totpGrid.innerHTML =
+        '<div class="empty-cell">No accounts have Steam Guard secrets yet. Enroll an account below or import a <code>.maFile</code> in Setup.</div>';
+    } else {
+      totpGrid.innerHTML = enrolledAccounts
+        .map((acc) => {
+          const cached = state.sdaTotpCache[acc.id];
+          return `
+            <div class="sda-totp-card">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px">
+                <strong>${esc(acc.label || acc.username)}</strong>
+                <span class="tag-badge">${acc.fullyEnrolled ? 'Active 2FA' : 'Pending SMS'}</span>
+              </div>
+              <div class="muted" style="font-size:12px">${esc(acc.username || acc.steamId || '')}</div>
+              <div class="sda-totp-row">
+                <span class="sda-totp-code" id="sdaTotpCode-${esc(acc.id)}">${esc(cached?.code || '-----')}</span>
+                <span class="totp-timer" id="sdaTotpTimer-${esc(acc.id)}">${cached ? `${cached.secondsRemaining}s` : '30s'}</span>
+                <button type="button" class="btn secondary btn-sm btn-copy-totp" data-id="${esc(acc.id)}">Copy</button>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+
+      totpGrid.querySelectorAll('.btn-copy-totp').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const code = document.getElementById(`sdaTotpCode-${btn.dataset.id}`)?.textContent || '';
+          if (!code || code === '-----') return;
+          try {
+            await navigator.clipboard.writeText(code);
+            toast(`Copied Steam Guard code: ${code}`, 'success');
+          } catch {
+            toast('Could not copy to clipboard.', 'error');
+          }
+        });
+      });
+    }
+  }
+
+  // 3. Enroll Account Select Dropdown
+  const enrollSel = document.getElementById('sdaEnrollAccount');
+  if (enrollSel) {
+    const prev = enrollSel.value;
+    const eligible = accounts.filter((a) => !a.fullyEnrolled);
+    enrollSel.innerHTML =
+      '<option value="">-- Select an account --</option>' +
+      eligible
+        .map(
+          (a) =>
+            `<option value="${esc(a.id)}">${esc(a.label || a.username)} (${esc(a.username || 'no username')})</option>`
+        )
+        .join('');
+    if (prev && eligible.some((a) => a.id === prev)) {
+      enrollSel.value = prev;
+    } else if (eligible.length === 1) {
+      enrollSel.value = eligible[0].id;
+    }
+  }
+
+  // 4. Enrollment Wizard Stage
+  const stageBadge = document.getElementById('sdaStageBadge');
+  const startBox = document.getElementById('sdaWizardStart');
+  const activeBox = document.getElementById('sdaWizardActive');
+  const stageLabels = {
+    idle: 'Idle',
+    authenticating: 'Signing In...',
+    awaiting_login_guard: 'Step 1: Login Guard Code',
+    enabling_2fa: 'Contacting Steam...',
+    awaiting_revocation_confirm: 'Step 2: Save Revocation Code',
+    awaiting_sms_code: 'Step 3: Enter SMS Code',
+    finalizing: 'Finalizing 2FA...',
+    uncertain: 'Verify / Retry Finalize',
+    completed: 'Completed',
+    error: 'Error',
+  };
+  if (stageBadge) stageBadge.textContent = stageLabels[sda.state] || sda.state;
+
+  const isIdle = !sda.state || sda.state === 'idle' || sda.state === 'completed' || sda.state === 'error';
+  startBox?.classList.toggle('hidden', !isIdle);
+  activeBox?.classList.toggle('hidden', isIdle);
+
+  if (!isIdle && activeBox) {
+    const errHtml = sda.lastError ? `<div class="vault-error">${esc(sda.lastError)}</div>` : '';
+    if (sda.state === 'awaiting_login_guard') {
+      activeBox.innerHTML = `
+        <div class="alert-box">
+          <strong>Steam Login Verification Required</strong><br />
+          ${
+            sda.awaitingDeviceConfirm
+              ? `Approve the sign-in notification or enter the Guard code from <strong>${esc(sda.guardDomain || 'Steam')}</strong> for <strong>${esc(sda.accountLabel)}</strong>.`
+              : `Enter the Steam Guard code sent to <strong>${esc(sda.guardDomain || 'your email')}</strong> for <strong>${esc(sda.accountLabel)}</strong>.`
+          }
+        </div>
+        ${errHtml}
+        <label class="field">
+          <span>Steam Guard Login Code</span>
+          <input type="text" id="sdaLoginGuardInput" maxlength="10" autocomplete="off" placeholder="e.g. X7K9P" style="font-family:monospace" />
+        </label>
+        <div class="btn-row">
+          <button type="button" class="btn primary" id="btnSdaSubmitLoginGuard">Submit Guard Code</button>
+          <button type="button" class="btn secondary" id="btnSdaCancelEnroll">Cancel</button>
+        </div>
+      `;
+    } else if (sda.state === 'awaiting_revocation_confirm') {
+      const revDisplay = state.sdaRevocationCode || '(Use Reveal Code on the right if reloaded)';
+      activeBox.innerHTML = `
+        <div class="alert-box danger">
+          <strong>WRITE DOWN YOUR REVOCATION CODE NOW!</strong><br />
+          Steam generated your emergency recovery code and saved an encrypted backup${
+            sda.recoveryFileName ? ` (<code>data/${esc(sda.recoveryFileName)}</code>)` : ''
+          }. You MUST re-type this code below before Steam will activate 2FA.
+        </div>
+        <div class="sda-reveal-box">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap">
+            <div class="sda-revocation-code">${esc(revDisplay)}</div>
+            ${
+              state.sdaRevocationCode
+                ? '<button type="button" class="btn secondary btn-sm" id="btnSdaCopyWizardRev">Copy</button>'
+                : ''
+            }
+          </div>
+        </div>
+        ${errHtml}
+        <label class="field">
+          <span>Re-type your Revocation Code (Rxxxxx) to prove you saved it</span>
+          <input type="text" id="sdaConfirmRevInput" maxlength="16" autocomplete="off" placeholder="e.g. R12345" style="font-family:monospace" />
+        </label>
+        <div class="btn-row">
+          <button type="button" class="btn primary" id="btnSdaConfirmRev">Confirm Saved &amp; Continue to SMS</button>
+          <button type="button" class="btn secondary" id="btnSdaCancelEnroll">Cancel Session</button>
+        </div>
+      `;
+    } else if (sda.state === 'awaiting_sms_code' || sda.state === 'uncertain') {
+      activeBox.innerHTML = `
+        <div class="alert-box">
+          <strong>Enter Steam SMS / Email Activation Code</strong><br />
+          Check your phone SMS (or email) from Steam for <strong>${esc(sda.accountLabel)}</strong> and enter the activation code below to finish linking this built-in authenticator.
+        </div>
+        ${errHtml}
+        <label class="field">
+          <span>SMS / Email Activation Code</span>
+          <input type="text" id="sdaSmsCodeInput" maxlength="20" autocomplete="off" placeholder="e.g. 12345" style="font-family:monospace" />
+        </label>
+        ${
+          !state.sdaConfirmedRevCode
+            ? `<label class="field">
+                <span>Confirm Revocation Code (Rxxxxx)</span>
+                <input type="text" id="sdaFinalRevInput" maxlength="16" autocomplete="off" placeholder="e.g. R12345" style="font-family:monospace" />
+              </label>`
+            : ''
+        }
+        ${
+          sda.needsReauth
+            ? `<label class="field">
+                <span>Steam Password (if not saved in vault — needed after restart)</span>
+                <input type="password" id="sdaFinalPasswordInput" autocomplete="off" placeholder="Leave blank to use saved password" />
+              </label>`
+            : ''
+        }
+        <div class="btn-row">
+          <button type="button" class="btn success" id="btnSdaFinalize">Finalize Built-in Authenticator</button>
+          <button type="button" class="btn secondary" id="btnSdaCancelEnroll">Pause / Cancel</button>
+        </div>
+      `;
+    } else {
+      activeBox.innerHTML = `
+        <div class="alert-box">
+          <strong>${esc(stageLabels[sda.state] || 'Working...')}</strong><br />
+          Communicating with Steam for <strong>${esc(sda.accountLabel || 'account')}</strong>...
+        </div>
+        ${errHtml}
+        <div class="btn-row">
+          <button type="button" class="btn secondary" id="btnSdaCancelEnroll">Cancel</button>
+        </div>
+      `;
+    }
+
+    // Bind dynamic wizard buttons
+    document.getElementById('btnSdaCopyWizardRev')?.addEventListener('click', async () => {
+      if (!state.sdaRevocationCode) return;
+      try {
+        await navigator.clipboard.writeText(state.sdaRevocationCode);
+        toast('Revocation code copied.', 'info');
+      } catch {}
+    });
+
+    document.getElementById('btnSdaSubmitLoginGuard')?.addEventListener('click', async () => {
+      const code = document.getElementById('sdaLoginGuardInput')?.value.trim();
+      if (!code) return toast('Enter the Steam Guard login code.', 'error');
+      const btn = document.getElementById('btnSdaSubmitLoginGuard');
+      btn.disabled = true;
+      btn.textContent = 'Verifying...';
+      try {
+        const res = await api('/api/sda/enroll/guard-code', {
+          method: 'POST',
+          body: JSON.stringify({ code }),
+        });
+        state.sda = res.sda || state.sda;
+        if (res.revocationCode) state.sdaRevocationCode = res.revocationCode;
+        renderAuthenticatorTab();
+        toast('Steam login verified! Save your revocation code now.', 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+        if (err.data?.sda) state.sda = err.data.sda;
+        renderAuthenticatorTab();
+      }
+    });
+
+    document.getElementById('btnSdaConfirmRev')?.addEventListener('click', async () => {
+      const typed = document.getElementById('sdaConfirmRevInput')?.value.trim();
+      if (!typed) return toast('Re-type your Rxxxxx revocation code first.', 'error');
+      try {
+        const res = await api('/api/sda/enroll/confirm-revocation', {
+          method: 'POST',
+          body: JSON.stringify({ revocationCode: typed }),
+        });
+        state.sdaConfirmedRevCode = typed.toUpperCase();
+        state.sda = res.sda || state.sda;
+        renderAuthenticatorTab();
+        toast('Revocation code verified! Now enter your SMS activation code.', 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+
+    document.getElementById('btnSdaFinalize')?.addEventListener('click', async () => {
+      const activationCode = document.getElementById('sdaSmsCodeInput')?.value.trim();
+      const confirmedRevocationCode =
+        state.sdaConfirmedRevCode || document.getElementById('sdaFinalRevInput')?.value.trim() || '';
+      const password = document.getElementById('sdaFinalPasswordInput')?.value || undefined;
+      if (!activationCode) return toast('Enter the SMS/Email activation code.', 'error');
+      if (!confirmedRevocationCode) return toast('Enter your Rxxxxx revocation code to confirm.', 'error');
+
+      const btn = document.getElementById('btnSdaFinalize');
+      btn.disabled = true;
+      btn.textContent = 'Finalizing...';
+      try {
+        const res = await api('/api/sda/enroll/finalize', {
+          method: 'POST',
+          body: JSON.stringify({ activationCode, confirmedRevocationCode, password }),
+        });
+        state.sda = res.sda || { state: 'idle' };
+        state.sdaRevocationCode = null;
+        state.sdaConfirmedRevCode = '';
+        await refreshFullState();
+        toast('Built-in Steam Guard Authenticator is now ACTIVE!', 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+        if (err.data?.sda) state.sda = err.data.sda;
+        renderAuthenticatorTab();
+      }
+    });
+
+    document.getElementById('btnSdaCancelEnroll')?.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/sda/enroll/cancel', { method: 'POST', body: JSON.stringify({}) });
+        state.sda = res.sda || { state: 'idle' };
+        state.sdaRevocationCode = null;
+        state.sdaConfirmedRevCode = '';
+        renderAuthenticatorTab();
+        toast('Enrollment wizard session closed (any committed pending secrets remain safely saved in vault).', 'info');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  }
+
+  // 5. Manage Enrolled Authenticators List
+  const manageList = document.getElementById('sdaManageList');
+  if (manageList) {
+    const manageable = accounts.filter((a) => a.hasSharedSecret || a.hasRevocationCode);
+    if (manageable.length === 0) {
+      manageList.innerHTML = '<div class="empty-cell">No enrolled authenticators to manage yet.</div>';
+    } else {
+      manageList.innerHTML = manageable
+        .map(
+          (acc) => `
+          <div class="conf-item" style="align-items:flex-start">
+            <div>
+              <div style="font-weight:700">${esc(acc.label || acc.username)}</div>
+              <div class="muted" style="font-size:12px">${esc(acc.username || '')}${
+            acc.steamId ? ` · SteamID ${esc(acc.steamId)}` : ''
+          }</div>
+              <div class="badges-row" style="margin-top:6px">
+                ${acc.sdaManaged ? '<span class="tag-badge" style="color:var(--accent)">Built-in SDA</span>' : '<span class="tag-badge">Imported .maFile</span>'}
+                ${acc.fullyEnrolled ? '<span class="plan-badge auto">Enrolled</span>' : '<span class="plan-badge hold">Pending Finalization</span>'}
+                ${acc.hasIdentitySecret ? '<span class="tag-badge">Auto-Confirm Ready</span>' : ''}
+                ${acc.archivedAuthenticatorCount > 0 ? `<span class="tag-badge">Archived: ${acc.archivedAuthenticatorCount}</span>` : ''}
+              </div>
+            </div>
+            <div class="btn-row">
+              ${
+                acc.hasRevocationCode
+                  ? `<button type="button" class="btn secondary btn-sm btn-sda-reveal" data-id="${esc(acc.id)}">Reveal R-Code</button>`
+                  : ''
+              }
+              ${
+                acc.hasSharedSecret
+                  ? `<button type="button" class="btn secondary btn-sm btn-sda-export" data-id="${esc(acc.id)}">Export Backup</button>`
+                  : ''
+              }
+              <button type="button" class="btn danger btn-sm btn-sda-disable" data-id="${esc(acc.id)}">Disable 2FA</button>
+            </div>
+          </div>
+        `
+        )
+        .join('');
+
+      manageList.querySelectorAll('.btn-sda-reveal').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const acc = accounts.find((a) => a.id === btn.dataset.id);
+          if (acc) openStepUpModal('reveal', acc);
+        });
+      });
+      manageList.querySelectorAll('.btn-sda-export').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const acc = accounts.find((a) => a.id === btn.dataset.id);
+          if (acc) openStepUpModal('export', acc);
+        });
+      });
+      manageList.querySelectorAll('.btn-sda-disable').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const acc = accounts.find((a) => a.id === btn.dataset.id);
+          if (acc) openStepUpModal('disable', acc);
+        });
+      });
+    }
+  }
+}
+
+document.getElementById('btnSdaStart')?.addEventListener('click', async () => {
+  const accountId = document.getElementById('sdaEnrollAccount')?.value;
+  const password = document.getElementById('sdaEnrollPassword')?.value || undefined;
+  const acknowledgedHolds = Boolean(document.getElementById('sdaAckHolds')?.checked);
+  const btn = document.getElementById('btnSdaStart');
+
+  if (!accountId) return toast('Select a saved Steam account first.', 'error');
+  if (!acknowledgedHolds) {
+    return toast('Please check the Steam 7–15 day hold acknowledgment box first.', 'error');
+  }
+
+  btn.disabled = true;
+  btn.textContent = 'Starting...';
+  try {
+    const res = await api('/api/sda/enroll/start', {
+      method: 'POST',
+      body: JSON.stringify({ accountId, password, acknowledgedHolds }),
+    });
+    document.getElementById('sdaEnrollPassword').value = '';
+    state.sda = res.sda || state.sda;
+    state.sdaRevocationCode = res.revocationCode || null;
+    state.sdaConfirmedRevCode = '';
+    renderAuthenticatorTab();
+    toast(
+      res.state === 'awaiting_login_guard'
+        ? 'Check your email / Steam Guard for the login verification code.'
+        : 'Authenticator initialized! Save your Rxxxxx revocation code.',
+      'info'
+    );
+  } catch (err) {
+    toast(err.message, 'error');
+    if (err.data?.sda) state.sda = err.data.sda;
+    renderAuthenticatorTab();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Start Enrollment';
   }
 });
 
 // --- Live 2FA Guard Code Widget ---
 async function pollTotpCode() {
+  if (state.locked || isShuttingDown) return;
   const box = document.getElementById('sidebarTotpBox');
   if (!state.account?.hasSharedSecret) {
-    box.classList.add('hidden');
-    return;
+    box?.classList.add('hidden');
+  } else {
+    try {
+      const res = await api('/api/steam/auth-code');
+      box?.classList.remove('hidden');
+      document.getElementById('sidebarTotpCode').textContent = res.code;
+      document.getElementById('sidebarTotpTimer').textContent = `${res.secondsRemaining}s`;
+    } catch {
+      box?.classList.add('hidden');
+    }
   }
-  try {
-    const res = await api('/api/steam/auth-code');
-    box.classList.remove('hidden');
-    document.getElementById('sidebarTotpCode').textContent = res.code;
-    document.getElementById('sidebarTotpTimer').textContent = `${res.secondsRemaining}s`;
-  } catch {
-    box.classList.add('hidden');
+  if (activeTab === 'authenticator') {
+    pollAllSdaTotpCodes();
   }
 }
 
@@ -3160,26 +4284,41 @@ async function pollTotpCode() {
 async function refreshFullState() {
   const data = await api('/api/state');
   state.csrfToken = data.csrfToken || state.csrfToken;
+  state.vault = data.vault || state.vault;
+  state.locked = Boolean(data.locked);
+  state.authRequired = Boolean(data.authRequired);
+  state.runnerTokenSupport = data.runnerTokenSupport || state.runnerTokenSupport;
+
+  if (state.locked) {
+    clearSensitiveClientState();
+    renderVaultOverlay();
+    return;
+  }
+
   state.config = data.config;
   state.currencies = Array.isArray(data.currencies) ? data.currencies : state.currencies;
   state.account = data.account;
-  state.accounts = data.accounts || { activeAccountId: data.account?.id || null, accounts: data.account?.id ? [data.account] : [] };
+  state.accounts =
+    data.accounts || { activeAccountId: data.account?.id || null, accounts: data.account?.id ? [data.account] : [] };
   state.steam = data.steam;
   state.seller = data.seller;
   state.confirmations = data.confirmations;
-  state.plugins = data.plugins;
+  state.plugins = data.plugins || [];
   state.lastScan = data.lastScan;
   state.inventory = data.lastFullInventory;
   state.history = data.history;
   state.timedSells = data.timedSells || state.timedSells;
   state.update = data.update;
+  state.sda = data.sda || { state: 'idle' };
 
+  renderVaultOverlay();
   renderTopAndSidebar();
   renderScanResults();
   renderInventoryExplorer();
   renderPlugins();
   renderTimedSells();
   renderConfirmations();
+  renderAuthenticatorTab();
   renderHistory();
   renderAccountForm();
   renderUpdateStatus();
@@ -3192,7 +4331,29 @@ async function refreshFullState() {
 }
 
 function connectSse() {
+  if (eventSource) {
+    try {
+      eventSource.close();
+    } catch {}
+    eventSource = null;
+  }
   const es = new EventSource('/api/events');
+  eventSource = es;
+
+  es.addEventListener('vaultStatus', (e) => {
+    const incoming = JSON.parse(e.data);
+    state.vault = incoming;
+    if (!incoming.unlocked || incoming.state !== 'unlocked') {
+      state.locked = true;
+      state.authRequired = false;
+      clearSensitiveClientState();
+      renderVaultOverlay();
+    }
+  });
+  es.addEventListener('sdaStatus', (e) => {
+    state.sda = JSON.parse(e.data);
+    renderAuthenticatorTab();
+  });
   es.addEventListener('log', (e) => appendLogEntry(JSON.parse(e.data)));
   es.addEventListener('steamStatus', (e) => {
     const prev = state.steam?.status;
@@ -3272,6 +4433,7 @@ function connectSse() {
       (state.accounts.accounts || []).find((a) => a.id === state.accounts.activeAccountId) || null;
     renderTopAndSidebar();
     renderAccountForm();
+    renderAuthenticatorTab();
     renderTimedSells();
   });
   es.addEventListener('timedSells', (e) => {
@@ -3291,5 +4453,7 @@ function connectSse() {
 
 refreshFullState().then(() => {
   connectSse();
-  setInterval(pollTotpCode, 1000);
+  if (!totpIntervalId) {
+    totpIntervalId = setInterval(pollTotpCode, 1000);
+  }
 });

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCurrencyInfo } from '../utils/currencies.js';
@@ -8,10 +10,41 @@ import { logger } from './logger.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.resolve(__dirname, '../../data');
 
-const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
-const SECRETS_PATH = path.join(DATA_DIR, 'secrets.json');
-const KEY_PATH = path.join(DATA_DIR, '.key');
-const HISTORY_PATH = path.join(DATA_DIR, 'history.json');
+const VAULT_AAD = 'sas-vault-v3';
+const VAULT_SLOT_AAD = 'sas-vault-v3-slot-passphrase';
+const DEFAULT_SCRYPT_PARAMS = Object.freeze({
+  alg: 'scrypt',
+  N: 131072,
+  r: 8,
+  p: 1,
+  maxmem: 268435456,
+});
+const BRUTE_FORCE_BACKOFF_MS = [0, 0, 0, 2000, 5000, 15000, 30000];
+const STEP_UP_TTL_MS = 60_000;
+const MIN_PASSPHRASE_LENGTH = 8;
+const MAX_PASSPHRASE_LENGTH = 512;
+
+const ALLOWED_TOP_LEVEL_CONFIG_KEYS = new Set([
+  'general',
+  'confirmation',
+  'pricing',
+  'plugins',
+  'disabledPlugins',
+  'timedSells',
+  'timedSellDefaults',
+]);
+
+const ALLOWED_STRATEGIES = new Set([
+  'week_max',
+  'week_median',
+  'week_avg',
+  'lowest_match',
+  'undercut_lowest',
+]);
+
+const ALLOWED_UNATTENDED_MODES = new Set(['none', 'list_only', 'list_and_confirm']);
+
+const hardenedDirs = new Set();
 
 export const DEFAULT_CONFIG = {
   general: {
@@ -30,12 +63,14 @@ export const DEFAULT_CONFIG = {
     listingDelayMs: 2500,
     priceLookupDelayMs: 3200,
     priceCacheTtlMinutes: 30,
+    vaultAutoLockMinutes: 15,
   },
   confirmation: {
     autoConfirmEnabled: true,
     autoConfirmMaxUsd: 1.0,
     confirmPollIntervalSeconds: 20,
     allowAutoConfirmTrades: false,
+    onlyAutoConfirmOwnListings: true,
   },
   pricing: {
     defaultStrategy: 'week_max',
@@ -60,30 +95,134 @@ const EMPTY_ACCOUNT_FIELDS = {
   deviceId: '',
   steamId: '',
   refreshToken: '',
+  revocationCode: '',
+  serialNumber: '',
+  tokenGid: '',
+  secret1: '',
+  uri: '',
+  serverTime: '',
+  fullyEnrolled: false,
+  sdaManaged: false,
+  enrolledAt: null,
+  enrollmentState: null,
+  archivedAuthenticators: [],
 };
 
-function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+const ACCOUNT_STRING_FIELDS = [
+  'label',
+  'username',
+  'password',
+  'sharedSecret',
+  'identitySecret',
+  'deviceId',
+  'steamId',
+  'refreshToken',
+  'revocationCode',
+  'serialNumber',
+  'tokenGid',
+  'secret1',
+  'uri',
+  'serverTime',
+];
+
+function isPlainObject(val) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function stripControlChars(str) {
+  return String(str ?? '').replace(/[\r\n\x00-\x1f\x7f]/g, '');
+}
+
+function sleepSyncMs(ms) {
+  const buf = new SharedArrayBuffer(4);
+  const view = new Int32Array(buf);
+  Atomics.wait(view, 0, 0, ms);
+}
+
+function isPowerOfTwo(n) {
+  return Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
+}
+
+function hardenDataDirPermissions(dataDir, forceWindowsAcl = false) {
+  if (!fs.existsSync(dataDir)) return;
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(dataDir, 0o700);
+    } catch {
+      // Ignore on filesystems without POSIX permissions
+    }
+    hardenedDirs.add(dataDir);
+    return;
+  }
+
+  if (!forceWindowsAcl && hardenedDirs.has(dataDir)) return;
+  hardenedDirs.add(dataDir);
+  try {
+    const user = process.env.USERNAME || os.userInfo().username;
+    if (!user) return;
+    const child = execFile(
+      'icacls',
+      [dataDir, '/inheritance:r', '/grant:r', `${user}:(OI)(CI)F`],
+      { windowsHide: true, timeout: 10000 },
+      () => {}
+    );
+    child.unref?.();
+  } catch {
+    // Non-fatal fallback
+  }
+}
+
+function ensureDataDir(dataDir = DATA_DIR, { applyAcl = false } = {}) {
+  const created = !fs.existsSync(dataDir);
+  if (created) {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  }
+  if (created || applyAcl || process.platform !== 'win32') {
+    hardenDataDirPermissions(dataDir, created || applyAcl);
+  }
+}
+
+function shredAndUnlinkFile(filePath) {
+  if (!fs.existsSync(filePath)) return;
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.isFile() && stat.size > 0) {
+      const zeros = Buffer.alloc(stat.size, 0);
+      const fd = fs.openSync(filePath, 'r+');
+      try {
+        fs.writeSync(fd, zeros, 0, zeros.length, 0);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch {
+    // Best-effort zero overwrite before unlink
+  }
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    // Ignore if already removed
   }
 }
 
 function deepMerge(target, source) {
-  const output = { ...target };
-  if (!source || typeof source !== 'object') return output;
+  const output = isPlainObject(target) ? { ...target } : {};
+  if (!isPlainObject(source)) return output;
   for (const key of Object.keys(source)) {
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-    if (
-      source[key] &&
-      typeof source[key] === 'object' &&
-      !Array.isArray(source[key]) &&
-      target[key] &&
-      typeof target[key] === 'object' &&
-      !Array.isArray(target[key])
-    ) {
-      output[key] = deepMerge(target[key], source[key]);
+    const srcVal = source[key];
+    const tgtVal = output[key];
+    if (isPlainObject(srcVal) && isPlainObject(tgtVal)) {
+      output[key] = deepMerge(tgtVal, srcVal);
+    } else if (isPlainObject(srcVal)) {
+      output[key] = deepMerge({}, srcVal);
+    } else if (Array.isArray(srcVal)) {
+      output[key] = structuredClone(srcVal);
     } else {
-      output[key] = source[key];
+      output[key] = srcVal;
     }
   }
   return output;
@@ -95,125 +234,457 @@ function clampNum(val, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
-function getOrCreateEncryptionKey() {
-  ensureDataDir();
-  if (fs.existsSync(KEY_PATH)) {
-    const raw = fs.readFileSync(KEY_PATH, 'utf8').trim();
-    const buf = Buffer.from(raw, 'hex');
-    if (buf.length === 32) return buf;
+function validateBase64Secret(value, fieldName) {
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid .maFile: ${fieldName} must be a non-empty base64 string.`);
   }
-  const key = crypto.randomBytes(32);
-  fs.writeFileSync(KEY_PATH, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
-  return key;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 256 || !/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) || trimmed.length % 4 !== 0) {
+    throw new Error(`Invalid .maFile: ${fieldName} is not valid base64.`);
+  }
+  const decoded = Buffer.from(trimmed, 'base64');
+  if (decoded.length < 10) {
+    throw new Error(`Invalid .maFile: ${fieldName} decoded length is too short.`);
+  }
+  return trimmed;
 }
 
-export function encryptSecretsPayload(obj, keyBuf) {
+function makeLockedError(message, code = 'VAULT_LOCKED', statusCode = 423) {
+  const err = new Error(message);
+  err.code = code;
+  err.statusCode = statusCode;
+  return err;
+}
+
+function deriveScryptKek(passphrase, saltBuf, kdfParams) {
+  const N = Number(kdfParams.N);
+  const r = Number(kdfParams.r);
+  const p = Number(kdfParams.p);
+  const maxmem = Number(kdfParams.maxmem || 268435456);
+  if (!isPowerOfTwo(N) || N < 16384 || N > 1048576) {
+    throw new Error('Unsupported vault scrypt N parameter.');
+  }
+  if (!Number.isInteger(r) || r < 1 || r > 32) {
+    throw new Error('Unsupported vault scrypt r parameter.');
+  }
+  if (!Number.isInteger(p) || p < 1 || p > 16) {
+    throw new Error('Unsupported vault scrypt p parameter.');
+  }
+  if (!Number.isInteger(maxmem) || maxmem < 32 * 1024 * 1024 || maxmem > 536870912) {
+    throw new Error('Unsupported vault scrypt maxmem parameter.');
+  }
+  return crypto.scryptSync(Buffer.from(passphrase, 'utf8'), saltBuf, 32, { N, r, p, maxmem });
+}
+
+function wrapDekWithKek(dekBuf, kekBuf) {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', keyBuf, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', kekBuf, iv, { authTagLength: 16 });
+  cipher.setAAD(Buffer.from(VAULT_SLOT_AAD, 'utf8'));
+  const wrappedDek = Buffer.concat([cipher.update(dekBuf), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    type: 'passphrase',
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    wrappedDek: wrappedDek.toString('base64'),
+  };
+}
+
+function unwrapDekWithKek(slot, kekBuf) {
+  if (!isPlainObject(slot) || slot.type !== 'passphrase') {
+    throw new Error('Invalid vault key slot.');
+  }
+  if (typeof slot.iv !== 'string' || typeof slot.tag !== 'string' || typeof slot.wrappedDek !== 'string') {
+    throw new Error('Malformed vault key slot fields.');
+  }
+  const iv = Buffer.from(slot.iv, 'base64');
+  const tag = Buffer.from(slot.tag, 'base64');
+  const wrappedDek = Buffer.from(slot.wrappedDek, 'base64');
+  if (iv.length !== 12 || tag.length !== 16 || wrappedDek.length !== 32) {
+    throw new Error('Invalid vault key slot lengths.');
+  }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', kekBuf, iv, { authTagLength: 16 });
+  decipher.setAAD(Buffer.from(VAULT_SLOT_AAD, 'utf8'));
+  decipher.setAuthTag(tag);
+  const dek = Buffer.concat([decipher.update(wrappedDek), decipher.final()]);
+  if (dek.length !== 32) {
+    dek.fill(0);
+    throw new Error('Unwrapped DEK has invalid length.');
+  }
+  return dek;
+}
+
+function validateVaultV3Envelope(raw) {
+  if (!isPlainObject(raw)) return { valid: false, reason: 'Vault file is not a JSON object.' };
+  if (raw.version !== 3) return { valid: false, reason: `Unsupported vault version: ${String(raw.version)}` };
+
+  if (!isPlainObject(raw.kdf) || raw.kdf.alg !== 'scrypt' || typeof raw.kdf.salt !== 'string') {
+    return { valid: false, reason: 'Vault KDF metadata is missing or unsupported.' };
+  }
+  const salt = Buffer.from(raw.kdf.salt, 'base64');
+  if (salt.length !== 32) {
+    return { valid: false, reason: 'Vault KDF salt must be 32 bytes.' };
+  }
+  if (!isPowerOfTwo(Number(raw.kdf.N)) || Number(raw.kdf.N) < 16384 || Number(raw.kdf.N) > 1048576) {
+    return { valid: false, reason: 'Vault KDF N parameter is out of range.' };
+  }
+
+  if (!Array.isArray(raw.keySlots) || raw.keySlots.length === 0) {
+    return { valid: false, reason: 'Vault has no key slots.' };
+  }
+  const passSlot = raw.keySlots.find((s) => isPlainObject(s) && s.type === 'passphrase');
+  if (!passSlot) {
+    return { valid: false, reason: 'Vault is missing a passphrase key slot.' };
+  }
+  if (
+    typeof passSlot.iv !== 'string' ||
+    typeof passSlot.tag !== 'string' ||
+    typeof passSlot.wrappedDek !== 'string' ||
+    Buffer.from(passSlot.iv, 'base64').length !== 12 ||
+    Buffer.from(passSlot.tag, 'base64').length !== 16 ||
+    Buffer.from(passSlot.wrappedDek, 'base64').length !== 32
+  ) {
+    return { valid: false, reason: 'Vault passphrase key slot is corrupt.' };
+  }
+
+  if (!isPlainObject(raw.cipher) || raw.cipher.alg !== 'aes-256-gcm') {
+    return { valid: false, reason: 'Vault cipher block is missing or unsupported.' };
+  }
+  if (
+    typeof raw.cipher.iv !== 'string' ||
+    typeof raw.cipher.tag !== 'string' ||
+    typeof raw.cipher.data !== 'string' ||
+    raw.cipher.aad !== VAULT_AAD ||
+    Buffer.from(raw.cipher.iv, 'base64').length !== 12 ||
+    Buffer.from(raw.cipher.tag, 'base64').length !== 16
+  ) {
+    return { valid: false, reason: 'Vault cipher parameters are corrupt.' };
+  }
+
+  return { valid: true, reason: null };
+}
+
+export function encryptSecretsPayload(obj, keyBuf, aad = null) {
+  if (!Buffer.isBuffer(keyBuf) || keyBuf.length !== 32) {
+    throw new Error('Encryption key must be a 32-byte Buffer.');
+  }
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', keyBuf, iv, { authTagLength: 16 });
+  if (aad !== null && aad !== undefined && aad !== '') {
+    cipher.setAAD(Buffer.isBuffer(aad) ? aad : Buffer.from(String(aad), 'utf8'));
+  }
   const plaintext = Buffer.from(JSON.stringify(obj), 'utf8');
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return {
+  plaintext.fill(0);
+  const out = {
     encrypted: true,
     alg: 'aes-256-gcm',
     iv: iv.toString('base64'),
     tag: tag.toString('base64'),
     data: encrypted.toString('base64'),
   };
+  if (aad !== null && aad !== undefined && aad !== '') {
+    out.aad = Buffer.isBuffer(aad) ? aad.toString('utf8') : String(aad);
+  }
+  return out;
 }
 
-export function decryptSecretsPayload(envelope, keyBuf) {
+export function decryptSecretsPayload(envelope, keyBuf, expectedAad = null) {
+  if (!isPlainObject(envelope)) {
+    throw new Error('Encrypted payload must be an object.');
+  }
+  if (envelope.alg && envelope.alg !== 'aes-256-gcm') {
+    throw new Error(`Unsupported encryption algorithm: ${String(envelope.alg)}`);
+  }
+  if (!Buffer.isBuffer(keyBuf) || keyBuf.length !== 32) {
+    throw new Error('Decryption key must be a 32-byte Buffer.');
+  }
+  if (typeof envelope.iv !== 'string' || typeof envelope.tag !== 'string' || typeof envelope.data !== 'string') {
+    throw new Error('Malformed encrypted payload fields.');
+  }
+
   const iv = Buffer.from(envelope.iv, 'base64');
   const tag = Buffer.from(envelope.tag, 'base64');
   const ciphertext = Buffer.from(envelope.data, 'base64');
-  const decipher = crypto.createDecipheriv('aes-256-gcm', keyBuf, iv);
+
+  if (iv.length !== 12) {
+    throw new Error('Invalid AES-GCM IV length (expected 12 bytes).');
+  }
+  if (tag.length !== 16) {
+    throw new Error('Invalid AES-GCM auth tag length (expected 16 bytes).');
+  }
+
+  const decipher = crypto.createDecipheriv('aes-256-gcm', keyBuf, iv, { authTagLength: 16 });
+
+  const envelopeAad = typeof envelope.aad === 'string' && envelope.aad.length > 0 ? envelope.aad : null;
+  const reqAad =
+    expectedAad !== null && expectedAad !== undefined && expectedAad !== ''
+      ? Buffer.isBuffer(expectedAad)
+        ? expectedAad.toString('utf8')
+        : String(expectedAad)
+      : null;
+
+  if (reqAad && envelopeAad && reqAad !== envelopeAad) {
+    throw new Error('AES-GCM AAD mismatch.');
+  }
+  const effectiveAad = reqAad || envelopeAad;
+  if (effectiveAad) {
+    decipher.setAAD(Buffer.from(effectiveAad, 'utf8'));
+  }
+
   decipher.setAuthTag(tag);
   const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  return JSON.parse(decrypted.toString('utf8'));
+  try {
+    return JSON.parse(decrypted.toString('utf8'));
+  } finally {
+    decrypted.fill(0);
+  }
 }
 
 export function normalizeTimedSellJob(raw = {}) {
+  const safeRaw = isPlainObject(raw) ? raw : {};
+
   const id =
-    typeof raw.id === 'string' && /^[a-z0-9_-]{3,40}$/i.test(raw.id)
-      ? raw.id
-      : `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    typeof safeRaw.id === 'string' && /^[a-z0-9_-]{3,40}$/i.test(safeRaw.id)
+      ? safeRaw.id
+      : `job-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
 
   let sellTime = '11:00';
-  if (typeof raw.sellTime === 'string' && /^\d{1,2}:\d{2}$/.test(raw.sellTime.trim())) {
-    const [hh, mm] = raw.sellTime.trim().split(':').map(Number);
+  if (typeof safeRaw.sellTime === 'string' && /^\d{1,2}:\d{2}$/.test(safeRaw.sellTime.trim())) {
+    const [hh, mm] = safeRaw.sellTime.trim().split(':').map(Number);
     if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
       sellTime = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
     }
   }
 
   const allowedFreq = new Set(['daily', 'weekdays', 'weekends', 'once']);
-  const frequency = allowedFreq.has(raw.frequency) ? raw.frequency : 'daily';
+  const frequency = allowedFreq.has(safeRaw.frequency) ? safeRaw.frequency : 'daily';
 
   const allowedShutdown = new Set(['auto_started_only', 'always', 'never']);
-  const shutdownMode = allowedShutdown.has(raw.shutdownMode)
-    ? raw.shutdownMode
-    : raw.autoShutdownAfter === false
+  const shutdownMode = allowedShutdown.has(safeRaw.shutdownMode)
+    ? safeRaw.shutdownMode
+    : safeRaw.autoShutdownAfter === false
     ? 'never'
     : 'auto_started_only';
 
-  const targetItemName = String(raw.targetItemName || '').trim().slice(0, 120);
+  const cleanName = stripControlChars(safeRaw.name || 'Timed Sell Job').trim().slice(0, 80) || 'Timed Sell Job';
+  const targetItemName = stripControlChars(safeRaw.targetItemName || '').trim().slice(0, 120);
+
+  const rawAccountId = stripControlChars(safeRaw.accountId || 'active').trim();
+  const accountId =
+    rawAccountId === 'active' || rawAccountId === 'all' || /^acc-[a-z0-9_-]{1,40}$/i.test(rawAccountId)
+      ? rawAccountId
+      : 'active';
+
+  const rawPluginId = stripControlChars(safeRaw.pluginId || 'banana').trim();
+  const pluginId =
+    rawPluginId === 'all' || /^[a-z0-9_-]{1,40}$/i.test(rawPluginId) ? rawPluginId : 'banana';
+
   const mode =
-    raw.mode === 'specific_item' || (raw.mode !== 'plugin_rules' && targetItemName.length > 0)
+    safeRaw.mode === 'specific_item' || (safeRaw.mode !== 'plugin_rules' && targetItemName.length > 0)
       ? 'specific_item'
       : 'plugin_rules';
   const pricingMode =
-    raw.pricingMode === 'fixed' || (mode === 'specific_item' && raw.pricingMode !== 'auto')
+    safeRaw.pricingMode === 'fixed' || (mode === 'specific_item' && safeRaw.pricingMode !== 'auto')
       ? 'fixed'
       : 'auto';
-  const fixedPriceUsd = Number(clampNum(raw.fixedPriceUsd, 0.03, 10000, 0.03).toFixed(2));
-  const keepAtLeast = Math.round(clampNum(raw.keepAtLeast, 0, 1000000, 0));
+  const fixedPriceUsd = Number(clampNum(safeRaw.fixedPriceUsd, 0.03, 100000, 0.03).toFixed(2));
+  const keepAtLeast = Math.round(clampNum(safeRaw.keepAtLeast, 0, 1000000, 0));
+
+  const unattendedMode = ALLOWED_UNATTENDED_MODES.has(safeRaw.unattendedMode)
+    ? safeRaw.unattendedMode
+    : 'none';
 
   return {
     id,
-    name: String(raw.name || 'Timed Sell Job').trim().slice(0, 80) || 'Timed Sell Job',
-    enabled: raw.enabled !== false,
+    name: cleanName,
+    enabled: safeRaw.enabled !== false,
     mode, // 'plugin_rules' | 'specific_item'
-    accountId: String(raw.accountId || 'active'), // 'active' | 'all' | specific acc-id
-    pluginId: String(raw.pluginId || 'banana'), // 'all' | 'banana' | 'cs2' | 'steam-items' | ...
+    accountId, // 'active' | 'all' | specific acc-id
+    pluginId, // 'all' | 'banana' | 'cs2' | 'steam-items' | ...
     targetItemName,
     pricingMode, // 'auto' | 'fixed'
     fixedPriceUsd,
     keepAtLeast,
-    maxItems: Math.round(clampNum(raw.maxItems, 1, 100000, 100)),
+    maxItems: Math.round(clampNum(safeRaw.maxItems, 1, 100000, 100)),
     sellTime,
-    warmupMinutes: Math.round(clampNum(raw.warmupMinutes, 0, 60, 5)),
+    warmupMinutes: Math.round(clampNum(safeRaw.warmupMinutes, 0, 60, 5)),
     frequency,
-    autoStartWithWindowsTask: raw.autoStartWithWindowsTask !== false,
+    autoStartWithWindowsTask: safeRaw.autoStartWithWindowsTask !== false,
+    unattendedMode, // 'none' | 'list_only' | 'list_and_confirm'
     shutdownMode,
-    waitConfirmSeconds: Math.round(clampNum(raw.waitConfirmSeconds, 0, 180, 15)),
-    lastRunAt: raw.lastRunAt || null,
-    lastRunStatus: raw.lastRunStatus || null,
-    lastRunSummary: raw.lastRunSummary || null,
+    waitConfirmSeconds: Math.round(clampNum(safeRaw.waitConfirmSeconds, 0, 180, 15)),
+    lastRunAt: safeRaw.lastRunAt || null,
+    lastRunStatus: safeRaw.lastRunStatus || null,
+    lastRunSummary: safeRaw.lastRunSummary || null,
   };
 }
 
-class ConfigStore {
-  constructor() {
-    ensureDataDir();
-    this.config = this._loadJson(CONFIG_PATH, DEFAULT_CONFIG);
-    this.config = deepMerge(DEFAULT_CONFIG, this.config);
-    this._sanitizeConfigInPlace();
+export class ConfigStore {
+  constructor({ dataDir = DATA_DIR, scryptParams = DEFAULT_SCRYPT_PARAMS } = {}) {
+    this.dataDir = dataDir;
+    this.CONFIG_PATH = path.join(this.dataDir, 'config.json');
+    this.VAULT_PATH = path.join(this.dataDir, 'vault.json');
+    this.VAULT_BAK_PATH = path.join(this.dataDir, 'vault.json.bak');
+    this.SECRETS_PATH = path.join(this.dataDir, 'secrets.json');
+    this.KEY_PATH = path.join(this.dataDir, '.key');
+    this.HISTORY_PATH = path.join(this.dataDir, 'history.json');
 
-    this.vault = this._loadVault();
-    this._syncLoggerRedaction();
+    this._scryptParams = {
+      alg: 'scrypt',
+      N: Number(scryptParams?.N || DEFAULT_SCRYPT_PARAMS.N),
+      r: Number(scryptParams?.r || DEFAULT_SCRYPT_PARAMS.r),
+      p: Number(scryptParams?.p || DEFAULT_SCRYPT_PARAMS.p),
+      maxmem: Number(scryptParams?.maxmem || DEFAULT_SCRYPT_PARAMS.maxmem),
+    };
 
-    this.history = this._loadJson(HISTORY_PATH, {
-      listings: [],
-      confirmations: [],
-      stats: {
-        totalSimulated: 0,
-        totalListed: 0,
-        totalAutoConfirmed: 0,
-        totalManualConfirmed: 0,
-        totalHeld: 0,
-        estimatedRevenueUsd: 0,
+    ensureDataDir(this.dataDir);
+
+    const loadedConfig = this._loadJson(this.CONFIG_PATH, DEFAULT_CONFIG, { backupOnCorrupt: true });
+    this.config = this._sanitizeConfigCandidate(deepMerge(DEFAULT_CONFIG, loadedConfig));
+
+    // Vault v3 state (always starts locked / unloaded; zero plaintext secrets in RAM!)
+    this._dek = null;
+    this._kdfMeta = null;
+    this._keySlots = [];
+    this.vault = this._makeEmptyVault();
+    this.vaultState = 'needs_setup'; // 'needs_setup' | 'needs_migration' | 'locked' | 'unlocked' | 'corrupt'
+    this.vaultError = null;
+    this._failedAttempts = 0;
+    this._lockedUntilMs = 0;
+    this._lastActivityAt = Date.now();
+    this._stepUpTokens = new Map();
+
+    this._detectInitialVaultState();
+
+    this.history = this._loadJson(
+      this.HISTORY_PATH,
+      {
+        listings: [],
+        confirmations: [],
+        stats: {
+          totalSimulated: 0,
+          totalListed: 0,
+          totalAutoConfirmed: 0,
+          totalManualConfirmed: 0,
+          totalHeld: 0,
+          estimatedRevenueUsd: 0,
+        },
       },
-    });
+      { backupOnCorrupt: true }
+    );
+  }
+
+  _preserveCorruptFile(filePath) {
+    if (!fs.existsSync(filePath)) return null;
+    const backupPath = `${filePath}.corrupt.${Date.now()}`;
+    try {
+      fs.copyFileSync(filePath, backupPath);
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(backupPath, 0o600);
+        } catch {}
+      }
+      return backupPath;
+    } catch {
+      return null;
+    }
+  }
+
+  _hasLegacySecrets() {
+    return fs.existsSync(this.SECRETS_PATH);
+  }
+
+  _hasValidVaultBackup() {
+    if (!fs.existsSync(this.VAULT_BAK_PATH)) return false;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.VAULT_BAK_PATH, 'utf8'));
+      return validateVaultV3Envelope(raw).valid;
+    } catch {
+      return false;
+    }
+  }
+
+  _detectInitialVaultState() {
+    this.vaultError = null;
+
+    if (fs.existsSync(this.VAULT_PATH)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(this.VAULT_PATH, 'utf8'));
+        const check = validateVaultV3Envelope(raw);
+        if (!check.valid) {
+          this._preserveCorruptFile(this.VAULT_PATH);
+          this.vaultState = 'corrupt';
+          this.vaultError = `Vault file is corrupt: ${check.reason}`;
+          return this.vaultState;
+        }
+        this.vaultState = 'locked';
+        return this.vaultState;
+      } catch (err) {
+        this._preserveCorruptFile(this.VAULT_PATH);
+        this.vaultState = 'corrupt';
+        this.vaultError = `Vault file could not be read: ${logger.redactText(err.message)}`;
+        return this.vaultState;
+      }
+    }
+
+    if (fs.existsSync(this.SECRETS_PATH)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(this.SECRETS_PATH, 'utf8'));
+        if (!isPlainObject(raw)) {
+          throw new Error('Legacy secrets.json is not a valid JSON object.');
+        }
+        if (raw.encrypted === true) {
+          if (raw.alg !== 'aes-256-gcm') {
+            throw new Error(`Unsupported legacy encryption algorithm: ${String(raw.alg)}`);
+          }
+          if (!fs.existsSync(this.KEY_PATH)) {
+            throw new Error('Legacy data/.key is missing; cannot decrypt secrets.json.');
+          }
+          const keyHex = fs.readFileSync(this.KEY_PATH, 'utf8').trim();
+          const keyBuf = Buffer.from(keyHex, 'hex');
+          if (!/^[0-9a-fA-F]{64}$/.test(keyHex) || keyBuf.length !== 32) {
+            throw new Error('Legacy data/.key is corrupt or truncated.');
+          }
+          keyBuf.fill(0);
+        }
+        this.vaultState = 'needs_migration';
+        return this.vaultState;
+      } catch (err) {
+        this._preserveCorruptFile(this.SECRETS_PATH);
+        if (fs.existsSync(this.KEY_PATH)) {
+          this._preserveCorruptFile(this.KEY_PATH);
+        }
+        this.vaultState = 'corrupt';
+        this.vaultError = `Legacy vault files are unreadable: ${logger.redactText(err.message)}`;
+        return this.vaultState;
+      }
+    }
+
+    this.vaultState = 'needs_setup';
+    return this.vaultState;
+  }
+
+  _requireUnlockedVault() {
+    if (this.vaultState === 'corrupt') {
+      throw makeLockedError(
+        this.vaultError || 'Vault is corrupt. Restore from backup before accessing accounts.',
+        'VAULT_CORRUPT',
+        500
+      );
+    }
+    if (this.vaultState === 'needs_setup' || this.vaultState === 'needs_migration') {
+      throw makeLockedError(
+        'Master Passphrase setup is required before accessing or saving accounts.',
+        'VAULT_SETUP_REQUIRED',
+        423
+      );
+    }
+    if (!this.isVaultUnlocked()) {
+      throw makeLockedError('Vault is locked. Enter your Master Passphrase to unlock.', 'VAULT_LOCKED', 423);
+    }
+    this.touchVaultActivity();
   }
 
   _syncLoggerRedaction() {
@@ -223,71 +694,150 @@ class ConfigStore {
       if (acc.sharedSecret) sensitive.push(acc.sharedSecret);
       if (acc.identitySecret) sensitive.push(acc.identitySecret);
       if (acc.refreshToken) sensitive.push(acc.refreshToken);
+      if (acc.revocationCode) sensitive.push(acc.revocationCode);
+      if (acc.secret1) sensitive.push(acc.secret1);
+      if (acc.uri) sensitive.push(acc.uri);
+      if (Array.isArray(acc.archivedAuthenticators)) {
+        for (const arch of acc.archivedAuthenticators) {
+          if (arch?.sharedSecret) sensitive.push(arch.sharedSecret);
+          if (arch?.identitySecret) sensitive.push(arch.identitySecret);
+          if (arch?.revocationCode) sensitive.push(arch.revocationCode);
+          if (arch?.secret1) sensitive.push(arch.secret1);
+          if (arch?.uri) sensitive.push(arch.uri);
+        }
+      }
     }
-    logger.setRedactedValues(sensitive);
+    logger.addRedactedValues(sensitive);
   }
 
-  _loadJson(filePath, fallback) {
+  _loadJson(filePath, fallback, { backupOnCorrupt = false } = {}) {
     try {
       if (fs.existsSync(filePath)) {
-        return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (isPlainObject(parsed)) return parsed;
+        throw new Error('Expected JSON object');
       }
     } catch (err) {
-      console.error(`Failed to parse ${path.basename(filePath)}, using defaults:`, err.message);
+      if (backupOnCorrupt && fs.existsSync(filePath)) {
+        this._preserveCorruptFile(filePath);
+      }
+      console.error(
+        `Failed to parse ${path.basename(filePath)}, using defaults:`,
+        logger.redactText(err.message)
+      );
     }
     return structuredClone(fallback);
   }
 
   _saveJson(filePath, data, restricted = false) {
-    ensureDataDir();
-    const tmp = `${filePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), {
-      encoding: 'utf8',
-      mode: restricted ? 0o600 : 0o644,
-    });
-    fs.renameSync(tmp, filePath);
+    ensureDataDir(this.dataDir, { applyAcl: restricted });
+    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    const payload = JSON.stringify(data, null, 2);
+    let fd = null;
+    try {
+      fd = fs.openSync(tmp, 'wx', restricted ? 0o600 : 0o644);
+      fs.writeFileSync(fd, payload, 'utf8');
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+
+      let lastErr = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          fs.renameSync(tmp, filePath);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (
+            err &&
+            (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') &&
+            attempt < 4
+          ) {
+            sleepSyncMs(30 * (attempt + 1));
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (lastErr) throw lastErr;
+
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(filePath, restricted ? 0o600 : 0o644);
+        } catch {
+          // Ignore on unsupported filesystems
+        }
+      }
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      if (fs.existsSync(tmp)) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {}
+      }
+    }
   }
 
   _makeEmptyVault() {
     return {
-      version: 2,
+      version: 3,
       activeAccountId: null,
       accounts: [],
     };
   }
 
+  _normalizeAccount(acc, idx = 0) {
+    const base = {
+      id: typeof acc?.id === 'string' && acc.id.trim() ? acc.id.trim() : `acc-${idx + 1}`,
+      ...structuredClone(EMPTY_ACCOUNT_FIELDS),
+    };
+    if (isPlainObject(acc)) {
+      for (const k of ACCOUNT_STRING_FIELDS) {
+        if (typeof acc[k] === 'string') {
+          base[k] = acc[k];
+        } else if (acc[k] !== undefined && acc[k] !== null && (k === 'steamId' || k === 'serverTime')) {
+          base[k] = String(acc[k]);
+        }
+      }
+      base.fullyEnrolled = Boolean(acc.fullyEnrolled);
+      base.sdaManaged = Boolean(acc.sdaManaged);
+      base.enrolledAt = typeof acc.enrolledAt === 'string' ? acc.enrolledAt : null;
+      base.enrollmentState = typeof acc.enrollmentState === 'string' ? acc.enrollmentState : null;
+      base.archivedAuthenticators = Array.isArray(acc.archivedAuthenticators)
+        ? structuredClone(acc.archivedAuthenticators)
+        : [];
+    }
+    base.label = String(base.label || base.username || `Account ${idx + 1}`).trim();
+    return base;
+  }
+
   _normalizeVault(raw) {
-    // Already v2 multi-account vault
-    if (raw && Array.isArray(raw.accounts)) {
-      const accounts = raw.accounts.map((acc, idx) => ({
-        id: acc.id || `acc-${idx + 1}`,
-        ...EMPTY_ACCOUNT_FIELDS,
-        ...acc,
-        label: String(acc.label || acc.username || `Account ${idx + 1}`).trim(),
-      }));
-      let activeAccountId = raw.activeAccountId || null;
+    if (isPlainObject(raw) && Array.isArray(raw.accounts)) {
+      const accounts = raw.accounts.map((acc, idx) => this._normalizeAccount(acc, idx));
+      let activeAccountId = typeof raw.activeAccountId === 'string' ? raw.activeAccountId : null;
       if (accounts.length > 0 && !accounts.some((a) => a.id === activeAccountId)) {
         activeAccountId = accounts[0].id;
       }
-      return { version: 2, activeAccountId, accounts };
+      return { version: 3, activeAccountId, accounts };
     }
 
-    // Legacy v1 single-account secrets object -> migrate cleanly to v2
-    if (raw && typeof raw === 'object') {
+    // Legacy v1 single-account secrets object -> migrate cleanly
+    if (isPlainObject(raw)) {
       const hasAnyData = Boolean(
         raw.username || raw.password || raw.sharedSecret || raw.identitySecret || raw.refreshToken
       );
       if (!hasAnyData) {
         return this._makeEmptyVault();
       }
-      const migratedAcc = {
-        id: 'acc-1',
-        ...EMPTY_ACCOUNT_FIELDS,
-        ...raw,
-        label: String(raw.label || raw.username || 'Main Account').trim(),
-      };
+      const migratedAcc = this._normalizeAccount({ ...raw, id: 'acc-1' }, 0);
+      migratedAcc.label = String(raw.label || raw.username || 'Main Account').trim();
       return {
-        version: 2,
+        version: 3,
         activeAccountId: migratedAcc.id,
         accounts: [migratedAcc],
       };
@@ -296,49 +846,600 @@ class ConfigStore {
     return this._makeEmptyVault();
   }
 
-  _loadVault() {
-    if (!fs.existsSync(SECRETS_PATH)) {
-      return this._makeEmptyVault();
+  _buildVaultV3Envelope(vaultObj, dekBuf, kdfMeta, keySlots) {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', dekBuf, iv, { authTagLength: 16 });
+    cipher.setAAD(Buffer.from(VAULT_AAD, 'utf8'));
+    const plaintext = Buffer.from(JSON.stringify(vaultObj), 'utf8');
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    plaintext.fill(0);
+
+    return {
+      version: 3,
+      kdf: {
+        alg: 'scrypt',
+        N: kdfMeta.N,
+        r: kdfMeta.r,
+        p: kdfMeta.p,
+        maxmem: kdfMeta.maxmem,
+        salt: kdfMeta.salt,
+      },
+      keySlots: structuredClone(keySlots),
+      cipher: {
+        alg: 'aes-256-gcm',
+        iv: iv.toString('base64'),
+        tag: tag.toString('base64'),
+        aad: VAULT_AAD,
+        data: ciphertext.toString('base64'),
+      },
+    };
+  }
+
+  _decryptVaultV3Cipher(cipherObj, dekBuf) {
+    const iv = Buffer.from(cipherObj.iv, 'base64');
+    const tag = Buffer.from(cipherObj.tag, 'base64');
+    const ciphertext = Buffer.from(cipherObj.data, 'base64');
+    if (iv.length !== 12 || tag.length !== 16) {
+      throw new Error('Invalid vault cipher IV/tag length.');
     }
+    const decipher = crypto.createDecipheriv('aes-256-gcm', dekBuf, iv, { authTagLength: 16 });
+    decipher.setAAD(Buffer.from(VAULT_AAD, 'utf8'));
+    decipher.setAuthTag(tag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     try {
-      const raw = JSON.parse(fs.readFileSync(SECRETS_PATH, 'utf8'));
-      let payload;
-      let needsSave = false;
-
-      if (raw && raw.encrypted && raw.alg === 'aes-256-gcm') {
-        const key = getOrCreateEncryptionKey();
-        payload = decryptSecretsPayload(raw, key);
-      } else {
-        payload = raw;
-        needsSave = true;
-      }
-
-      const wasLegacy = !Array.isArray(payload?.accounts);
-      const vault = this._normalizeVault(payload);
-      if (needsSave || wasLegacy) {
-        this._saveVault(vault);
-      }
-      return vault;
-    } catch (err) {
-      console.error('Could not read secrets.json, starting with empty vault:', err.message);
-      return this._makeEmptyVault();
+      return JSON.parse(plaintext.toString('utf8'));
+    } finally {
+      plaintext.fill(0);
     }
+  }
+
+  _writeVaultEnvelopeWithRollingBackup(envelope) {
+    // Write rolling backup of previous valid vault.json BEFORE replacing it
+    if (fs.existsSync(this.VAULT_PATH)) {
+      try {
+        const existingRaw = JSON.parse(fs.readFileSync(this.VAULT_PATH, 'utf8'));
+        if (validateVaultV3Envelope(existingRaw).valid) {
+          this._saveJson(this.VAULT_BAK_PATH, existingRaw, true);
+        }
+      } catch {
+        // Do not overwrite good backup with corrupt primary
+      }
+    }
+    this._saveJson(this.VAULT_PATH, envelope, true);
   }
 
   _saveVault(vaultObj = this.vault) {
-    const key = getOrCreateEncryptionKey();
-    const envelope = encryptSecretsPayload(vaultObj, key);
-    this._saveJson(SECRETS_PATH, envelope, true);
+    this._requireUnlockedVault();
+    const envelope = this._buildVaultV3Envelope(vaultObj, this._dek, this._kdfMeta, this._keySlots);
+    this._writeVaultEnvelopeWithRollingBackup(envelope);
   }
 
-  _sanitizeConfigInPlace() {
-    const g = this.config.general;
+  // --- Vault v3 Lifecycle API ---
+
+  getVaultStatus() {
+    const now = Date.now();
+    return {
+      state: this.vaultState,
+      unlocked: this.isVaultUnlocked(),
+      hasLegacySecrets: this._hasLegacySecrets(),
+      hasBackup: this._hasValidVaultBackup(),
+      autoLockMinutes: this.config.general.vaultAutoLockMinutes,
+      lockedUntilMs: this._lockedUntilMs > now ? this._lockedUntilMs : 0,
+      failedAttempts: this._failedAttempts,
+      error: this.vaultError,
+      lastActivityAt: this._lastActivityAt,
+    };
+  }
+
+  isVaultUnlocked() {
+    return this.vaultState === 'unlocked' && Buffer.isBuffer(this._dek) && this._dek.length === 32;
+  }
+
+  _checkBruteForceThrottle() {
+    const now = Date.now();
+    if (this._lockedUntilMs > now) {
+      const waitMs = this._lockedUntilMs - now;
+      const waitSec = Math.ceil(waitMs / 1000);
+      const err = new Error(`Too many incorrect passphrase attempts. Try again in ${waitSec}s.`);
+      err.code = 'VAULT_THROTTLED';
+      err.statusCode = 429;
+      err.retryAfterMs = waitMs;
+      throw err;
+    }
+  }
+
+  _recordFailedPassphraseAttempt() {
+    this._failedAttempts += 1;
+    const idx = Math.min(this._failedAttempts - 1, BRUTE_FORCE_BACKOFF_MS.length - 1);
+    const delayMs = BRUTE_FORCE_BACKOFF_MS[idx];
+    this._lockedUntilMs = delayMs > 0 ? Date.now() + delayMs : 0;
+  }
+
+  _validateNewPassphrase(passphrase) {
+    if (typeof passphrase !== 'string' || passphrase.length < MIN_PASSPHRASE_LENGTH) {
+      throw new Error(`Master Passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters long.`);
+    }
+    if (passphrase.length > MAX_PASSPHRASE_LENGTH) {
+      throw new Error(`Master Passphrase must be at most ${MAX_PASSPHRASE_LENGTH} characters long.`);
+    }
+  }
+
+  _readAndDecryptLegacySecrets() {
+    if (!fs.existsSync(this.SECRETS_PATH)) {
+      return this._makeEmptyVault();
+    }
+    const raw = JSON.parse(fs.readFileSync(this.SECRETS_PATH, 'utf8'));
+    if (!isPlainObject(raw)) {
+      throw new Error('Legacy secrets.json is not a valid object.');
+    }
+
+    let payload;
+    if (raw.encrypted === true) {
+      if (raw.alg !== 'aes-256-gcm') {
+        throw new Error(`Unsupported legacy encryption algorithm: ${String(raw.alg)}`);
+      }
+      if (!fs.existsSync(this.KEY_PATH)) {
+        throw new Error('Legacy data/.key is missing.');
+      }
+      const keyHex = fs.readFileSync(this.KEY_PATH, 'utf8').trim();
+      if (!/^[0-9a-fA-F]{64}$/.test(keyHex)) {
+        throw new Error('Legacy data/.key is corrupt.');
+      }
+      const keyBuf = Buffer.from(keyHex, 'hex');
+      try {
+        payload = decryptSecretsPayload(raw, keyBuf);
+      } finally {
+        keyBuf.fill(0);
+      }
+    } else {
+      payload = raw;
+    }
+
+    return this._normalizeVault(payload);
+  }
+
+  setupVault(passphrase) {
+    if (this.vaultState === 'corrupt') {
+      throw makeLockedError(
+        this.vaultError || 'Vault is corrupt. Restore from backup before creating a new vault.',
+        'VAULT_CORRUPT',
+        500
+      );
+    }
+    if (this.vaultState === 'locked' || this.vaultState === 'unlocked' || fs.existsSync(this.VAULT_PATH)) {
+      throw new Error('Vault is already set up. Unlock it or change the passphrase instead.');
+    }
+
+    this._validateNewPassphrase(passphrase);
+    logger.addRedactedValues([passphrase]);
+
+    const migrating = this.vaultState === 'needs_migration' && fs.existsSync(this.SECRETS_PATH);
+    let initialVault;
+    if (migrating) {
+      try {
+        initialVault = this._readAndDecryptLegacySecrets();
+      } catch (err) {
+        this._preserveCorruptFile(this.SECRETS_PATH);
+        if (fs.existsSync(this.KEY_PATH)) {
+          this._preserveCorruptFile(this.KEY_PATH);
+        }
+        this.vaultState = 'corrupt';
+        this.vaultError = `Legacy vault migration failed: ${logger.redactText(err.message)}`;
+        throw new Error(this.vaultError);
+      }
+    } else {
+      initialVault = this._makeEmptyVault();
+    }
+
+    const saltBuf = crypto.randomBytes(32);
+    const dekBuf = crypto.randomBytes(32);
+    const kdfMeta = {
+      alg: 'scrypt',
+      N: this._scryptParams.N,
+      r: this._scryptParams.r,
+      p: this._scryptParams.p,
+      maxmem: this._scryptParams.maxmem,
+      salt: saltBuf.toString('base64'),
+    };
+
+    let kekBuf = null;
+    try {
+      kekBuf = deriveScryptKek(passphrase, saltBuf, kdfMeta);
+      const slot = wrapDekWithKek(dekBuf, kekBuf);
+      const keySlots = [slot];
+      const envelope = this._buildVaultV3Envelope(initialVault, dekBuf, kdfMeta, keySlots);
+
+      this._writeVaultEnvelopeWithRollingBackup(envelope);
+
+      // Verify round-trip read + unwrap + decrypt from disk BEFORE shredding legacy files!
+      const diskRaw = JSON.parse(fs.readFileSync(this.VAULT_PATH, 'utf8'));
+      const validCheck = validateVaultV3Envelope(diskRaw);
+      if (!validCheck.valid) {
+        throw new Error(`Post-write vault verification failed: ${validCheck.reason}`);
+      }
+      const verifySlot = diskRaw.keySlots.find((s) => s.type === 'passphrase');
+      const verifyDek = unwrapDekWithKek(verifySlot, kekBuf);
+      try {
+        this._decryptVaultV3Cipher(diskRaw.cipher, verifyDek);
+      } finally {
+        verifyDek.fill(0);
+      }
+
+      // Migration verified on disk — shred and remove legacy plaintext key & secrets.json
+      if (migrating) {
+        shredAndUnlinkFile(this.KEY_PATH);
+        shredAndUnlinkFile(this.SECRETS_PATH);
+      }
+
+      if (Buffer.isBuffer(this._dek)) {
+        this._dek.fill(0);
+      }
+      this._dek = dekBuf;
+      this._kdfMeta = kdfMeta;
+      this._keySlots = keySlots;
+      this.vault = initialVault;
+      this.vaultState = 'unlocked';
+      this.vaultError = null;
+      this._failedAttempts = 0;
+      this._lockedUntilMs = 0;
+      this.touchVaultActivity();
+      this._syncLoggerRedaction();
+
+      return this.getVaultStatus();
+    } catch (err) {
+      dekBuf.fill(0);
+      throw err;
+    } finally {
+      if (Buffer.isBuffer(kekBuf)) kekBuf.fill(0);
+    }
+  }
+
+  unlockVault(passphrase) {
+    if (this.vaultState === 'corrupt') {
+      throw makeLockedError(
+        this.vaultError || 'Vault is corrupt. Restore from backup first.',
+        'VAULT_CORRUPT',
+        500
+      );
+    }
+    if (this.vaultState === 'needs_setup' || this.vaultState === 'needs_migration') {
+      throw makeLockedError(
+        'Vault has not been initialized yet. Create a Master Passphrase first.',
+        'VAULT_SETUP_REQUIRED',
+        423
+      );
+    }
+
+    this._checkBruteForceThrottle();
+
+    if (typeof passphrase !== 'string' || !passphrase || passphrase.length > MAX_PASSPHRASE_LENGTH) {
+      this._recordFailedPassphraseAttempt();
+      throw new Error('Incorrect Master Passphrase.');
+    }
+
+    let diskRaw;
+    try {
+      diskRaw = JSON.parse(fs.readFileSync(this.VAULT_PATH, 'utf8'));
+    } catch (err) {
+      this._preserveCorruptFile(this.VAULT_PATH);
+      this.vaultState = 'corrupt';
+      this.vaultError = `Vault file could not be read: ${logger.redactText(err.message)}`;
+      throw makeLockedError(this.vaultError, 'VAULT_CORRUPT', 500);
+    }
+
+    const check = validateVaultV3Envelope(diskRaw);
+    if (!check.valid) {
+      this._preserveCorruptFile(this.VAULT_PATH);
+      this.vaultState = 'corrupt';
+      this.vaultError = `Vault file is corrupt: ${check.reason}`;
+      throw makeLockedError(this.vaultError, 'VAULT_CORRUPT', 500);
+    }
+
+    const saltBuf = Buffer.from(diskRaw.kdf.salt, 'base64');
+    const passSlot = diskRaw.keySlots.find((s) => s.type === 'passphrase');
+    let kekBuf = null;
+    let dekBuf = null;
+
+    try {
+      kekBuf = deriveScryptKek(passphrase, saltBuf, diskRaw.kdf);
+      dekBuf = unwrapDekWithKek(passSlot, kekBuf);
+      const payload = this._decryptVaultV3Cipher(diskRaw.cipher, dekBuf);
+      const normalized = this._normalizeVault(payload);
+
+      if (Buffer.isBuffer(this._dek)) {
+        this._dek.fill(0);
+      }
+      this._dek = dekBuf;
+      dekBuf = null; // ownership transferred
+      this._kdfMeta = structuredClone(diskRaw.kdf);
+      this._keySlots = structuredClone(diskRaw.keySlots);
+      this.vault = normalized;
+      this.vaultState = 'unlocked';
+      this.vaultError = null;
+      this._failedAttempts = 0;
+      this._lockedUntilMs = 0;
+      this.touchVaultActivity();
+
+      logger.addRedactedValues([passphrase]);
+      this._syncLoggerRedaction();
+
+      return this.getVaultStatus();
+    } catch {
+      this._recordFailedPassphraseAttempt();
+      throw new Error('Incorrect Master Passphrase.');
+    } finally {
+      if (Buffer.isBuffer(kekBuf)) kekBuf.fill(0);
+      if (Buffer.isBuffer(dekBuf)) dekBuf.fill(0);
+    }
+  }
+
+  lockVault() {
+    if (Buffer.isBuffer(this._dek)) {
+      this._dek.fill(0);
+    }
+    this._dek = null;
+    this._kdfMeta = null;
+    this._keySlots = [];
+
+    // Wipe in-memory account records before dropping references
+    if (this.vault && Array.isArray(this.vault.accounts)) {
+      for (const acc of this.vault.accounts) {
+        for (const k of ACCOUNT_STRING_FIELDS) {
+          acc[k] = '';
+        }
+        acc.archivedAuthenticators = [];
+      }
+    }
+    this.vault = this._makeEmptyVault();
+    this._stepUpTokens.clear();
+
+    if (fs.existsSync(this.VAULT_PATH)) {
+      this.vaultState = this.vaultState === 'corrupt' ? 'corrupt' : 'locked';
+    } else {
+      this._detectInitialVaultState();
+    }
+    return this.getVaultStatus();
+  }
+
+  verifyPassphrase(passphrase) {
+    if (this.vaultState === 'needs_setup' || this.vaultState === 'needs_migration' || this.vaultState === 'corrupt') {
+      return false;
+    }
+    if (!fs.existsSync(this.VAULT_PATH)) return false;
+
+    this._checkBruteForceThrottle();
+
+    if (typeof passphrase !== 'string' || !passphrase || passphrase.length > MAX_PASSPHRASE_LENGTH) {
+      this._recordFailedPassphraseAttempt();
+      return false;
+    }
+
+    let diskRaw;
+    try {
+      diskRaw = JSON.parse(fs.readFileSync(this.VAULT_PATH, 'utf8'));
+    } catch {
+      return false;
+    }
+    if (!validateVaultV3Envelope(diskRaw).valid) return false;
+
+    const saltBuf = Buffer.from(diskRaw.kdf.salt, 'base64');
+    const passSlot = diskRaw.keySlots.find((s) => s.type === 'passphrase');
+    let kekBuf = null;
+    let unwrapped = null;
+
+    try {
+      kekBuf = deriveScryptKek(passphrase, saltBuf, diskRaw.kdf);
+      unwrapped = unwrapDekWithKek(passSlot, kekBuf);
+      if (Buffer.isBuffer(this._dek) && this._dek.length === 32) {
+        if (!crypto.timingSafeEqual(unwrapped, this._dek)) {
+          this._recordFailedPassphraseAttempt();
+          return false;
+        }
+      }
+      this._failedAttempts = 0;
+      this._lockedUntilMs = 0;
+      this.touchVaultActivity();
+      return true;
+    } catch {
+      this._recordFailedPassphraseAttempt();
+      return false;
+    } finally {
+      if (Buffer.isBuffer(kekBuf)) kekBuf.fill(0);
+      if (Buffer.isBuffer(unwrapped)) unwrapped.fill(0);
+    }
+  }
+
+  changePassphrase(oldPassphrase, newPassphrase) {
+    this._requireUnlockedVault();
+    this._validateNewPassphrase(newPassphrase);
+
+    const ok = this.verifyPassphrase(oldPassphrase);
+    if (!ok) {
+      throw new Error('Current Master Passphrase is incorrect.');
+    }
+
+    logger.addRedactedValues([newPassphrase]);
+
+    const newSaltBuf = crypto.randomBytes(32);
+    const newKdfMeta = {
+      alg: 'scrypt',
+      N: this._scryptParams.N,
+      r: this._scryptParams.r,
+      p: this._scryptParams.p,
+      maxmem: this._scryptParams.maxmem,
+      salt: newSaltBuf.toString('base64'),
+    };
+
+    let newKek = null;
+    try {
+      newKek = deriveScryptKek(newPassphrase, newSaltBuf, newKdfMeta);
+      const newSlot = wrapDekWithKek(this._dek, newKek);
+      const otherSlots = this._keySlots.filter((s) => s.type !== 'passphrase');
+      const nextKeySlots = [newSlot, ...otherSlots];
+      const envelope = this._buildVaultV3Envelope(this.vault, this._dek, newKdfMeta, nextKeySlots);
+
+      this._writeVaultEnvelopeWithRollingBackup(envelope);
+
+      // Verify round-trip unwrap from disk
+      const diskRaw = JSON.parse(fs.readFileSync(this.VAULT_PATH, 'utf8'));
+      const verifySlot = diskRaw.keySlots.find((s) => s.type === 'passphrase');
+      const verifyDek = unwrapDekWithKek(verifySlot, newKek);
+      try {
+        if (!crypto.timingSafeEqual(verifyDek, this._dek)) {
+          throw new Error('DEK verification mismatch after passphrase rotation.');
+        }
+      } finally {
+        verifyDek.fill(0);
+      }
+
+      // Overwrite rolling backup with the newly-wrapped envelope so the old passphrase
+      // can no longer unlock vault.json.bak AND backup recovery uses the new passphrase.
+      this._saveJson(this.VAULT_BAK_PATH, envelope, true);
+
+      this._kdfMeta = newKdfMeta;
+      this._keySlots = nextKeySlots;
+      this.touchVaultActivity();
+      return this.getVaultStatus();
+    } finally {
+      if (Buffer.isBuffer(newKek)) newKek.fill(0);
+    }
+  }
+
+  restoreFromBackup() {
+    if (!this._hasValidVaultBackup()) {
+      throw new Error('No valid vault backup (vault.json.bak) is available to restore.');
+    }
+    const backupRaw = JSON.parse(fs.readFileSync(this.VAULT_BAK_PATH, 'utf8'));
+    if (fs.existsSync(this.VAULT_PATH)) {
+      this._preserveCorruptFile(this.VAULT_PATH);
+    }
+    this._saveJson(this.VAULT_PATH, backupRaw, true);
+
+    if (Buffer.isBuffer(this._dek)) {
+      this._dek.fill(0);
+    }
+    this._dek = null;
+    this.vault = this._makeEmptyVault();
+    this.vaultError = null;
+    this._detectInitialVaultState();
+    return this.getVaultStatus();
+  }
+
+  _pruneExpiredStepUpTokens() {
+    const now = Date.now();
+    for (const [tok, exp] of this._stepUpTokens.entries()) {
+      if (exp <= now) {
+        this._stepUpTokens.delete(tok);
+      }
+    }
+  }
+
+  createStepUpToken(passphrase) {
+    this._requireUnlockedVault();
+    if (!this.verifyPassphrase(passphrase)) {
+      throw new Error('Incorrect Master Passphrase.');
+    }
+    this._pruneExpiredStepUpTokens();
+    // Bound map size defensively
+    if (this._stepUpTokens.size >= 16) {
+      const oldestKey = this._stepUpTokens.keys().next().value;
+      if (oldestKey) this._stepUpTokens.delete(oldestKey);
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAtMs = Date.now() + STEP_UP_TTL_MS;
+    this._stepUpTokens.set(token, expiresAtMs);
+    logger.addRedactedValues([token]);
+    return {
+      token,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      ttlSeconds: Math.round(STEP_UP_TTL_MS / 1000),
+    };
+  }
+
+  consumeStepUpToken(token) {
+    if (!this.isVaultUnlocked()) return false;
+    if (typeof token !== 'string' || token.length !== 64) return false;
+    this._pruneExpiredStepUpTokens();
+
+    const providedBuf = Buffer.from(token, 'utf8');
+    let matchedKey = null;
+    for (const candidate of this._stepUpTokens.keys()) {
+      const candBuf = Buffer.from(candidate, 'utf8');
+      if (candBuf.length === providedBuf.length && crypto.timingSafeEqual(candBuf, providedBuf)) {
+        matchedKey = candidate;
+      }
+    }
+    if (!matchedKey) return false;
+    const exp = this._stepUpTokens.get(matchedKey);
+    this._stepUpTokens.delete(matchedKey);
+    if (!exp || exp <= Date.now()) return false;
+    this.touchVaultActivity();
+    return true;
+  }
+
+  touchVaultActivity() {
+    this._lastActivityAt = Date.now();
+  }
+
+  checkAutoLock({ busy = false } = {}) {
+    if (!this.isVaultUnlocked()) return false;
+    if (busy) {
+      this.touchVaultActivity();
+      return false;
+    }
+    const mins = Number(this.config.general.vaultAutoLockMinutes ?? 15);
+    if (!Number.isFinite(mins) || mins <= 0) return false;
+    if (Date.now() - this._lastActivityAt >= mins * 60 * 1000) {
+      this.lockVault();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Encrypt an auxiliary recovery payload (e.g. emergency SDA recovery file) using the
+   * unlocked vault DEK without exposing the DEK buffer outside ConfigStore.
+   */
+  encryptWithVaultKey(obj, aad = 'sas-sda-recovery-v1') {
+    this._requireUnlockedVault();
+    return encryptSecretsPayload(obj, this._dek, aad);
+  }
+
+  decryptWithVaultKey(envelope, expectedAad = 'sas-sda-recovery-v1') {
+    this._requireUnlockedVault();
+    return decryptSecretsPayload(envelope, this._dek, expectedAad);
+  }
+
+  // --- Config Sanitization & Updates ---
+
+  _sanitizeConfigCandidate(candidate) {
+    const clean = {
+      general: isPlainObject(candidate?.general)
+        ? deepMerge(DEFAULT_CONFIG.general, candidate.general)
+        : structuredClone(DEFAULT_CONFIG.general),
+      confirmation: isPlainObject(candidate?.confirmation)
+        ? deepMerge(DEFAULT_CONFIG.confirmation, candidate.confirmation)
+        : structuredClone(DEFAULT_CONFIG.confirmation),
+      pricing: isPlainObject(candidate?.pricing)
+        ? deepMerge(DEFAULT_CONFIG.pricing, candidate.pricing)
+        : structuredClone(DEFAULT_CONFIG.pricing),
+      plugins: isPlainObject(candidate?.plugins) ? deepMerge({}, candidate.plugins) : {},
+      disabledPlugins: Array.isArray(candidate?.disabledPlugins) ? [...candidate.disabledPlugins] : [],
+      timedSells: Array.isArray(candidate?.timedSells) ? [...candidate.timedSells] : [],
+      timedSellDefaults: isPlainObject(candidate?.timedSellDefaults)
+        ? structuredClone(candidate.timedSellDefaults)
+        : null,
+    };
+
+    const g = clean.general;
     const info = getCurrencyInfo(g.currency || 1);
     g.currency = info.id;
     g.currencyCode = info.code;
     g.currencySymbol = info.symbol;
     g.currencyDecimals = info.decimals;
     g.currencySuffix = info.suffix;
+    g.currencyAutoDetected = Boolean(g.currencyAutoDetected);
     g.dryRun = Boolean(g.dryRun);
     g.demoMode = Boolean(g.demoMode);
     g.autoSellEnabled = g.autoSellEnabled !== false;
@@ -348,76 +1449,103 @@ class ConfigStore {
     g.listingDelayMs = Math.round(clampNum(g.listingDelayMs, 500, 60000, 2500));
     g.priceLookupDelayMs = Math.round(clampNum(g.priceLookupDelayMs, 1000, 60000, 3200));
     g.priceCacheTtlMinutes = clampNum(g.priceCacheTtlMinutes, 1, 1440, 30);
+    g.vaultAutoLockMinutes = Math.round(clampNum(g.vaultAutoLockMinutes, 0, 1440, 15));
 
-    const c = this.config.confirmation;
+    const c = clean.confirmation;
     c.autoConfirmEnabled = Boolean(c.autoConfirmEnabled);
     c.autoConfirmMaxUsd = clampNum(c.autoConfirmMaxUsd, 0.01, 100000, 1.0);
     c.confirmPollIntervalSeconds = Math.round(clampNum(c.confirmPollIntervalSeconds, 10, 600, 20));
-    c.allowAutoConfirmTrades = false;
+    c.allowAutoConfirmTrades = false; // Hard invariant
+    c.onlyAutoConfirmOwnListings = c.onlyAutoConfirmOwnListings !== false;
 
-    const p = this.config.pricing;
+    const p = clean.pricing;
+    p.defaultStrategy = ALLOWED_STRATEGIES.has(p.defaultStrategy) ? p.defaultStrategy : 'week_max';
     p.lookbackDays = Math.round(clampNum(p.lookbackDays, 1, 90, 7));
-    p.minBuyerPriceUsd = clampNum(p.minBuyerPriceUsd, 0.01, 10000, 0.03);
-    p.maxAutoSellPriceUsd = clampNum(p.maxAutoSellPriceUsd, 0.05, 100000, 15.0);
+    p.trimOutliers = Boolean(p.trimOutliers);
+    p.minBuyerPriceUsd = clampNum(p.minBuyerPriceUsd, 0.01, 100000, 0.03);
+    p.maxAutoSellPriceUsd = clampNum(p.maxAutoSellPriceUsd, 0.05, 1000000, 15.0);
+    if (p.minBuyerPriceUsd > p.maxAutoSellPriceUsd) {
+      p.maxAutoSellPriceUsd = p.minBuyerPriceUsd;
+    }
     p.undercutCents = Math.round(clampNum(p.undercutCents, 1, 500, 1));
 
-    if (!Array.isArray(this.config.disabledPlugins)) {
-      this.config.disabledPlugins = [];
-    } else {
-      this.config.disabledPlugins = Array.from(
-        new Set(this.config.disabledPlugins.map((id) => String(id).trim()).filter(Boolean))
-      );
-    }
+    clean.disabledPlugins = Array.from(
+      new Set(clean.disabledPlugins.map((id) => String(id).trim()).filter(Boolean))
+    );
+    clean.timedSells = clean.timedSells.map((j) => normalizeTimedSellJob(j));
 
-    if (!Array.isArray(this.config.timedSells)) {
-      this.config.timedSells = [];
-    } else {
-      this.config.timedSells = this.config.timedSells.map((j) => normalizeTimedSellJob(j));
-    }
+    return clean;
   }
 
   ensurePluginDefaults(plugins) {
     let changed = false;
-    const disabledSet = new Set(this.config.disabledPlugins || []);
+    const nextConfig = structuredClone(this.config);
+    const disabledSet = new Set(nextConfig.disabledPlugins || []);
 
     for (const plugin of plugins) {
-      const existing = this.config.plugins[plugin.id];
+      const existing = nextConfig.plugins[plugin.id];
       const wasExplicitlyDisabled = existing?.enabled === false || disabledSet.has(plugin.id);
 
-      if (!existing) {
-        this.config.plugins[plugin.id] = structuredClone(plugin.defaultConfig);
+      if (!isPlainObject(existing)) {
+        nextConfig.plugins[plugin.id] = structuredClone(plugin.defaultConfig);
         changed = true;
       } else {
-        this.config.plugins[plugin.id] = deepMerge(plugin.defaultConfig, existing);
+        nextConfig.plugins[plugin.id] = deepMerge(plugin.defaultConfig, existing);
       }
 
       // Guarantee disabled plugins NEVER get re-enabled by defaults or updates
       if (wasExplicitlyDisabled) {
-        this.config.plugins[plugin.id].enabled = false;
+        nextConfig.plugins[plugin.id].enabled = false;
         disabledSet.add(plugin.id);
       }
     }
 
     const nextDisabled = Array.from(disabledSet);
-    if (JSON.stringify(nextDisabled) !== JSON.stringify(this.config.disabledPlugins)) {
-      this.config.disabledPlugins = nextDisabled;
+    if (JSON.stringify(nextDisabled) !== JSON.stringify(nextConfig.disabledPlugins)) {
+      nextConfig.disabledPlugins = nextDisabled;
       changed = true;
     }
 
-    if (changed || !fs.existsSync(CONFIG_PATH)) {
-      this._saveJson(CONFIG_PATH, this.config);
+    const sanitized = this._sanitizeConfigCandidate(nextConfig);
+    if (changed || !fs.existsSync(this.CONFIG_PATH)) {
+      this._saveJson(this.CONFIG_PATH, sanitized);
     }
+    this.config = sanitized;
   }
 
   getConfig() {
-    return this.config;
+    return structuredClone(this.config);
   }
 
   updateConfig(patch) {
-    this.config = deepMerge(this.config, patch);
-    this._sanitizeConfigInPlace();
-    this._saveJson(CONFIG_PATH, this.config);
-    return this.config;
+    if (!isPlainObject(patch)) {
+      throw new Error('Config update payload must be a plain object.');
+    }
+
+    const filteredPatch = {};
+    for (const key of Object.keys(patch)) {
+      if (!ALLOWED_TOP_LEVEL_CONFIG_KEYS.has(key)) continue;
+      if (
+        (key === 'general' || key === 'confirmation' || key === 'pricing' || key === 'plugins') &&
+        patch[key] !== undefined &&
+        !isPlainObject(patch[key])
+      ) {
+        throw new Error(`Config section "${key}" must be a plain object.`);
+      }
+      if ((key === 'disabledPlugins' || key === 'timedSells') && !Array.isArray(patch[key])) {
+        throw new Error(`Config field "${key}" must be an array.`);
+      }
+      if (key === 'timedSellDefaults' && patch[key] !== null && !isPlainObject(patch[key])) {
+        throw new Error('Config field "timedSellDefaults" must be an object or null.');
+      }
+      filteredPatch[key] = patch[key];
+    }
+
+    const merged = deepMerge(structuredClone(this.config), filteredPatch);
+    const sanitized = this._sanitizeConfigCandidate(merged);
+    this._saveJson(this.CONFIG_PATH, sanitized);
+    this.config = sanitized;
+    return this.getConfig();
   }
 
   applyDetectedCurrency(currencyId) {
@@ -425,64 +1553,74 @@ class ConfigStore {
     const prevId = this.config.general.currency;
     const changed = prevId !== info.id || !this.config.general.currencyAutoDetected;
 
-    this.config.general.currency = info.id;
-    this.config.general.currencyCode = info.code;
-    this.config.general.currencySymbol = info.symbol;
-    this.config.general.currencyDecimals = info.decimals;
-    this.config.general.currencySuffix = info.suffix;
-    this.config.general.currencyAutoDetected = true;
+    const nextConfig = structuredClone(this.config);
+    nextConfig.general.currency = info.id;
+    nextConfig.general.currencyCode = info.code;
+    nextConfig.general.currencySymbol = info.symbol;
+    nextConfig.general.currencyDecimals = info.decimals;
+    nextConfig.general.currencySuffix = info.suffix;
+    nextConfig.general.currencyAutoDetected = true;
 
     if (changed) {
-      this._saveJson(CONFIG_PATH, this.config);
+      this._saveJson(this.CONFIG_PATH, nextConfig);
     }
+    this.config = nextConfig;
     return prevId !== info.id;
   }
 
   updatePluginConfig(pluginId, pluginConfig) {
-    const merged = {
-      ...(this.config.plugins[pluginId] || {}),
-      ...pluginConfig,
-    };
-    this.config.plugins[pluginId] = merged;
-
-    const disabledSet = new Set(this.config.disabledPlugins || []);
-    if (merged.enabled === false) {
-      disabledSet.add(pluginId);
-    } else if (merged.enabled === true) {
-      disabledSet.delete(pluginId);
+    if (typeof pluginId !== 'string' || !/^[a-z0-9_-]{1,40}$/i.test(pluginId.trim())) {
+      throw new Error('Invalid plugin ID.');
     }
-    this.config.disabledPlugins = Array.from(disabledSet);
+    if (!isPlainObject(pluginConfig)) {
+      throw new Error('Plugin config must be a plain object.');
+    }
+    const cleanId = pluginId.trim();
+    const nextConfig = structuredClone(this.config);
+    const existing = isPlainObject(nextConfig.plugins[cleanId]) ? nextConfig.plugins[cleanId] : {};
+    const merged = deepMerge(existing, pluginConfig);
+    nextConfig.plugins[cleanId] = merged;
 
-    this._saveJson(CONFIG_PATH, this.config);
-    return this.config.plugins[pluginId];
+    const disabledSet = new Set(nextConfig.disabledPlugins || []);
+    if (merged.enabled === false) {
+      disabledSet.add(cleanId);
+    } else if (merged.enabled === true) {
+      disabledSet.delete(cleanId);
+    }
+    nextConfig.disabledPlugins = Array.from(disabledSet);
+
+    const sanitized = this._sanitizeConfigCandidate(nextConfig);
+    this._saveJson(this.CONFIG_PATH, sanitized);
+    this.config = sanitized;
+    return structuredClone(this.config.plugins[cleanId]);
   }
 
   // --- Timed Sell Jobs CRUD ---
   getTimedSells() {
-    return this.config.timedSells || [];
+    return structuredClone(this.config.timedSells || []);
   }
 
   getTimedSellById(jobId) {
-    return (this.config.timedSells || []).find((j) => j.id === jobId) || null;
+    const found = (this.config.timedSells || []).find((j) => j.id === jobId) || null;
+    return found ? structuredClone(found) : null;
   }
 
   upsertTimedSell(rawJob) {
     const normalized = normalizeTimedSellJob(rawJob);
-    const idx = this.config.timedSells.findIndex((j) => j.id === normalized.id);
+    const nextConfig = structuredClone(this.config);
+    const idx = nextConfig.timedSells.findIndex((j) => j.id === normalized.id);
     if (idx >= 0) {
-      // Preserve lastRun metadata if editing settings
-      const existing = this.config.timedSells[idx];
-      this.config.timedSells[idx] = {
+      const existing = nextConfig.timedSells[idx];
+      nextConfig.timedSells[idx] = {
         ...normalized,
         lastRunAt: existing.lastRunAt,
         lastRunStatus: existing.lastRunStatus,
         lastRunSummary: existing.lastRunSummary,
       };
     } else {
-      this.config.timedSells.push(normalized);
+      nextConfig.timedSells.push(normalized);
     }
-    // Remember last-used Timed Sell settings as defaults (intentionally omitting name & targetItemName)
-    this.config.timedSellDefaults = {
+    nextConfig.timedSellDefaults = {
       mode: normalized.mode,
       accountId: normalized.accountId,
       pluginId: normalized.pluginId,
@@ -493,31 +1631,37 @@ class ConfigStore {
       frequency: normalized.frequency,
       sellTime: normalized.sellTime,
       warmupMinutes: normalized.warmupMinutes,
+      unattendedMode: normalized.unattendedMode,
       shutdownMode: normalized.shutdownMode,
       autoStartWithWindowsTask: normalized.autoStartWithWindowsTask,
       enabled: normalized.enabled,
     };
 
-    this._saveJson(CONFIG_PATH, this.config);
+    this._saveJson(this.CONFIG_PATH, nextConfig);
+    this.config = nextConfig;
     return this.getTimedSellById(normalized.id);
   }
 
-  updateTimedSellRunState(jobId, { lastRunAt, lastRunStatus, lastRunSummary, enabled }) {
-    const job = this.getTimedSellById(jobId);
+  updateTimedSellRunState(jobId, { lastRunAt, lastRunStatus, lastRunSummary, enabled } = {}) {
+    const nextConfig = structuredClone(this.config);
+    const job = nextConfig.timedSells.find((j) => j.id === jobId);
     if (!job) return null;
     if (lastRunAt !== undefined) job.lastRunAt = lastRunAt;
     if (lastRunStatus !== undefined) job.lastRunStatus = lastRunStatus;
     if (lastRunSummary !== undefined) job.lastRunSummary = lastRunSummary;
     if (enabled !== undefined) job.enabled = Boolean(enabled);
-    this._saveJson(CONFIG_PATH, this.config);
-    return job;
+    this._saveJson(this.CONFIG_PATH, nextConfig);
+    this.config = nextConfig;
+    return structuredClone(job);
   }
 
   deleteTimedSell(jobId) {
-    const before = this.config.timedSells.length;
-    this.config.timedSells = this.config.timedSells.filter((j) => j.id !== jobId);
-    if (this.config.timedSells.length !== before) {
-      this._saveJson(CONFIG_PATH, this.config);
+    const nextConfig = structuredClone(this.config);
+    const before = nextConfig.timedSells.length;
+    nextConfig.timedSells = nextConfig.timedSells.filter((j) => j.id !== jobId);
+    if (nextConfig.timedSells.length !== before) {
+      this._saveJson(this.CONFIG_PATH, nextConfig);
+      this.config = nextConfig;
       return true;
     }
     return false;
@@ -534,6 +1678,13 @@ class ConfigStore {
         hasSharedSecret: false,
         hasIdentitySecret: false,
         hasRefreshToken: false,
+        hasRevocationCode: false,
+        fullyEnrolled: false,
+        sdaManaged: false,
+        enrolledAt: null,
+        enrollmentState: null,
+        serialNumber: '',
+        archivedAuthenticatorCount: 0,
         deviceId: '',
         steamId: '',
         encryptedAtRest: true,
@@ -547,6 +1698,15 @@ class ConfigStore {
       hasSharedSecret: Boolean(acc.sharedSecret),
       hasIdentitySecret: Boolean(acc.identitySecret),
       hasRefreshToken: Boolean(acc.refreshToken),
+      hasRevocationCode: Boolean(acc.revocationCode),
+      fullyEnrolled: Boolean(acc.fullyEnrolled),
+      sdaManaged: Boolean(acc.sdaManaged),
+      enrolledAt: acc.enrolledAt || null,
+      enrollmentState: acc.enrollmentState || null,
+      serialNumber: acc.serialNumber || '',
+      archivedAuthenticatorCount: Array.isArray(acc.archivedAuthenticators)
+        ? acc.archivedAuthenticators.length
+        : 0,
       deviceId: acc.deviceId || '',
       steamId: acc.steamId || '',
       encryptedAtRest: true,
@@ -557,14 +1717,19 @@ class ConfigStore {
     return this.vault.activeAccountId;
   }
 
-  getAccountRaw(accountId = null) {
+  _findAccountInternal(accountId = null) {
     const targetId = accountId || this.vault.activeAccountId;
     if (!targetId) return null;
     return this.vault.accounts.find((a) => a.id === targetId) || null;
   }
 
+  getAccountRaw(accountId = null) {
+    const found = this._findAccountInternal(accountId);
+    return found ? structuredClone(found) : null;
+  }
+
   getAllAccountsRaw() {
-    return this.vault.accounts;
+    return structuredClone(this.vault.accounts);
   }
 
   getAllSafeAccounts() {
@@ -575,16 +1740,17 @@ class ConfigStore {
   }
 
   getSecrets(accountId = null) {
-    const acc = this.getAccountRaw(accountId);
-    if (!acc) return { id: null, ...EMPTY_ACCOUNT_FIELDS };
-    return acc;
+    const acc = this._findAccountInternal(accountId);
+    if (!acc) return { id: null, ...structuredClone(EMPTY_ACCOUNT_FIELDS) };
+    return structuredClone(acc);
   }
 
   getSafeAccountInfo(accountId = null) {
-    return this._toSafeAccount(this.getAccountRaw(accountId));
+    return this._toSafeAccount(this._findAccountInternal(accountId));
   }
 
   setActiveAccount(accountId) {
+    this._requireUnlockedVault();
     const found = this.vault.accounts.find((a) => a.id === accountId);
     if (!found) {
       throw new Error(`Account "${accountId}" not found.`);
@@ -595,18 +1761,33 @@ class ConfigStore {
   }
 
   addAccount(data = {}, { setActive = true } = {}) {
-    const id = `acc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    this._requireUnlockedVault();
+    const safeData = isPlainObject(data) ? data : {};
+    const id = `acc-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
     const acc = {
       id,
-      ...EMPTY_ACCOUNT_FIELDS,
-      label: String(data.label || data.username || `Account ${this.vault.accounts.length + 1}`).trim(),
+      ...structuredClone(EMPTY_ACCOUNT_FIELDS),
+      label: stripControlChars(
+        safeData.label || safeData.username || `Account ${this.vault.accounts.length + 1}`
+      )
+        .trim()
+        .slice(0, 80),
     };
 
-    const fields = ['username', 'password', 'sharedSecret', 'identitySecret', 'deviceId', 'steamId', 'refreshToken'];
-    for (const k of fields) {
-      if (data[k] !== undefined && data[k] !== null && data[k] !== '••••••••') {
-        acc[k] = String(data[k]);
+    for (const k of ACCOUNT_STRING_FIELDS) {
+      if (k === 'label') continue;
+      if (safeData[k] !== undefined && safeData[k] !== null && safeData[k] !== '••••••••') {
+        acc[k] = String(safeData[k]);
       }
+    }
+    if (safeData.fullyEnrolled !== undefined) acc.fullyEnrolled = Boolean(safeData.fullyEnrolled);
+    if (safeData.sdaManaged !== undefined) acc.sdaManaged = Boolean(safeData.sdaManaged);
+    if (typeof safeData.enrolledAt === 'string') acc.enrolledAt = safeData.enrolledAt;
+    if (typeof safeData.enrollmentState === 'string' || safeData.enrollmentState === null) {
+      acc.enrollmentState = safeData.enrollmentState;
+    }
+    if (Array.isArray(safeData.archivedAuthenticators)) {
+      acc.archivedAuthenticators = structuredClone(safeData.archivedAuthenticators);
     }
 
     this.vault.accounts.push(acc);
@@ -619,6 +1800,10 @@ class ConfigStore {
   }
 
   updateAccount(accountId, patch = {}) {
+    this._requireUnlockedVault();
+    if (!isPlainObject(patch)) {
+      throw new Error('Account update patch must be a plain object.');
+    }
     const acc = this.vault.accounts.find((a) => a.id === accountId);
     if (!acc) {
       throw new Error(`Account "${accountId}" not found.`);
@@ -627,33 +1812,49 @@ class ConfigStore {
     const prevUsername = String(acc.username || '').trim().toLowerCase();
     const prevPassword = String(acc.password || '');
 
-    const allowed = [
-      'label',
-      'username',
-      'password',
-      'sharedSecret',
-      'identitySecret',
-      'deviceId',
-      'steamId',
-      'refreshToken',
-    ];
-    for (const key of allowed) {
-      if (patch[key] !== undefined && patch[key] !== null) {
-        if (typeof patch[key] === 'string' && patch[key] === '••••••••') continue;
+    for (const key of ACCOUNT_STRING_FIELDS) {
+      if (patch[key] === undefined || patch[key] === null) continue;
+      if (typeof patch[key] === 'string' && patch[key] === '••••••••') continue;
+
+      // Preserve existing password when edit form sends empty string unless clearPassword is explicitly true
+      if (key === 'password' && patch.password === '' && patch.clearPassword !== true) {
+        continue;
+      }
+
+      if (key === 'label') {
+        acc.label = stripControlChars(patch.label).trim().slice(0, 80);
+      } else {
         acc[key] = String(patch[key]);
       }
+    }
+
+    if (patch.clearPassword === true) {
+      acc.password = '';
+    }
+
+    if (patch.fullyEnrolled !== undefined) acc.fullyEnrolled = Boolean(patch.fullyEnrolled);
+    if (patch.sdaManaged !== undefined) acc.sdaManaged = Boolean(patch.sdaManaged);
+    if (patch.enrolledAt !== undefined) {
+      acc.enrolledAt = typeof patch.enrolledAt === 'string' ? patch.enrolledAt : null;
+    }
+    if (patch.enrollmentState !== undefined) {
+      acc.enrollmentState = typeof patch.enrollmentState === 'string' ? patch.enrollmentState : null;
+    }
+    if (Array.isArray(patch.archivedAuthenticators)) {
+      acc.archivedAuthenticators = structuredClone(patch.archivedAuthenticators);
     }
 
     const nextUsername = String(acc.username || '').trim().toLowerCase();
     const nextPassword = String(acc.password || '');
     const usernameChanged = patch.username !== undefined && nextUsername !== prevUsername;
     const passwordChanged =
-      patch.password !== undefined &&
-      patch.password !== '••••••••' &&
-      nextPassword !== '' &&
-      nextPassword !== prevPassword;
+      (patch.clearPassword === true && prevPassword !== '') ||
+      (patch.password !== undefined &&
+        patch.password !== '••••••••' &&
+        patch.password !== '' &&
+        nextPassword !== prevPassword);
 
-    // Never reuse an old account's refreshToken / steamId after changing username or password!
+    // Never reuse an old account's refreshToken / steamId after changing username or password
     if ((usernameChanged || passwordChanged) && patch.refreshToken === undefined) {
       acc.refreshToken = '';
       if (usernameChanged && patch.steamId === undefined) {
@@ -674,17 +1875,29 @@ class ConfigStore {
   }
 
   /**
-   * Backward-compatible helper: updates the active account (or creates one if vault is empty).
+   * Updates the specified account (throws if an explicit nonexistent accountId is passed),
+   * or updates the active account (creating one only when accountId is omitted and vault is empty).
    */
   updateSecrets(patch = {}, accountId = null) {
-    const target = this.getAccountRaw(accountId);
-    if (!target) {
+    this._requireUnlockedVault();
+    const hasExplicitId = accountId !== null && accountId !== undefined && String(accountId).trim() !== '';
+    if (hasExplicitId) {
+      const target = this.vault.accounts.find((a) => a.id === accountId);
+      if (!target) {
+        throw new Error(`Account "${accountId}" not found.`);
+      }
+      return this.updateAccount(target.id, patch);
+    }
+
+    const active = this._findAccountInternal(null);
+    if (!active) {
       return this.addAccount(patch, { setActive: true });
     }
-    return this.updateAccount(target.id, patch);
+    return this.updateAccount(active.id, patch);
   }
 
   deleteAccount(accountId) {
+    this._requireUnlockedVault();
     const idx = this.vault.accounts.findIndex((a) => a.id === accountId);
     if (idx === -1) {
       throw new Error(`Account "${accountId}" not found.`);
@@ -699,39 +1912,112 @@ class ConfigStore {
   }
 
   importMaFile(maFileJson, { accountId = null, createNew = false, label = '' } = {}) {
-    const parsed = typeof maFileJson === 'string' ? JSON.parse(maFileJson) : maFileJson;
-    if (!parsed.shared_secret && !parsed.identity_secret) {
-      throw new Error('Invalid .maFile: missing shared_secret and identity_secret');
+    this._requireUnlockedVault();
+
+    let parsed;
+    if (typeof maFileJson === 'string') {
+      try {
+        parsed = JSON.parse(maFileJson);
+      } catch {
+        throw new Error('Invalid .maFile: could not parse JSON.');
+      }
+    } else {
+      parsed = maFileJson;
+    }
+
+    if (!isPlainObject(parsed)) {
+      throw new Error('Invalid .maFile: expected a JSON object.');
+    }
+
+    const hasShared = parsed.shared_secret !== undefined && parsed.shared_secret !== null && parsed.shared_secret !== '';
+    const hasIdentity =
+      parsed.identity_secret !== undefined && parsed.identity_secret !== null && parsed.identity_secret !== '';
+    if (!hasShared && !hasIdentity) {
+      throw new Error('Invalid .maFile: missing shared_secret and identity_secret.');
     }
 
     const updates = {};
-    if (label) updates.label = label;
-    if (parsed.account_name) {
-      updates.username = parsed.account_name;
-      if (!updates.label) updates.label = parsed.account_name;
+    if (typeof label === 'string' && label.trim()) {
+      updates.label = stripControlChars(label).trim().slice(0, 80);
     }
-    if (parsed.shared_secret) updates.sharedSecret = parsed.shared_secret;
-    if (parsed.identity_secret) updates.identitySecret = parsed.identity_secret;
-    if (parsed.device_id) updates.deviceId = parsed.device_id;
-    if (parsed.Session?.SteamID) updates.steamId = String(parsed.Session.SteamID);
+
+    if (parsed.account_name !== undefined && parsed.account_name !== null && parsed.account_name !== '') {
+      if (typeof parsed.account_name !== 'string') {
+        throw new Error('Invalid .maFile: account_name must be a string.');
+      }
+      updates.username = stripControlChars(parsed.account_name).trim();
+      if (!updates.label && updates.username) {
+        updates.label = updates.username;
+      }
+    }
+
+    if (hasShared) {
+      updates.sharedSecret = validateBase64Secret(parsed.shared_secret, 'shared_secret');
+    }
+    if (hasIdentity) {
+      updates.identitySecret = validateBase64Secret(parsed.identity_secret, 'identity_secret');
+    }
+
+    if (parsed.device_id !== undefined && parsed.device_id !== null && parsed.device_id !== '') {
+      if (typeof parsed.device_id !== 'string') {
+        throw new Error('Invalid .maFile: device_id must be a string.');
+      }
+      updates.deviceId = parsed.device_id.trim();
+    }
+
+    if (parsed.revocation_code !== undefined && parsed.revocation_code !== null && parsed.revocation_code !== '') {
+      if (typeof parsed.revocation_code !== 'string') {
+        throw new Error('Invalid .maFile: revocation_code must be a string.');
+      }
+      updates.revocationCode = parsed.revocation_code.trim();
+    }
+
+    if (parsed.serial_number !== undefined && parsed.serial_number !== null && parsed.serial_number !== '') {
+      updates.serialNumber = String(parsed.serial_number).trim();
+    }
+    if (parsed.token_gid !== undefined && parsed.token_gid !== null && parsed.token_gid !== '') {
+      updates.tokenGid = String(parsed.token_gid).trim();
+    }
+    if (parsed.secret_1 !== undefined && parsed.secret_1 !== null && parsed.secret_1 !== '') {
+      if (typeof parsed.secret_1 !== 'string') {
+        throw new Error('Invalid .maFile: secret_1 must be a string.');
+      }
+      updates.secret1 = parsed.secret_1.trim();
+    }
+    if (parsed.uri !== undefined && parsed.uri !== null && parsed.uri !== '') {
+      if (typeof parsed.uri !== 'string') {
+        throw new Error('Invalid .maFile: uri must be a string.');
+      }
+      updates.uri = parsed.uri.trim();
+    }
+    if (parsed.server_time !== undefined && parsed.server_time !== null && parsed.server_time !== '') {
+      updates.serverTime = String(parsed.server_time).trim();
+    }
+
+    updates.fullyEnrolled = parsed.fully_enrolled !== false;
+
+    if (isPlainObject(parsed.Session) && parsed.Session.SteamID !== undefined && parsed.Session.SteamID !== null) {
+      const sid = String(parsed.Session.SteamID).trim();
+      if (sid) updates.steamId = sid;
+    }
 
     if (accountId) {
       return this.updateAccount(accountId, updates);
     }
 
     if (!createNew) {
-      // Match existing account by username or SteamID if present
       const existing = this.vault.accounts.find(
         (a) =>
-          (updates.username && a.username.toLowerCase() === updates.username.toLowerCase()) ||
+          (updates.username &&
+            typeof a.username === 'string' &&
+            a.username.toLowerCase() === updates.username.toLowerCase()) ||
           (updates.steamId && a.steamId === updates.steamId)
       );
       if (existing) {
         this.vault.activeAccountId = existing.id;
         return this.updateAccount(existing.id, updates);
       }
-      // Or fill active account if it has no username yet
-      const active = this.getAccountRaw();
+      const active = this._findAccountInternal(null);
       if (active && !active.username && !active.sharedSecret) {
         return this.updateAccount(active.id, updates);
       }
@@ -741,6 +2027,7 @@ class ConfigStore {
   }
 
   clearSecrets(accountId = null) {
+    this._requireUnlockedVault();
     if (accountId) {
       return this.deleteAccount(accountId);
     }
@@ -752,13 +2039,13 @@ class ConfigStore {
 
   // --- History ---
   getHistory() {
-    return this.history;
+    return structuredClone(this.history);
   }
 
   recordListing(entry) {
-    const active = this.getAccountRaw();
+    const active = this._findAccountInternal(null);
     const record = {
-      id: `lst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `lst-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
       timestamp: new Date().toISOString(),
       accountId: entry.accountId || active?.id || null,
       accountLabel: entry.accountLabel || active?.label || active?.username || '',
@@ -778,14 +2065,14 @@ class ConfigStore {
       );
     }
 
-    this._saveJson(HISTORY_PATH, this.history);
-    return record;
+    this._saveJson(this.HISTORY_PATH, this.history);
+    return structuredClone(record);
   }
 
   recordConfirmation(entry) {
-    const active = this.getAccountRaw();
+    const active = this._findAccountInternal(null);
     const record = {
-      id: `cnf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `cnf-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
       timestamp: new Date().toISOString(),
       accountId: entry.accountId || active?.id || null,
       accountLabel: entry.accountLabel || active?.label || active?.username || '',
@@ -804,8 +2091,8 @@ class ConfigStore {
       this.history.stats.totalHeld += 1;
     }
 
-    this._saveJson(HISTORY_PATH, this.history);
-    return record;
+    this._saveJson(this.HISTORY_PATH, this.history);
+    return structuredClone(record);
   }
 
   clearHistory() {
@@ -821,8 +2108,8 @@ class ConfigStore {
         estimatedRevenueUsd: 0,
       },
     };
-    this._saveJson(HISTORY_PATH, this.history);
-    return this.history;
+    this._saveJson(this.HISTORY_PATH, this.history);
+    return this.getHistory();
   }
 }
 

@@ -39,11 +39,15 @@
           Confirmations
           <span class="pill warn hidden" id="navPendingBadge">0</span>
         </button>
+        <button class="nav-btn" data-tab="authenticator">
+          Authenticator (SDA)
+          <span class="pill hidden" id="navSdaBadge">0</span>
+        </button>
         <button class="nav-btn" data-tab="history">
           History &amp; Logs
         </button>
         <button class="nav-btn" data-tab="setup">
-          Steam &amp; .maFile Setup
+          Steam &amp; Vault Setup
         </button>
       </nav>
 
@@ -73,6 +77,9 @@
           <div class="btn-row" style="width:100%">
             <button class="btn secondary btn-sm" id="btnCheckUpdates" style="flex:1">
               Check Updates
+            </button>
+            <button class="btn secondary btn-sm" id="btnLockVault" title="Lock encrypted vault immediately">
+              Lock
             </button>
             <button class="btn danger btn-sm" id="btnQuitApp" title="Stop background server cleanly">
               Quit
@@ -203,7 +210,7 @@
               <input type="checkbox" id="toggleAutoConfirm" checked />
               <span>Auto-Confirm &le; <span id="quickCurrencySym">$</span></span>
             </label>
-            <input type="number" id="inputConfirmCap" min="0.01" max="100000" step="0.05" value="1.00" class="input-sm" />
+            <input type="number" id="inputConfirmCap" min="0.01" step="0.05" value="1.00" class="input-sm" />
             <select id="selectCurrency" title="Auto-detected from Steam when logged in" style="width:auto; padding:5px 8px"></select>
             <button class="btn secondary btn-sm" id="btnSaveQuickSettings">Save Controls</button>
           </div>
@@ -491,7 +498,7 @@
 
                   <label class="field" id="timedFixedPriceField">
                     <span>Fixed Price (<span id="timedCurrencySym">$</span> Buyer Pays)</span>
-                    <input type="number" id="timedJobFixedPrice" min="0.03" max="10000" step="0.01" value="" />
+                    <input type="number" id="timedJobFixedPrice" min="0.03" step="0.01" value="" />
                     <small class="muted" id="timedFixedFeeHint"></small>
                   </label>
                 </div>
@@ -537,6 +544,16 @@
                 <span id="timedJobOsTaskLabel">Register OS auto-start task (turns server on even when app is closed)</span>
               </label>
 
+              <label class="field" id="timedUnattendedModeWrap">
+                <span>Unattended Vault Mode (when OS task wakes server while locked)</span>
+                <select id="timedJobUnattendedMode">
+                  <option value="none">Mode 1: Vault must already be unlocked (Strictest — no OS runner token)</option>
+                  <option value="list_only">Mode 2a: Scoped List-Only Runner Token (auto-lists; manual confirmation)</option>
+                  <option value="list_and_confirm">Mode 2b: Scoped List + Auto-Confirm Token (under safety cap)</option>
+                </select>
+                <small class="muted" id="timedJobUnattendedNote">Checking OS secure token storage...</small>
+              </label>
+
               <label class="inline-check">
                 <input type="checkbox" id="timedJobEnabled" checked />
                 <span>Schedule Enabled</span>
@@ -579,6 +596,115 @@
 
           <div id="confirmationsList" class="conf-list">
             <div class="empty-cell">No confirmations waiting for manual approval.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5B: BUILT-IN AUTHENTICATOR (SDA) -->
+      <section class="tab-panel" id="tab-authenticator">
+        <!-- Resume unfinished enrollment banner (auto-shown if any account has hasSharedSecret && !fullyEnrolled) -->
+        <div id="sdaResumeBanner" class="card hidden" style="border-color: var(--amber)">
+          <div class="card-header" style="margin-bottom:0">
+            <div>
+              <h2>Unfinished Authenticator Enrollment Detected</h2>
+              <p class="muted" id="sdaResumeText">
+                An account has pending Steam Guard authenticator secrets saved in your vault that have not been finalized with Steam yet.
+              </p>
+            </div>
+            <div class="btn-row" id="sdaResumeActions"></div>
+          </div>
+        </div>
+
+        <!-- Live Multi-Account TOTP Codes -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Live Steam Guard Codes (2FA)</h2>
+              <p class="muted">
+                Real-time 5-character login codes generated locally for every enrolled account in your encrypted vault.
+              </p>
+            </div>
+            <span class="tag-badge" id="sdaActiveCountBadge">0 Enrolled</span>
+          </div>
+          <div id="sdaTotpGrid" class="sda-totp-grid">
+            <div class="empty-cell">No accounts have Steam Guard secrets yet. Enroll an account below or import a <code>.maFile</code> in Setup.</div>
+          </div>
+        </div>
+
+        <div class="setup-grid">
+          <!-- Enroll Built-in Authenticator Wizard -->
+          <div class="card">
+            <div class="card-header" style="margin-bottom:8px">
+              <div>
+                <h2>Enroll Built-in Authenticator (SDA)</h2>
+                <p class="muted">
+                  Attach this app directly as your Steam Mobile Authenticator (no external SDA app required). Secrets are encrypted with your Master Passphrase.
+                </p>
+              </div>
+              <span class="tag-badge" id="sdaStageBadge">Idle</span>
+            </div>
+
+            <div class="alert-box warn">
+              <strong>Important Steam Requirements &amp; Hold Notice:</strong>
+              <ul style="margin:6px 0 0; padding-left:18px">
+                <li>Your Steam account must already have a <strong>verified phone number</strong> attached (add one in Steam Account Details first).</li>
+                <li>Enabling or switching authenticators triggers Steam's one-time <strong>7-to-15 day trade &amp; market hold</strong>.</li>
+                <li>Write down your <strong>Revocation Code (<code>Rxxxxx</code>)</strong> and keep a backup — you need it to recover your account if you lose access.</li>
+              </ul>
+            </div>
+
+            <!-- Wizard Step: Idle / Start -->
+            <div id="sdaWizardStart" class="form-stack">
+              <label class="field">
+                <span>Select Saved Steam Account</span>
+                <select id="sdaEnrollAccount">
+                  <option value="">-- Select an account --</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Steam Password (optional if already saved in vault)</span>
+                <input type="password" id="sdaEnrollPassword" autocomplete="off" placeholder="Leave blank to use saved password" />
+              </label>
+              <label class="inline-check">
+                <input type="checkbox" id="sdaAckHolds" />
+                <span>I understand Steam's 7–15 day market/trade hold and have a verified phone number on this account.</span>
+              </label>
+              <div class="btn-row">
+                <button type="button" class="btn primary" id="btnSdaStart">Start Enrollment</button>
+              </div>
+            </div>
+
+            <!-- Wizard Step: Active Stage (dynamically rendered) -->
+            <div id="sdaWizardActive" class="form-stack hidden"></div>
+          </div>
+
+          <!-- Manage Enrolled Authenticators -->
+          <div class="card">
+            <div class="card-header" style="margin-bottom:8px">
+              <div>
+                <h2>Manage Enrolled Authenticators</h2>
+                <p class="muted">
+                  Reveal your emergency <code>Rxxxxx</code> revocation code, export an encrypted or plaintext <code>.maFile</code> backup, or disable 2FA. All sensitive actions require your Master Passphrase.
+                </p>
+              </div>
+            </div>
+            <div id="sdaManageList" class="conf-list">
+              <div class="empty-cell">No enrolled authenticators to manage yet.</div>
+            </div>
+            <!-- Temporary revealed revocation code box -->
+            <div id="sdaRevealBox" class="sda-reveal-box hidden">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap">
+                <div>
+                  <div class="muted" id="sdaRevealLabel">Revocation Code</div>
+                  <div class="sda-revocation-code" id="sdaRevealCode">R-----</div>
+                </div>
+                <div class="btn-row">
+                  <span class="tag-badge" id="sdaRevealTimer">Auto-hides in 15s</span>
+                  <button type="button" class="btn secondary btn-sm" id="btnSdaCopyReveal">Copy</button>
+                  <button type="button" class="btn secondary btn-sm" id="btnSdaHideReveal">Hide Now</button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -633,13 +759,59 @@
 
       <!-- TAB 6: STEAM & .MAFILE SETUP -->
       <section class="tab-panel" id="tab-setup">
+        <!-- Vault Security Card -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Master-Password Vault Security</h2>
+              <p class="muted">
+                All Steam passwords, refresh tokens, and SDA keys are encrypted in <code>data/vault.json</code> using <code>scrypt</code> + <code>AES-256-GCM</code> with zero key file on disk.
+              </p>
+            </div>
+            <button type="button" class="btn secondary btn-sm" id="btnSetupLockVault">Lock Vault Now</button>
+          </div>
+          <div class="setup-grid">
+            <div class="form-stack" style="margin-top:0">
+              <h3>Auto-Lock Idle Timeout</h3>
+              <p class="muted">Automatically lock the vault and wipe keys from memory after inactivity (set to <code>0</code> for manual lock only).</p>
+              <div class="btn-row">
+                <input type="number" id="inputVaultAutoLockMins" min="0" max="1440" value="15" class="input-sm" />
+                <span class="muted">minutes</span>
+                <button type="button" class="btn primary btn-sm" id="btnSaveVaultAutoLock">Save Timeout</button>
+              </div>
+            </div>
+            <form id="changePassphraseForm" class="form-stack" style="margin-top:0">
+              <h3>Change Master Passphrase</h3>
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Current Master Passphrase</span>
+                  <input type="password" id="vaultOldPass" autocomplete="current-password" required />
+                </label>
+                <label class="field">
+                  <span>New Master Passphrase (min 8 chars)</span>
+                  <input type="password" id="vaultNewPass" autocomplete="new-password" minlength="8" required />
+                </label>
+              </div>
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Confirm New Passphrase</span>
+                  <input type="password" id="vaultNewPassConfirm" autocomplete="new-password" minlength="8" required />
+                </label>
+                <div style="display:flex; align-items:flex-end">
+                  <button type="submit" class="btn primary btn-sm" id="btnChangePassphrase">Update Master Passphrase</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+
         <!-- Multi-Account Manager Card -->
         <div class="card">
           <div class="card-header">
             <div>
               <h2>Saved Steam Accounts</h2>
               <p class="muted">
-                Store multiple Steam accounts locally (AES-256-GCM encrypted in <code>data/secrets.json</code>). Switch active accounts anytime or target all accounts in Timed Sells.
+                Store multiple Steam accounts locally (encrypted in <code>data/vault.json</code>). Switch active accounts anytime or target all accounts in Timed Sells.
               </p>
             </div>
             <button type="button" class="btn primary btn-sm" id="btnNewAccountMode">+ Add New Account</button>
@@ -656,7 +828,7 @@
               <div>
                 <h2 id="credFormTitle">1. Steam Account &amp; Connection</h2>
                 <p class="muted">
-                  Stored <strong>only locally</strong> on your PC in encrypted <code>data/secrets.json</code> (gitignored). Server binds strictly to <code>127.0.0.1</code>.
+                  Stored <strong>only locally</strong> on your PC in encrypted <code>data/vault.json</code> (gitignored). Server binds strictly to <code>127.0.0.1</code>.
                 </p>
               </div>
               <span class="tag-badge" id="credFormModeBadge">Active Account</span>
@@ -733,12 +905,11 @@
                 Leave <code>shared_secret</code> &amp; <code>identity_secret</code> blank, enter your Steam username &amp; password, and sign in with a normal 5-character code from your phone. You can scan your real inventory, test all CS2 / Steam / Banana filters, and even list items (confirming them manually on your phone).
               </li>
               <li>
-                <strong>Option B — Enable Auto-Confirmations via SDA (<code>.maFile</code>):</strong>
+                <strong>Option B — Use the Built-in Authenticator (SDA) Tab (No External App Needed!):</strong>
                 <ul>
-                  <li>Download the open-source <strong>Steam Desktop Authenticator (SDA)</strong> (or <strong>ArchiSteamFarm / SteamAuth</strong>) from GitHub.</li>
-                  <li>Set up your Steam account in SDA (write down your <strong>Revocation Code <code>Rxxxxx</code></strong> on paper!).</li>
-                  <li>Export/unencrypt the generated <code>.maFile</code> in SDA's <code>maFiles</code> folder.</li>
-                  <li>Import that <code>.maFile</code> on the left — this app will immediately display your live 5-character Steam Guard login code in the sidebar AND auto-confirm market listings under your safety cap!</li>
+                  <li>Save your Steam account on the left, then open the <strong>Authenticator (SDA)</strong> tab.</li>
+                  <li>Follow the guided enrollment wizard — write down your <strong>Revocation Code <code>Rxxxxx</code></strong> and enter the SMS activation code.</li>
+                  <li>Or if you already have a <code>.maFile</code> from external SDA / ArchiSteamFarm, import it directly on the left.</li>
                 </ul>
               </li>
               <li>
@@ -750,7 +921,7 @@
                 <ul>
                   <li>Keep <strong>Dry-Run Mode ON</strong> while tweaking your CS2 / Steam / Banana rules.</li>
                   <li>Keep the <strong>Auto-Confirm Safety Cap</strong> low (e.g. <code>$1.00</code>) so expensive items are always held for manual approval.</li>
-                  <li>Never share your <code>.maFile</code> or <code>data/secrets.json</code> with anyone!</li>
+                  <li>Never share your <code>.maFile</code>, <code>Rxxxxx</code> revocation code, or <code>data/vault.json</code> with anyone!</li>
                 </ul>
               </li>
             </ol>
@@ -821,7 +992,7 @@
           <option value="week_max">7-Day Max</option>
           <option value="lowest_match">Current Lowest</option>
         </select>
-        <input type="number" id="directSellBulkPrice" min="0.03" max="10000" step="0.01" value="0.03" style="width:92px; padding:5px 8px" />
+        <input type="number" id="directSellBulkPrice" min="0.03" step="0.01" value="0.03" style="width:92px; padding:5px 8px" />
         <button type="button" class="btn secondary btn-sm" id="btnDirectSellApplyAll">Apply to All</button>
       </div>
 
@@ -837,6 +1008,124 @@
           <button type="button" class="btn success" id="btnConfirmDirectSell">Yes, I'm Sure — Sell Now</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Master-Password Vault Lock / Setup / Migration / Corrupt Full-Screen Overlay -->
+  <div id="vaultOverlay" class="vault-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="vaultOverlayTitle">
+    <div class="vault-card">
+      <div class="vault-header">
+        <img src="/favicon.png" alt="Steam Auto-Seller" class="brand-logo-img" />
+        <div>
+          <h2 id="vaultOverlayTitle" style="margin:0; font-size:19px">Encrypted Vault Locked</h2>
+          <p class="muted" id="vaultOverlaySubtitle">
+            Enter your Master Passphrase to unlock your saved Steam accounts and SDA keys.
+          </p>
+        </div>
+      </div>
+
+      <div id="vaultMigrationBanner" class="alert-box warn hidden">
+        <strong>Legacy Accounts Detected:</strong> We found existing saved accounts in <code>data/secrets.json</code>. Create a Master Passphrase below to migrate and encrypt them into <code>data/vault.json</code> (the old unencrypted key file will be securely shredded).
+      </div>
+
+      <div id="vaultCorruptBox" class="hidden">
+        <div class="alert-box danger" id="vaultCorruptMsg">
+          Your encrypted vault file (<code>data/vault.json</code>) appears damaged or unreadable.
+        </div>
+        <div class="btn-row" style="margin-top:12px">
+          <button type="button" class="btn primary" id="btnVaultRestoreBackup">Restore From Backup</button>
+        </div>
+      </div>
+
+      <!-- Setup / Migration Form -->
+      <form id="vaultSetupForm" class="form-stack hidden">
+        <div class="muted" style="font-size:12.5px">
+          Your Steam passwords, refresh tokens, and Steam Guard authenticator secrets are encrypted with <code>scrypt</code> + <code>AES-256-GCM</code>. <strong>No key file is stored on disk</strong> — if you forget this passphrase, you will need to re-add your accounts.
+        </div>
+        <label class="field">
+          <span>New Master Passphrase (minimum 8 characters)</span>
+          <input type="password" id="vaultSetupPass" autocomplete="new-password" minlength="8" placeholder="Create a strong Master Passphrase" required />
+        </label>
+        <label class="field">
+          <span>Confirm Master Passphrase</span>
+          <input type="password" id="vaultSetupConfirm" autocomplete="new-password" minlength="8" placeholder="Re-enter Master Passphrase" required />
+        </label>
+        <div id="vaultSetupError" class="vault-error hidden"></div>
+        <button type="submit" class="btn primary" id="btnVaultSetupSubmit" style="width:100%">Create Vault &amp; Continue</button>
+      </form>
+
+      <!-- Unlock Form -->
+      <form id="vaultUnlockForm" class="form-stack hidden">
+        <label class="field">
+          <span>Master Passphrase</span>
+          <input type="password" id="vaultUnlockPass" autocomplete="current-password" placeholder="Enter your Master Passphrase" required />
+        </label>
+        <div id="vaultUnlockError" class="vault-error hidden"></div>
+        <div id="vaultThrottleNote" class="muted hidden" style="color:var(--amber)"></div>
+        <button type="submit" class="btn primary" id="btnVaultUnlockSubmit" style="width:100%">Unlock Vault</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Step-Up Master Passphrase & Sensitive SDA Action Modal -->
+  <div id="stepUpModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="stepUpTitle">
+    <div class="modal-card" style="max-width: 520px">
+      <div class="modal-header">
+        <div>
+          <h2 id="stepUpTitle" style="margin:0; font-size:17px">Confirm Master Passphrase</h2>
+          <p class="muted" id="stepUpSubtitle" style="margin-top:4px"></p>
+        </div>
+        <button type="button" class="btn secondary btn-sm" id="btnCloseStepUpModal">Cancel</button>
+      </div>
+
+      <form id="stepUpForm" class="form-stack" style="margin-top:0">
+        <div id="stepUpWarning" class="alert-box danger hidden"></div>
+
+        <!-- Extra fields for Export Backup -->
+        <div id="stepUpExportFields" class="form-stack hidden" style="margin-top:0">
+          <label class="field">
+            <span>Export Format</span>
+            <select id="stepUpExportFormat">
+              <option value="encrypted">Encrypted Backup (.sas-mafile.enc) — Recommended</option>
+              <option value="plaintext">Plaintext .maFile (Unencrypted JSON — Keep Offline!)</option>
+            </select>
+          </label>
+          <label class="field" id="stepUpExportPassWrap">
+            <span>Backup Encryption Passphrase (min 8 chars)</span>
+            <input type="password" id="stepUpExportPass" autocomplete="new-password" placeholder="Passphrase to encrypt the exported file" />
+          </label>
+          <div id="stepUpPlaintextWarn" class="alert-box danger hidden">
+            <strong>Danger:</strong> A plaintext <code>.maFile</code> contains your raw <code>shared_secret</code>, <code>identity_secret</code>, and <code>revocation_code</code>. Anyone with this file can steal your Steam account!
+          </div>
+        </div>
+
+        <!-- Extra fields for Disable 2FA -->
+        <div id="stepUpDisableFields" class="form-stack hidden" style="margin-top:0">
+          <div class="alert-box warn">
+            <strong>15-Day Steam Hold Warning:</strong> Disabling your Mobile Authenticator triggers a 15-day Steam trade &amp; market hold. Your authenticator record will be archived locally before removal.
+          </div>
+          <label class="field">
+            <span>Type your Revocation Code (Rxxxxx) to confirm</span>
+            <input type="text" id="stepUpDisableRevCode" autocomplete="off" placeholder="e.g. R12345" style="font-family:monospace" />
+          </label>
+          <label class="field">
+            <span>Steam Account Password (optional if saved in vault)</span>
+            <input type="password" id="stepUpDisableSteamPass" autocomplete="off" placeholder="Leave blank to use saved password" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Master Passphrase (Required)</span>
+          <input type="password" id="stepUpMasterPass" autocomplete="current-password" placeholder="Enter your Vault Master Passphrase" required />
+        </label>
+
+        <div id="stepUpError" class="vault-error hidden"></div>
+
+        <div class="btn-row" style="justify-content:flex-end; margin-top:4px">
+          <button type="button" class="btn secondary" id="btnCancelStepUp">Cancel</button>
+          <button type="submit" class="btn primary" id="btnConfirmStepUp">Verify &amp; Continue</button>
+        </div>
+      </form>
     </div>
   </div>
 

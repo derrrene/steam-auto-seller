@@ -58,6 +58,10 @@ export class AutoSellerService extends EventEmitter {
       this.nextScheduledRunAt = new Date(Date.now() + intervalMs).toISOString();
       this.scheduleTimer = setInterval(async () => {
         if (this.configStore.getConfig().general.autoSellEnabled === false) return;
+        if (this.isScanning || this.isSelling || (typeof this.isExternalJobActive === 'function' && this.isExternalJobActive())) {
+          logger.info('scheduler', 'Skipping auto-schedule tick — another scan, sell, or timed job is active.');
+          return;
+        }
         this.nextScheduledRunAt = new Date(Date.now() + intervalMs).toISOString();
         try {
           logger.info('scheduler', 'Running scheduled inventory scan & auto-sell...');
@@ -127,20 +131,64 @@ export class AutoSellerService extends EventEmitter {
     return promise;
   }
 
+  _getActiveCurrencyInfo(config = null) {
+    const cfg = config || this.configStore.getConfig();
+    return this.steamClient?.walletCurrency || getCurrencyInfo(cfg.general?.currency || 1);
+  }
+
+  _validateFixedBuyerPrice(rawValue, minBuyerPrice, curInfo) {
+    if (rawValue === '' || rawValue === null || rawValue === undefined) {
+      throw new Error(
+        `A valid fixed price is required (minimum ${formatCurrencyAmount(minBuyerPrice, curInfo)}).`
+      );
+    }
+    const num = Number(rawValue);
+    if (!Number.isFinite(num) || num < minBuyerPrice || num > 100000) {
+      throw new Error(
+        `Invalid fixed price "${rawValue}". Enter a number between ${formatCurrencyAmount(
+          minBuyerPrice,
+          curInfo
+        )} and ${formatCurrencyAmount(100000, curInfo)}.`
+      );
+    }
+    return num;
+  }
+
   async _doLoadFullInventory(requestedPluginIds = null) {
     const config = this.configStore.getConfig();
+    const curInfo = this._getActiveCurrencyInfo(config);
+    const startAccountKey = this.pricingEngine.getActiveAccountCacheKey?.() || null;
     const allPlugins = this.pluginManager.getAll();
-    const enabledPlugins = allPlugins.filter((p) => config.plugins[p.id]?.enabled !== false);
+    const hasExplicitRequest = Array.isArray(requestedPluginIds) && requestedPluginIds.length > 0;
     const targetPlugins = allPlugins.filter((p) => {
-      if (Array.isArray(requestedPluginIds) && requestedPluginIds.length > 0) {
+      if (hasExplicitRequest) {
         return requestedPluginIds.includes(p.id);
       }
-      return enabledPlugins.length > 0 ? config.plugins[p.id]?.enabled !== false : true;
+      return config.plugins[p.id]?.enabled !== false;
     });
+
+    if (targetPlugins.length === 0) {
+      this.lastFullInventory = {
+        loadedAt: new Date().toISOString(),
+        demoMode: config.general.demoMode,
+        items: [],
+        errors: [],
+        summary: {
+          totalItems: 0,
+          totalSlots: 0,
+          uniqueItems: 0,
+          marketableCount: 0,
+          pricedUniqueCount: 0,
+          matchedRuleCount: 0,
+        },
+      };
+      return this.lastFullInventory;
+    }
 
     const items = [];
     const errors = [];
     const loadedAppIds = [];
+    const loadedContexts = [];
 
     logger.info(
       'scanner',
@@ -160,6 +208,7 @@ export class AutoSellerService extends EventEmitter {
           rawItems = await this.steamClient.getInventory(plugin.appId, plugin.contextId);
         }
         loadedAppIds.push(plugin.appId);
+        loadedContexts.push(`${plugin.appId}:${plugin.contextId}`);
       } catch (err) {
         errors.push(`${plugin.name}: ${err.message}`);
         logger.error('scanner', `Failed to load inventory for ${plugin.name}: ${err.message}`);
@@ -169,18 +218,24 @@ export class AutoSellerService extends EventEmitter {
       const parsedItems = rawItems.map((raw) => plugin.parseItem(raw));
       const copyTotals = new Map();
       for (const item of parsedItems) {
+        if (!item.marketable) continue;
         const amt = Math.max(1, Number(item.amount || 1));
         copyTotals.set(item.marketHashName, (copyTotals.get(item.marketHashName) || 0) + amt);
       }
       const unitsSeen = new Map();
       const lookbackDays = pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7;
       const strategy = pluginConfig.pricingStrategy || config.pricing.defaultStrategy || 'week_max';
+      const minFloor = curInfo.decimals === 0 ? 3 : 0.03;
 
       for (const item of parsedItems) {
         const amt = Math.max(1, Number(item.amount || 1));
-        const seenBefore = unitsSeen.get(item.marketHashName) || 0;
-        unitsSeen.set(item.marketHashName, seenBefore + amt);
-        const totalCopies = copyTotals.get(item.marketHashName) || amt;
+        let seenBefore = 0;
+        let totalCopies = amt;
+        if (item.marketable) {
+          seenBefore = unitsSeen.get(item.marketHashName) || 0;
+          unitsSeen.set(item.marketHashName, seenBefore + amt);
+          totalCopies = copyTotals.get(item.marketHashName) || amt;
+        }
 
         const evalResult = plugin.matchesCriteria(item, pluginConfig, {
           copyIndexFromZero: seenBefore,
@@ -203,9 +258,10 @@ export class AutoSellerService extends EventEmitter {
                 lookbackDays,
                 trimOutliers: pluginConfig.trimOutliers ?? config.pricing.trimOutliers ?? false,
                 undercutCents: config.pricing.undercutCents ?? 1,
-                minBuyerPriceUsd: pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? 0.03,
+                minBuyerPriceUsd: pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? minFloor,
               },
-              plugin.publisherFeeRate ?? 0.10
+              plugin.publisherFeeRate ?? 0.10,
+              curInfo
             )
           : null;
 
@@ -246,9 +302,18 @@ export class AutoSellerService extends EventEmitter {
     const uniqueKeys = new Set(items.map((i) => `${i.appId}:${i.marketHashName}`));
 
     // Delete saved price & trend history for items this account no longer owns in cleanly loaded games
-    if (!config.general.demoMode && loadedAppIds.length > 0) {
+    // (only if still on the same account and non-empty inventory returned)
+    const currentAccountKey = this.pricingEngine.getActiveAccountCacheKey?.() || null;
+    if (
+      !config.general.demoMode &&
+      loadedAppIds.length > 0 &&
+      items.length > 0 &&
+      (!startAccountKey || startAccountKey === currentAccountKey)
+    ) {
       this.pricingEngine.pruneUnownedItems({
+        accountKey: startAccountKey || currentAccountKey,
         loadedAppIds,
+        loadedContexts,
         ownedKeys: uniqueKeys,
       });
     }
@@ -316,7 +381,11 @@ export class AutoSellerService extends EventEmitter {
     this.emit('status', this.getStatus());
 
     const config = this.configStore.getConfig();
+    const curInfo = this._getActiveCurrencyInfo(config);
+    const startAccountId = this.steamClient?.activeAccountId ?? null;
+    const startDemoMode = Boolean(config.general.demoMode);
     let completed = 0;
+    let abortedDueToSwitch = false;
 
     logger.info('pricing', `Fetching prices and history for ${queue.length} unique item(s)...`);
 
@@ -327,18 +396,41 @@ export class AutoSellerService extends EventEmitter {
           break;
         }
 
+        const currentCfg = this.configStore.getConfig();
+        if (
+          (this.steamClient?.activeAccountId ?? null) !== startAccountId ||
+          Boolean(currentCfg.general.demoMode) !== startDemoMode
+        ) {
+          abortedDueToSwitch = true;
+          logger.warn('pricing', 'Active Steam account or mode changed — aborting batch price lookup.');
+          break;
+        }
+
         const plugin = this.pluginManager.get(item.pluginId);
-        const pluginConfig = (plugin && config.plugins[plugin.id]) || plugin?.defaultConfig || {};
-        const lookbackDays = pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7;
-        const strategy = pluginConfig.pricingStrategy || config.pricing.defaultStrategy || 'week_max';
+        const pluginConfig = (plugin && currentCfg.plugins[plugin.id]) || plugin?.defaultConfig || {};
+        const lookbackDays = pluginConfig.lookbackDays ?? currentCfg.pricing.lookbackDays ?? 7;
+        const strategy = pluginConfig.pricingStrategy || currentCfg.pricing.defaultStrategy || 'week_max';
         const feeRate = plugin?.publisherFeeRate ?? item.publisherFeeRate ?? 0.10;
+        const minFloor = curInfo.decimals === 0 ? 3 : 0.03;
 
         const marketData = await this.pricingEngine.getMarketData(item.appId, item.marketHashName, {
+          contextId: item.contextId ?? plugin?.contextId ?? null,
           needHistory: true,
           needOverview: true,
           demoPriceHint: item.demoPriceHint || null,
           lookbackDays,
         });
+
+        // Re-verify account/mode after async Steam fetch before mutating inventory view
+        const postCfg = this.configStore.getConfig();
+        if (
+          (this.steamClient?.activeAccountId ?? null) !== startAccountId ||
+          Boolean(postCfg.general.demoMode) !== startDemoMode
+        ) {
+          abortedDueToSwitch = true;
+          logger.warn('pricing', 'Active Steam account or mode changed mid-lookup — discarding stale result.');
+          break;
+        }
 
         const marketSummary = {
           history: marketData.history,
@@ -352,11 +444,12 @@ export class AutoSellerService extends EventEmitter {
           {
             strategy,
             lookbackDays,
-            trimOutliers: pluginConfig.trimOutliers ?? config.pricing.trimOutliers ?? false,
-            undercutCents: config.pricing.undercutCents ?? 1,
-            minBuyerPriceUsd: pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? 0.03,
+            trimOutliers: pluginConfig.trimOutliers ?? postCfg.pricing.trimOutliers ?? false,
+            undercutCents: postCfg.pricing.undercutCents ?? 1,
+            minBuyerPriceUsd: pluginConfig.minBuyerPriceUsd ?? postCfg.pricing.minBuyerPriceUsd ?? minFloor,
           },
-          feeRate
+          feeRate,
+          curInfo
         );
 
         // Update all copies in lastFullInventory
@@ -390,7 +483,7 @@ export class AutoSellerService extends EventEmitter {
         });
       }
 
-      const stopped = this.stopPriceFetchRequested;
+      const stopped = this.stopPriceFetchRequested || abortedDueToSwitch;
       this.emit('priceProgress', {
         current: completed,
         total: queue.length,
@@ -442,8 +535,10 @@ export class AutoSellerService extends EventEmitter {
       const matched = [];
       const skipped = [];
       const errors = [];
+      const curInfo = this._getActiveCurrencyInfo(config);
       const confirmCap = Number(config.confirmation.autoConfirmMaxUsd ?? 1.0);
       const autoConfirmEnabled = Boolean(config.confirmation.autoConfirmEnabled);
+      const minFloor = curInfo.decimals === 0 ? 3 : 0.03;
 
       logger.info(
         'scanner',
@@ -469,10 +564,11 @@ export class AutoSellerService extends EventEmitter {
           continue;
         }
 
-        // Parse items & compute total stack-aware duplicate counts per marketHashName
+        // Parse items & compute total stack-aware duplicate counts across marketable items only
         const parsedItems = rawItems.map((raw) => plugin.parseItem(raw));
         const copyTotals = new Map();
         for (const item of parsedItems) {
+          if (!item.marketable) continue;
           const amt = Math.max(1, Number(item.amount || 1));
           copyTotals.set(item.marketHashName, (copyTotals.get(item.marketHashName) || 0) + amt);
         }
@@ -481,9 +577,13 @@ export class AutoSellerService extends EventEmitter {
         const candidates = [];
         for (const item of parsedItems) {
           const amt = Math.max(1, Number(item.amount || 1));
-          const seenBefore = unitsSeen.get(item.marketHashName) || 0;
-          unitsSeen.set(item.marketHashName, seenBefore + amt);
-          const totalCopies = copyTotals.get(item.marketHashName) || amt;
+          let seenBefore = 0;
+          let totalCopies = amt;
+          if (item.marketable) {
+            seenBefore = unitsSeen.get(item.marketHashName) || 0;
+            unitsSeen.set(item.marketHashName, seenBefore + amt);
+            totalCopies = copyTotals.get(item.marketHashName) || amt;
+          }
 
           const evalResult = plugin.matchesCriteria(item, pluginConfig, {
             copyIndexFromZero: seenBefore,
@@ -518,13 +618,14 @@ export class AutoSellerService extends EventEmitter {
 
         // Fetch pricing for matched candidates (PricingEngine deduplicates & caches per unique marketHashName!)
         const strategy = pluginConfig.pricingStrategy || config.pricing.defaultStrategy || 'week_max';
+        const lookbackDays = pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7;
         const needHistory = strategy.startsWith('week_');
         const needOverview = strategy.startsWith('lowest_') || !needHistory;
         const maxAutoSellUsd = Number(
           pluginConfig.maxAutoSellPriceUsd ?? config.pricing.maxAutoSellPriceUsd ?? 15.0
         );
         const minBuyerUsd = Number(
-          pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? 0.03
+          pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? minFloor
         );
 
         for (const candidate of candidates) {
@@ -532,9 +633,11 @@ export class AutoSellerService extends EventEmitter {
             plugin.appId,
             candidate.marketHashName,
             {
+              contextId: plugin.contextId,
               needHistory,
               needOverview,
               demoPriceHint: candidate.demoPriceHint,
+              lookbackDays,
             }
           );
 
@@ -542,12 +645,13 @@ export class AutoSellerService extends EventEmitter {
             marketData,
             {
               strategy,
-              lookbackDays: pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7,
+              lookbackDays,
               trimOutliers: pluginConfig.trimOutliers ?? config.pricing.trimOutliers ?? false,
               undercutCents: config.pricing.undercutCents ?? 1,
               minBuyerPriceUsd: minBuyerUsd,
             },
-            plugin.publisherFeeRate ?? 0.10
+            plugin.publisherFeeRate ?? 0.10,
+            curInfo
           );
 
           if (!pricing) {
@@ -558,22 +662,34 @@ export class AutoSellerService extends EventEmitter {
             continue;
           }
 
-          const curInfo = getCurrencyInfo(config.general.currency || 1);
-          if (pricing.buyerPaysUsd > maxAutoSellUsd) {
+          const sellQty = Math.max(1, Number(candidate.sellableAmount ?? candidate.amount ?? 1));
+          const totalBuyerUsd = Number((pricing.buyerPaysUsd * sellQty).toFixed(curInfo.decimals ?? 2));
+
+          // Enforce BOTH unit price AND total stack price against maxAutoSellUsd
+          if (pricing.buyerPaysUsd > maxAutoSellUsd || totalBuyerUsd > maxAutoSellUsd) {
+            const reasonText =
+              pricing.buyerPaysUsd > maxAutoSellUsd
+                ? `Price guard: ${formatCurrencyAmount(
+                    pricing.buyerPaysUsd,
+                    curInfo
+                  )} exceeds plugin max auto-sell cap (${formatCurrencyAmount(maxAutoSellUsd, curInfo)})`
+                : `Price guard: stack total ${formatCurrencyAmount(
+                    totalBuyerUsd,
+                    curInfo
+                  )} (${sellQty}x ${formatCurrencyAmount(
+                    pricing.buyerPaysUsd,
+                    curInfo
+                  )}) exceeds plugin max auto-sell cap (${formatCurrencyAmount(maxAutoSellUsd, curInfo)})`;
             skipped.push({
               ...candidate,
               pricing,
-              reasons: [
-                `Price guard: ${formatCurrencyAmount(
-                  pricing.buyerPaysUsd,
-                  curInfo
-                )} exceeds plugin max auto-sell cap (${formatCurrencyAmount(maxAutoSellUsd, curInfo)})`,
-              ],
+              reasons: [reasonText],
             });
             continue;
           }
 
-          const willAutoConfirm = autoConfirmEnabled && pricing.buyerPaysUsd <= confirmCap;
+          const willAutoConfirm =
+            autoConfirmEnabled && pricing.buyerPaysUsd <= confirmCap && totalBuyerUsd <= confirmCap;
           matched.push({
             ...candidate,
             pricing,
@@ -592,7 +708,6 @@ export class AutoSellerService extends EventEmitter {
         }
       }
 
-      const curInfo = getCurrencyInfo(config.general.currency || 1);
       const matchedUnits = matched.reduce(
         (sum, item) => sum + Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)),
         0
@@ -676,6 +791,7 @@ export class AutoSellerService extends EventEmitter {
     }
 
     const config = this.configStore.getConfig();
+    const curInfo = this._getActiveCurrencyInfo(config);
     const dryRun = Boolean(config.general.dryRun);
     const demoMode = Boolean(config.general.demoMode);
     const maxPerRun = Math.max(
@@ -693,6 +809,7 @@ export class AutoSellerService extends EventEmitter {
     this.emit('status', this.getStatus());
 
     const results = [];
+    const succeededLiveSales = [];
     let remainingUnits = maxPerRun;
     let totalUnitsProcessed = 0;
 
@@ -721,10 +838,12 @@ export class AutoSellerService extends EventEmitter {
           Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)),
           remainingUnits
         );
-        const totalBuyerUsd = Number((pricing.buyerPaysUsd * sellQty).toFixed(2));
-        const totalSellerUsd = Number((pricing.sellerReceivesUsd * sellQty).toFixed(2));
+        const totalBuyerUsd = Number((pricing.buyerPaysUsd * sellQty).toFixed(curInfo.decimals ?? 2));
+        const totalSellerUsd = Number((pricing.sellerReceivesUsd * sellQty).toFixed(curInfo.decimals ?? 2));
         const totalSellerCents = pricing.sellerReceivesCents * sellQty;
         const qtySuffix = sellQty > 1 ? ` (x${sellQty.toLocaleString()})` : '';
+        const buyerFmt = formatCurrencyAmount(totalBuyerUsd, curInfo);
+        const sellerFmt = formatCurrencyAmount(totalSellerUsd, curInfo);
 
         if (dryRun) {
           const rec = this.configStore.recordListing({
@@ -732,6 +851,8 @@ export class AutoSellerService extends EventEmitter {
             demo: demoMode,
             pluginId: item.pluginId,
             gameName: item.gameName,
+            appId: item.appId,
+            contextId: item.contextId,
             assetId: item.assetId,
             amount: sellQty,
             marketHashName: `${item.marketHashName}${qtySuffix}`,
@@ -747,9 +868,7 @@ export class AutoSellerService extends EventEmitter {
           totalUnitsProcessed += sellQty;
           logger.info(
             'seller',
-            `[DRY-RUN] Would list "${item.marketHashName}"${qtySuffix} for ${totalBuyerUsd.toFixed(
-              2
-            )} (you receive ${totalSellerUsd.toFixed(2)}) — ${item.confirmationPlan?.label}`
+            `[DRY-RUN] Would list "${item.marketHashName}"${qtySuffix} for ${buyerFmt} (you receive ${sellerFmt}) — ${item.confirmationPlan?.label}`
           );
           continue;
         }
@@ -766,6 +885,8 @@ export class AutoSellerService extends EventEmitter {
             demo: true,
             pluginId: item.pluginId,
             gameName: item.gameName,
+            appId: item.appId,
+            contextId: item.contextId,
             assetId: item.assetId,
             amount: sellQty,
             marketHashName: `${item.marketHashName}${qtySuffix}`,
@@ -782,7 +903,16 @@ export class AutoSellerService extends EventEmitter {
           continue;
         }
 
-        // LIVE Steam Market listing (passes stack amount & total seller cents for commodities)
+        // LIVE Steam Market listing: pre-register expected listing to avoid race with background confirmation polls,
+        // and immediately unregister if Steam returns an error or requiresConfirmation === false!
+        const expectedEntryId = this.confirmationManager.registerExpectedListing?.({
+          marketHashName: item.marketHashName,
+          assetId: item.assetId,
+          buyerPaysUsd: totalBuyerUsd,
+          sellerReceivesUsd: totalSellerUsd,
+          gameName: item.gameName,
+        });
+
         try {
           const sellRes = await this.steamClient.sellMarketItem({
             appId: item.appId,
@@ -792,13 +922,15 @@ export class AutoSellerService extends EventEmitter {
             sellerReceivesCents: totalSellerCents,
           });
 
-          this.confirmationManager.registerExpectedListing({
-            marketHashName: item.marketHashName,
-            assetId: item.assetId,
-            buyerPaysUsd: totalBuyerUsd,
-            sellerReceivesUsd: totalSellerUsd,
-            gameName: item.gameName,
-          });
+          if (sellRes.requiresConfirmation) {
+            if (expectedEntryId && sellRes.listingId) {
+              this.confirmationManager.updateExpectedListing?.(expectedEntryId, {
+                listingId: sellRes.listingId,
+              });
+            }
+          } else if (expectedEntryId) {
+            this.confirmationManager.unregisterExpectedListing?.(expectedEntryId);
+          }
 
           const status = sellRes.requiresConfirmation ? 'pending_confirmation' : 'listed';
           const rec = this.configStore.recordListing({
@@ -806,6 +938,8 @@ export class AutoSellerService extends EventEmitter {
             demo: false,
             pluginId: item.pluginId,
             gameName: item.gameName,
+            appId: item.appId,
+            contextId: item.contextId,
             assetId: item.assetId,
             amount: sellQty,
             marketHashName: `${item.marketHashName}${qtySuffix}`,
@@ -817,22 +951,32 @@ export class AutoSellerService extends EventEmitter {
             status,
           });
           results.push(rec);
+          succeededLiveSales.push({
+            appId: item.appId,
+            contextId: item.contextId,
+            assetId: item.assetId,
+            amount: sellQty,
+            marketHashName: item.marketHashName,
+          });
           remainingUnits -= sellQty;
           totalUnitsProcessed += sellQty;
           logger.success(
             'seller',
-            `Listed "${item.marketHashName}"${qtySuffix} for ${totalBuyerUsd.toFixed(
-              2
-            )} (net ${totalSellerUsd.toFixed(2)})${
+            `Listed "${item.marketHashName}"${qtySuffix} for ${buyerFmt} (net ${sellerFmt})${
               sellRes.requiresConfirmation ? ' — awaiting mobile confirmation' : ''
             }`
           );
         } catch (err) {
+          if (expectedEntryId) {
+            this.confirmationManager.unregisterExpectedListing?.(expectedEntryId);
+          }
           const rec = this.configStore.recordListing({
             dryRun: false,
             demo: false,
             pluginId: item.pluginId,
             gameName: item.gameName,
+            appId: item.appId,
+            contextId: item.contextId,
             assetId: item.assetId,
             amount: sellQty,
             marketHashName: `${item.marketHashName}${qtySuffix}`,
@@ -853,14 +997,12 @@ export class AutoSellerService extends EventEmitter {
       if (!dryRun && !demoMode && results.some((r) => r.status === 'pending_confirmation')) {
         logger.info('confirm', 'Triggering confirmation check for newly submitted listings...');
         await sleep(1500);
-        await this.confirmationManager.checkAndProcess().catch(() => {});
+        await this.confirmationManager.checkAndProcess({ waitIfBusy: true }).catch(() => {});
       }
 
-      if (!dryRun && !demoMode) {
-        const succeeded = results.filter((r) => r.status === 'listed' || r.status === 'pending_confirmation');
-        if (succeeded.length > 0) {
-          this._applyLiveSalesToInventory(succeeded);
-        }
+      if (!dryRun && !demoMode && succeededLiveSales.length > 0) {
+        this._applyLiveSalesToInventory(succeededLiveSales);
+        this._applyLiveSalesToLastScan(succeededLiveSales);
       }
 
       return {
@@ -878,6 +1020,86 @@ export class AutoSellerService extends EventEmitter {
   }
 
   /**
+   * Decrement / remove sold items from lastScanResult so re-running /api/sell cannot double-sell stale scans.
+   */
+  _applyLiveSalesToLastScan(soldRecords) {
+    if (!this.lastScanResult || !Array.isArray(this.lastScanResult.matched)) return;
+
+    const soldByKey = new Map();
+    for (const rec of soldRecords) {
+      const k = `${rec.appId}:${rec.contextId}:${rec.assetId}`;
+      const qty = Math.max(1, Number(rec.amount || 1));
+      soldByKey.set(k, (soldByKey.get(k) || 0) + qty);
+    }
+
+    const nextMatched = [];
+    for (const item of this.lastScanResult.matched) {
+      const k = `${item.appId}:${item.contextId}:${item.assetId}`;
+      const soldQty = soldByKey.get(k) || 0;
+      if (soldQty > 0) {
+        const remainingAmount = Math.max(0, Number(item.amount || 1) - soldQty);
+        const remainingSellable = Math.max(0, Number(item.sellableAmount ?? item.amount ?? 1) - soldQty);
+        if (remainingAmount > 0 && remainingSellable > 0) {
+          nextMatched.push({
+            ...item,
+            amount: remainingAmount,
+            sellableAmount: Math.min(remainingAmount, remainingSellable),
+          });
+        }
+      } else {
+        nextMatched.push(item);
+      }
+    }
+
+    const matchedUnits = nextMatched.reduce(
+      (sum, item) => sum + Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)),
+      0
+    );
+    const totalBuyerUsd = Number(
+      nextMatched
+        .reduce(
+          (sum, item) =>
+            sum +
+            (item.pricing?.buyerPaysUsd || 0) * Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)),
+          0
+        )
+        .toFixed(2)
+    );
+    const totalSellerUsd = Number(
+      nextMatched
+        .reduce(
+          (sum, item) =>
+            sum +
+            (item.pricing?.sellerReceivesUsd || 0) *
+              Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)),
+          0
+        )
+        .toFixed(2)
+    );
+    const autoConfirmUnits = nextMatched
+      .filter((m) => m.confirmationPlan?.mode === 'auto_confirm')
+      .reduce((sum, item) => sum + Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)), 0);
+    const heldUnits = nextMatched
+      .filter((m) => m.confirmationPlan?.mode === 'hold_for_review')
+      .reduce((sum, item) => sum + Math.max(1, Number(item.sellableAmount ?? item.amount ?? 1)), 0);
+
+    this.lastScanResult = {
+      ...this.lastScanResult,
+      matched: nextMatched,
+      summary: {
+        ...this.lastScanResult.summary,
+        matchedCount: matchedUnits,
+        matchedStacks: nextMatched.length,
+        autoConfirmCount: autoConfirmUnits,
+        heldCount: heldUnits,
+        totalBuyerUsd,
+        totalSellerUsd,
+      },
+    };
+    this.emit('scanComplete', this.lastScanResult);
+  }
+
+  /**
    * Update local cached inventory quantities after LIVE listings succeed,
    * and immediately delete saved price/trend history for any item now at 0 owned.
    */
@@ -890,22 +1112,28 @@ export class AutoSellerService extends EventEmitter {
       const aid = String(rec.assetId || '');
       const qty = Math.max(1, Number(rec.amount || 1));
       if (aid) {
-        soldByAsset.set(aid, (soldByAsset.get(aid) || 0) + qty);
+        const compositeKey = `${rec.appId}:${rec.contextId}:${aid}`;
+        soldByAsset.set(compositeKey, (soldByAsset.get(compositeKey) || 0) + qty);
       }
     }
 
     const nextItems = [];
     for (const item of this.lastFullInventory.items) {
-      const soldQty = soldByAsset.get(String(item.assetId)) || 0;
+      const compositeKey = `${item.appId}:${item.contextId}:${item.assetId}`;
+      const soldQty = soldByAsset.get(compositeKey) || 0;
       if (soldQty > 0) {
         const key = `${item.appId}:${item.marketHashName}`;
         touchedItems.set(key, { appId: item.appId, marketHashName: item.marketHashName });
         const remaining = Math.max(0, Number(item.amount || 1) - soldQty);
         if (remaining > 0) {
+          const nextSellable = Math.min(
+            remaining,
+            Math.max(0, Number(item.sellableAmount || 0) - soldQty)
+          );
           nextItems.push({
             ...item,
             amount: remaining,
-            sellableAmount: Math.min(remaining, Number(item.sellableAmount || 0)),
+            sellableAmount: nextSellable,
           });
         }
       } else {
@@ -946,14 +1174,15 @@ export class AutoSellerService extends EventEmitter {
   }
 
   /**
-   * Build confirmation plan metadata for a buyer price.
+   * Build confirmation plan metadata enforcing BOTH unit price AND total stack price against confirmCap.
    */
-  _buildConfirmationPlan(buyerPaysUsd) {
+  _buildConfirmationPlan(unitBuyerUsd, totalBuyerUsd = unitBuyerUsd) {
     const config = this.configStore.getConfig();
-    const curInfo = getCurrencyInfo(config.general.currency || 1);
+    const curInfo = this._getActiveCurrencyInfo(config);
     const autoConfirmEnabled = Boolean(config.confirmation.autoConfirmEnabled);
-    const confirmCap = Number(config.confirmation.autoConfirmMaxUsd || 1.0);
-    const willAutoConfirm = autoConfirmEnabled && buyerPaysUsd <= confirmCap;
+    const confirmCap = Number(config.confirmation.autoConfirmMaxUsd ?? 1.0);
+    const willAutoConfirm =
+      autoConfirmEnabled && unitBuyerUsd <= confirmCap && totalBuyerUsd <= confirmCap;
     return willAutoConfirm
       ? {
           mode: 'auto_confirm',
@@ -974,7 +1203,7 @@ export class AutoSellerService extends EventEmitter {
     pluginId = 'banana',
     targetItemName = '',
     pricingMode = 'fixed',
-    fixedPriceUsd = 0.03,
+    fixedPriceUsd = null,
     keepAtLeast = 0,
   } = {}) {
     const cleanName = String(targetItemName || '').trim();
@@ -987,25 +1216,43 @@ export class AutoSellerService extends EventEmitter {
     }
 
     const allPlugins = this.pluginManager.getAll();
-    const targetPlugins =
-      pluginId && pluginId !== 'all'
-        ? allPlugins.filter((p) => p.id === pluginId)
-        : allPlugins;
+    const isAllPlugins = !pluginId || pluginId === 'all';
+    const targetPlugins = isAllPlugins ? allPlugins : allPlugins.filter((p) => p.id === pluginId);
 
     if (targetPlugins.length === 0) {
       throw new Error(`Game plugin "${pluginId}" not found.`);
     }
 
-    const curInfo = getCurrencyInfo(config.general.currency || 1);
+    const curInfo = this._getActiveCurrencyInfo(config);
+    const minFloor = curInfo.decimals === 0 ? 3 : 0.03;
+
+    // Validate fixedPriceUsd up-front so empty/0/NaN/out-of-range inputs ALWAYS fail fast!
+    if (pricingMode === 'fixed') {
+      const refPlugin = !isAllPlugins ? targetPlugins[0] : null;
+      const refPluginCfg = refPlugin ? config.plugins[refPlugin.id] || refPlugin.defaultConfig || {} : {};
+      const minFixed = Number(
+        refPluginCfg.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? minFloor
+      );
+      this._validateFixedBuyerPrice(fixedPriceUsd, minFixed, curInfo);
+    }
+
     const wantedLower = cleanName.toLowerCase();
     const prepared = [];
 
     for (const plugin of targetPlugins) {
       let rawItems = [];
-      if (config.general.demoMode) {
-        rawItems = typeof plugin.getDemoInventory === 'function' ? plugin.getDemoInventory() : [];
-      } else {
-        rawItems = await this.steamClient.getInventory(plugin.appId, plugin.contextId);
+      try {
+        if (config.general.demoMode) {
+          rawItems = typeof plugin.getDemoInventory === 'function' ? plugin.getDemoInventory() : [];
+        } else {
+          rawItems = await this.steamClient.getInventory(plugin.appId, plugin.contextId);
+        }
+      } catch (err) {
+        if (isAllPlugins) {
+          logger.warn('scanner', `Skipped ${plugin.name} during specific-item lookup: ${err.message}`);
+          continue;
+        }
+        throw err;
       }
 
       const parsed = rawItems
@@ -1018,22 +1265,27 @@ export class AutoSellerService extends EventEmitter {
       const keep = Math.max(0, Math.round(Number(keepAtLeast || 0)));
       if (totalOwned <= keep) continue;
 
+      const pluginConfig = config.plugins[plugin.id] || plugin.defaultConfig || {};
       const feeRate = plugin.publisherFeeRate ?? 0.10;
+      const minBuyerUsd = Number(pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? minFloor);
+      const maxAutoSellUsd = Number(
+        pluginConfig.maxAutoSellPriceUsd ?? config.pricing.maxAutoSellPriceUsd ?? 15.0
+      );
       let pricing = null;
 
       if (pricingMode === 'fixed') {
-        const clamped = Math.max(0.03, Number(fixedPriceUsd || 0.03));
-        const breakdown = calculateSellerPriceFromBuyer(usdToCents(clamped), feeRate);
+        const validatedBuyerPrice = this._validateFixedBuyerPrice(fixedPriceUsd, minBuyerUsd, curInfo);
+        const breakdown = calculateSellerPriceFromBuyer(usdToCents(validatedBuyerPrice), feeRate, curInfo);
         pricing = {
           strategy: 'fixed',
           basisLabel: `Fixed ${formatCurrencyAmount(breakdown.buyerPaysUsd, curInfo)}`,
           ...breakdown,
         };
       } else {
-        const pluginConfig = config.plugins[plugin.id] || plugin.defaultConfig || {};
         const strategy = pluginConfig.pricingStrategy || config.pricing.defaultStrategy || 'week_max';
         const lookbackDays = pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7;
         const marketData = await this.pricingEngine.getMarketData(plugin.appId, parsed[0].marketHashName, {
+          contextId: plugin.contextId,
           needHistory: strategy.startsWith('week_'),
           needOverview: true,
           demoPriceHint: parsed[0].demoPriceHint || null,
@@ -1046,13 +1298,26 @@ export class AutoSellerService extends EventEmitter {
             lookbackDays,
             trimOutliers: pluginConfig.trimOutliers ?? config.pricing.trimOutliers ?? false,
             undercutCents: config.pricing.undercutCents ?? 1,
-            minBuyerPriceUsd: pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? 0.03,
+            minBuyerPriceUsd: minBuyerUsd,
           },
-          feeRate
+          feeRate,
+          curInfo
         );
       }
 
       if (!pricing) continue;
+
+      // In auto pricing mode, enforce maxAutoSellPriceUsd on unit price!
+      if (pricingMode !== 'fixed' && pricing.buyerPaysUsd > maxAutoSellUsd) {
+        logger.warn(
+          'scanner',
+          `Skipped "${parsed[0].marketHashName}" (${plugin.shortName}): auto price ${formatCurrencyAmount(
+            pricing.buyerPaysUsd,
+            curInfo
+          )} exceeds max auto-sell cap (${formatCurrencyAmount(maxAutoSellUsd, curInfo)}).`
+        );
+        continue;
+      }
 
       let unitsSeen = 0;
       for (const item of parsed) {
@@ -1061,6 +1326,21 @@ export class AutoSellerService extends EventEmitter {
         unitsSeen += amt;
         const sellableAmount = Math.max(0, amt - keepInStack);
         if (sellableAmount <= 0) continue;
+
+        const stackTotalBuyerUsd = Number(
+          (pricing.buyerPaysUsd * sellableAmount).toFixed(curInfo.decimals ?? 2)
+        );
+        // In auto pricing mode, also enforce maxAutoSellPriceUsd on stack total!
+        if (pricingMode !== 'fixed' && stackTotalBuyerUsd > maxAutoSellUsd) {
+          logger.warn(
+            'scanner',
+            `Skipped stack of ${sellableAmount}x "${item.marketHashName}" (${plugin.shortName}): stack total ${formatCurrencyAmount(
+              stackTotalBuyerUsd,
+              curInfo
+            )} exceeds max auto-sell cap (${formatCurrencyAmount(maxAutoSellUsd, curInfo)}).`
+          );
+          continue;
+        }
 
         prepared.push({
           ...item,
@@ -1071,7 +1351,7 @@ export class AutoSellerService extends EventEmitter {
           gameShortName: plugin.shortName || plugin.name,
           gameIcon: plugin.icon || 'APP',
           pricing,
-          confirmationPlan: this._buildConfirmationPlan(pricing.buyerPaysUsd),
+          confirmationPlan: this._buildConfirmationPlan(pricing.buyerPaysUsd, stackTotalBuyerUsd),
         });
       }
     }
@@ -1098,15 +1378,28 @@ export class AutoSellerService extends EventEmitter {
     }
 
     const invItems = this.lastFullInventory?.items || [];
-    const curInfo = getCurrencyInfo(config.general.currency || 1);
+    const curInfo = this._getActiveCurrencyInfo(config);
+    const minFloor = curInfo.decimals === 0 ? 3 : 0.03;
     const prepared = [];
     let totalRequestedUnits = 0;
 
     for (const req of requests) {
       const appId = Number(req.appId);
       const marketHashName = String(req.marketHashName || '').trim();
-      const desiredQty = Math.max(1, Math.round(Number(req.quantity || 1)));
       if (!appId || !marketHashName) continue;
+
+      const rawQty = req.quantity;
+      const desiredQty = Number(rawQty);
+      if (
+        rawQty === '' ||
+        rawQty === null ||
+        rawQty === undefined ||
+        !Number.isFinite(desiredQty) ||
+        !Number.isInteger(desiredQty) ||
+        desiredQty < 1
+      ) {
+        throw new Error(`Invalid quantity "${rawQty}" for "${marketHashName}". Must be a positive integer.`);
+      }
 
       const matchingStacks = invItems.filter(
         (i) => i.marketable && Number(i.appId) === appId && i.marketHashName === marketHashName
@@ -1117,13 +1410,15 @@ export class AutoSellerService extends EventEmitter {
 
       const first = matchingStacks[0];
       const plugin = this.pluginManager.get(first.pluginId);
+      const pluginConfig = (plugin && config.plugins[plugin.id]) || plugin?.defaultConfig || {};
       const feeRate = plugin?.publisherFeeRate ?? first.publisherFeeRate ?? 0.10;
+      const minBuyerUsd = Number(pluginConfig.minBuyerPriceUsd ?? config.pricing.minBuyerPriceUsd ?? minFloor);
       const pricingMode = String(req.pricingMode || 'fixed');
       let pricing = null;
 
       if (pricingMode === 'fixed') {
-        const buyerPrice = Math.max(0.03, Number(req.fixedPriceUsd || 0.03));
-        const breakdown = calculateSellerPriceFromBuyer(usdToCents(buyerPrice), feeRate);
+        const buyerPrice = this._validateFixedBuyerPrice(req.fixedPriceUsd, minBuyerUsd, curInfo);
+        const breakdown = calculateSellerPriceFromBuyer(usdToCents(buyerPrice), feeRate, curInfo);
         pricing = {
           strategy: 'fixed',
           basisLabel: `Fixed ${formatCurrencyAmount(breakdown.buyerPaysUsd, curInfo)}`,
@@ -1131,8 +1426,9 @@ export class AutoSellerService extends EventEmitter {
         };
       } else {
         const strategy = pricingMode === 'lowest_match' ? 'lowest_match' : 'week_max';
-        const lookbackDays = config.pricing.lookbackDays ?? 7;
+        const lookbackDays = pluginConfig.lookbackDays ?? config.pricing.lookbackDays ?? 7;
         const marketData = await this.pricingEngine.getMarketData(appId, marketHashName, {
+          contextId: first.contextId ?? plugin?.contextId ?? null,
           needHistory: strategy.startsWith('week_'),
           needOverview: true,
           demoPriceHint: first.demoPriceHint || null,
@@ -1143,11 +1439,12 @@ export class AutoSellerService extends EventEmitter {
           {
             strategy,
             lookbackDays,
-            trimOutliers: false,
+            trimOutliers: pluginConfig.trimOutliers ?? config.pricing.trimOutliers ?? false,
             undercutCents: config.pricing.undercutCents ?? 1,
-            minBuyerPriceUsd: 0.03,
+            minBuyerPriceUsd: minBuyerUsd,
           },
-          feeRate
+          feeRate,
+          curInfo
         );
         if (!pricing) {
           throw new Error(`Could not fetch Steam price for "${marketHashName}". Pick a fixed price instead.`);
@@ -1159,12 +1456,13 @@ export class AutoSellerService extends EventEmitter {
         if (remainingForReq <= 0) break;
         const avail = Math.max(1, Number(stack.amount || 1));
         const take = Math.min(avail, remainingForReq);
+        const stackTotalBuyerUsd = Number((pricing.buyerPaysUsd * take).toFixed(curInfo.decimals ?? 2));
         prepared.push({
           ...stack,
           amount: avail,
           sellableAmount: take,
           pricing,
-          confirmationPlan: this._buildConfirmationPlan(pricing.buyerPaysUsd),
+          confirmationPlan: this._buildConfirmationPlan(pricing.buyerPaysUsd, stackTotalBuyerUsd),
         });
         remainingForReq -= take;
         totalRequestedUnits += take;

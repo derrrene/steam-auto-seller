@@ -12,6 +12,51 @@ for arg in "$@"; do
   esac
 done
 
+escape_desktop_exec_arg() {
+  local s="$1" out='"' i c
+  # Per XDG Desktop Entry Spec: desktop string unescapes \\ first, then Exec quoted arg unescapes \, ", $, `, and %%
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      '\') out+='\\\\' ;;
+      '"') out+='\\"' ;;
+      '$') out+='\\$' ;;
+      '`') out+='\\`' ;;
+      '%') out+='%%' ;;
+      *)   out+="$c" ;;
+    esac
+  done
+  printf '%s"' "$out"
+}
+
+escape_desktop_string() {
+  local s="$1" out='' i c
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      '\') out+='\\' ;;
+      *)   out+="$c" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+copy_tree_preserving_user_data() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  mkdir -p "$dst_dir"
+  local entry base
+  shopt -s dotglob nullglob
+  for entry in "$src_dir"/*; do
+    base="$(basename "$entry")"
+    if [[ ("$base" == "data" || "$base" == "logs") && -e "$dst_dir/$base" ]]; then
+      continue
+    fi
+    cp -a "$entry" "$dst_dir/"
+  done
+  shopt -u dotglob nullglob
+}
+
 echo "===================================================="
 echo "   Steam Community Market Auto-Seller (Linux)       "
 echo "===================================================="
@@ -53,7 +98,7 @@ echo "Environment : $([[ $HAS_GUI -eq 1 ]] && echo 'Desktop GUI' || echo 'Headle
 # 1. Use current folder if already inside the repo, otherwise download to $INSTALL_DIR
 TARGET_DIR=""
 if [[ -f "./package.json" ]] && grep -q '"name"[[:space:]]*:[[:space:]]*"steam-auto-seller"' ./package.json; then
-  TARGET_DIR="$(pwd)"
+  TARGET_DIR="$(pwd -P)"
   echo "==> Using local folder: $TARGET_DIR"
 else
   TARGET_DIR="$INSTALL_DIR"
@@ -62,46 +107,132 @@ else
     if [[ -d "$TARGET_DIR/.git" ]]; then
       echo "Updating existing repo..."
       git -C "$TARGET_DIR" pull --ff-only
+    elif [[ -d "$TARGET_DIR" ]] && [[ -n "$(ls -A "$TARGET_DIR" 2>/dev/null || true)" ]]; then
+      echo "Existing non-git folder detected; updating files while preserving data/..."
+      TMP_CLONE="$(mktemp -d /tmp/steam-auto-seller-clone.XXXXXX)"
+      trap 'rm -rf "$TMP_CLONE"' EXIT
+      git clone "https://github.com/$REPO_SLUG.git" "$TMP_CLONE"
+      copy_tree_preserving_user_data "$TMP_CLONE" "$TARGET_DIR"
+      rm -rf "$TMP_CLONE"
+      trap - EXIT
     else
       mkdir -p "$(dirname "$TARGET_DIR")"
       git clone "https://github.com/$REPO_SLUG.git" "$TARGET_DIR"
     fi
   else
-    TMP_TAR="$(mktemp /tmp/steam-auto-seller.XXXXXX.tar.gz)"
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+      echo "ERROR: Neither git, curl, nor wget is installed. Please install curl or git and re-run." >&2
+      exit 1
+    fi
+    # No suffix after XXXXXX so BusyBox/Alpine/BSD mktemp works cleanly
+    TMP_TAR="$(mktemp /tmp/steam-auto-seller.XXXXXX)"
     TMP_DIR="$(mktemp -d /tmp/steam-auto-seller-extract.XXXXXX)"
     trap 'rm -rf "$TMP_TAR" "$TMP_DIR"' EXIT
     echo "Downloading archive from GitHub..."
-    curl -fsSL "https://github.com/$REPO_SLUG/archive/refs/heads/main.tar.gz" -o "$TMP_TAR"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL "https://github.com/$REPO_SLUG/archive/refs/heads/main.tar.gz" -o "$TMP_TAR"
+    else
+      wget -qO "$TMP_TAR" "https://github.com/$REPO_SLUG/archive/refs/heads/main.tar.gz"
+    fi
     tar -xzf "$TMP_TAR" -C "$TMP_DIR"
     INNER_DIR="$(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    mkdir -p "$TARGET_DIR"
-    cp -a "$INNER_DIR"/. "$TARGET_DIR"/
+    if [[ -z "$INNER_DIR" || ! -d "$INNER_DIR" ]]; then
+      echo "ERROR: Downloaded archive did not contain an application folder." >&2
+      exit 1
+    fi
+    copy_tree_preserving_user_data "$INNER_DIR" "$TARGET_DIR"
 
     # Record installed commit SHA so the in-app updater works on non-Git archive installs too
-    LATEST_SHA="$(curl -fsSL -H 'User-Agent: steam-auto-seller' "https://api.github.com/repos/$REPO_SLUG/commits/main" 2>/dev/null | sed -n 's/.*"sha"[[:space:]]*:[[:space:]]*"\([a-f0-9]\{7\}\).*/\1/p' | head -n 1 || true)"
+    LATEST_SHA=""
+    if command -v curl >/dev/null 2>&1; then
+      LATEST_SHA="$(curl -fsSL -H 'User-Agent: steam-auto-seller' "https://api.github.com/repos/$REPO_SLUG/commits/main" 2>/dev/null | sed -n 's/.*"sha"[[:space:]]*:[[:space:]]*"\([a-f0-9]\{7\}\).*/\1/p' | head -n 1 || true)"
+    fi
     if [[ -n "$LATEST_SHA" ]]; then
       mkdir -p "$TARGET_DIR/data"
       chmod 700 "$TARGET_DIR/data"
       printf '%s' "$LATEST_SHA" > "$TARGET_DIR/data/.installed-commit"
+      chmod 600 "$TARGET_DIR/data/.installed-commit"
     fi
+    rm -rf "$TMP_TAR" "$TMP_DIR"
+    trap - EXIT
   fi
 fi
 
-# 1b. Auto-restore backed-up settings & encrypted accounts from a prior uninstall
+# Ensure private permissions on data/ and logs/
+mkdir -p "$TARGET_DIR/data" "$TARGET_DIR/logs"
+chmod 700 "$TARGET_DIR/data" "$TARGET_DIR/logs"
+
+# 1b. Atomic auto-restore of backed-up settings & encrypted vault/accounts from a prior uninstall
 if [[ -d "$BACKUP_DIR" ]]; then
   RESTORED=0
-  mkdir -p "$TARGET_DIR/data"
-  chmod 700 "$TARGET_DIR/data"
-  for fname in config.json secrets.json .key history.json; do
-    if [[ -f "$BACKUP_DIR/$fname" && ! -f "$TARGET_DIR/data/$fname" ]]; then
-      cp -f "$BACKUP_DIR/$fname" "$TARGET_DIR/data/$fname"
-      chmod 600 "$TARGET_DIR/data/$fname"
+  RESTORE_INCOMPLETE=0
+  DATA_DIR="$TARGET_DIR/data"
+
+  copy_verified_restore() {
+    local src="$1"
+    local dst="$2"
+    cp -f "$src" "$dst"
+    chmod 600 "$dst"
+    cmp -s "$src" "$dst"
+  }
+
+  if [[ -f "$BACKUP_DIR/vault.json" ]]; then
+    if [[ ! -f "$DATA_DIR/vault.json" ]]; then
+      copy_verified_restore "$BACKUP_DIR/vault.json" "$DATA_DIR/vault.json"
       RESTORED=$((RESTORED + 1))
+    else
+      RESTORE_INCOMPLETE=1
+    fi
+  elif [[ -f "$BACKUP_DIR/secrets.json" && -f "$BACKUP_DIR/.key" ]]; then
+    # Legacy (secrets.json, .key) MUST ONLY be restored as an atomic pair when neither exists in data/
+    if [[ ! -f "$DATA_DIR/vault.json" && ! -f "$DATA_DIR/secrets.json" && ! -f "$DATA_DIR/.key" ]]; then
+      if copy_verified_restore "$BACKUP_DIR/secrets.json" "$DATA_DIR/secrets.json" && \
+         copy_verified_restore "$BACKUP_DIR/.key" "$DATA_DIR/.key"; then
+        RESTORED=$((RESTORED + 2))
+      else
+        rm -f "$DATA_DIR/secrets.json" "$DATA_DIR/.key"
+        echo "ERROR: Failed atomic restore of legacy secrets.json/.key pair; backup preserved at $BACKUP_DIR." >&2
+        exit 1
+      fi
+    else
+      RESTORE_INCOMPLETE=1
+    fi
+  elif [[ -f "$BACKUP_DIR/secrets.json" || -f "$BACKUP_DIR/.key" ]]; then
+    RESTORE_INCOMPLETE=1
+  fi
+
+  for fname in config.json history.json; do
+    if [[ -f "$BACKUP_DIR/$fname" ]]; then
+      if [[ ! -f "$DATA_DIR/$fname" ]]; then
+        copy_verified_restore "$BACKUP_DIR/$fname" "$DATA_DIR/$fname"
+        RESTORED=$((RESTORED + 1))
+      else
+        RESTORE_INCOMPLETE=1
+      fi
     fi
   done
-  if [[ "$RESTORED" -gt 0 ]]; then
+
+  ALL_PRESENT=1
+  if [[ "$RESTORE_INCOMPLETE" -eq 1 ]]; then
+    ALL_PRESENT=0
+  else
+    for fname in vault.json secrets.json .key config.json history.json; do
+      if [[ -f "$BACKUP_DIR/$fname" ]]; then
+        if [[ ! -f "$DATA_DIR/$fname" ]] || ! cmp -s "$BACKUP_DIR/$fname" "$DATA_DIR/$fname"; then
+          ALL_PRESENT=0
+          break
+        fi
+      fi
+    done
+  fi
+
+  if [[ "$RESTORED" -gt 0 && "$ALL_PRESENT" -eq 1 ]]; then
     rm -rf "$BACKUP_DIR"
     echo "==> Restored $RESTORED saved settings/account file(s) from previous uninstall backup."
+  elif [[ "$RESTORED" -gt 0 ]]; then
+    echo "==> Restored $RESTORED file(s); kept backup at $BACKUP_DIR because existing files were already in data/."
+  elif [[ "$RESTORE_INCOMPLETE" -eq 1 ]]; then
+    echo "==> Existing data/ files kept; previous uninstall backup preserved at $BACKUP_DIR."
   fi
 fi
 
@@ -110,12 +241,22 @@ echo "==> Checking for Node.js..."
 if ! command -v node >/dev/null 2>&1; then
   echo "Node.js not found for $OS_PRETTY ($OS_ID)."
   SUDO=""
-  if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+  if [[ "$(id -u)" -ne 0 ]]; then
+    if command -v sudo >/dev/null 2>&1; then
+      SUDO="sudo"
+    else
+      echo "ERROR: Root privileges or sudo are required to install Node.js automatically." >&2
+      echo "Please install Node.js 18+ manually (https://nodejs.org/ or nvm) and re-run." >&2
+      exit 1
+    fi
+  fi
+
   if [[ "$OS_ID" == "alpine" ]] && command -v apk >/dev/null 2>&1; then
     echo "Installing Node.js via apk..."
     $SUDO apk add --no-cache nodejs npm
   elif command -v apt-get >/dev/null 2>&1; then
     echo "Installing Node.js via apt-get..."
+    echo "Note: Older Debian/Ubuntu repos may ship Node.js < 18. If so, install Node 20 LTS via NodeSource or nvm."
     $SUDO apt-get update && $SUDO apt-get install -y nodejs npm
   elif command -v dnf >/dev/null 2>&1; then
     echo "Installing Node.js via dnf..."
@@ -136,9 +277,10 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-if [[ "$NODE_MAJOR" -lt 18 ]]; then
+if [[ ! "$NODE_MAJOR" =~ ^[0-9]+$ || "$NODE_MAJOR" -lt 18 ]]; then
   echo "ERROR: Node.js 18+ is required (found $(node -v) on $OS_PRETTY)." >&2
-  echo "On older/legacy Linux distros, install Node.js 20 LTS via nvm: https://github.com/nvm-sh/nvm" >&2
+  echo "Your distro's default repository provided Node.js < 18." >&2
+  echo "Install Node.js 20 LTS via NodeSource (https://deb.nodesource.com/) or nvm (https://github.com/nvm-sh/nvm), then re-run this installer." >&2
   exit 1
 fi
 echo "Found Node.js $(node -v)"
@@ -146,7 +288,11 @@ echo "Found Node.js $(node -v)"
 # 3. Install npm dependencies
 echo "==> Installing npm dependencies..."
 cd "$TARGET_DIR"
-npm install --no-audit --no-fund
+if [[ -f "$TARGET_DIR/package-lock.json" ]]; then
+  npm ci --no-audit --no-fund
+else
+  npm install --no-audit --no-fund
+fi
 chmod +x "$TARGET_DIR/start.sh" "$TARGET_DIR/install.sh" "$TARGET_DIR/uninstall.sh" 2>/dev/null || true
 
 # 4. Install icon and .desktop launchers (skipped automatically on headless Linux servers)
@@ -160,12 +306,21 @@ if [[ "$HAS_GUI" -eq 1 || -d "${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     cp -f "$TARGET_DIR/public/favicon.png" "$ICON_DIR/steam-auto-seller.png"
   fi
 
+  EXEC_START="$(escape_desktop_exec_arg "$TARGET_DIR/start.sh")"
+  EXEC_UNINSTALL="$(escape_desktop_exec_arg "$TARGET_DIR/uninstall.sh")"
+  PATH_ESCAPED="$(escape_desktop_string "$TARGET_DIR")"
+
+  UNINSTALL_TERMINAL="true"
+  if command -v zenity >/dev/null 2>&1 || command -v kdialog >/dev/null 2>&1; then
+    UNINSTALL_TERMINAL="false"
+  fi
+
   DESKTOP_ENTRY="[Desktop Entry]
 Type=Application
 Name=Steam Auto-Seller
 Comment=Local Steam Community Market Auto-Seller & Inventory Viewer
-Exec=$TARGET_DIR/start.sh
-Path=$TARGET_DIR
+Exec=$EXEC_START
+Path=$PATH_ESCAPED
 Icon=steam-auto-seller
 Terminal=false
 Categories=Utility;Game;
@@ -183,10 +338,10 @@ Categories=Utility;Game;
 Type=Application
 Name=Uninstall Steam Auto-Seller
 Comment=Remove Steam Auto-Seller and optionally keep settings & accounts
-Exec=$TARGET_DIR/uninstall.sh
+Exec=$EXEC_UNINSTALL
 Path=/tmp
 Icon=user-trash
-Terminal=false
+Terminal=$UNINSTALL_TERMINAL
 Categories=Utility;
 "
   printf '%s' "$UNINSTALL_ENTRY" > "$APP_DIR/steam-auto-seller-uninstall.desktop"
@@ -196,7 +351,7 @@ Categories=Utility;
     update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
   fi
 else
-  echo "==> Headless Linux detected — skipping GUI desktop icons (use $TARGET_DIR/start.sh --no-browser)."
+  echo "==> Headless Linux detected - skipping GUI desktop icons (use $TARGET_DIR/start.sh --no-browser)."
 fi
 
 echo ""

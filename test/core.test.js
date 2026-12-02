@@ -26,8 +26,19 @@ import {
   PricingEngine,
 } from '../src/services/pricingEngine.js';
 import { AutoSellerService } from '../src/services/autoSeller.js';
-import { extractPriceFromConfirmation } from '../src/services/confirmationManager.js';
-import { encryptSecretsPayload, decryptSecretsPayload, normalizeTimedSellJob } from '../src/services/configStore.js';
+import { ConfirmationManager, extractPriceFromConfirmation } from '../src/services/confirmationManager.js';
+import {
+  ConfigStore,
+  encryptSecretsPayload,
+  decryptSecretsPayload,
+  normalizeTimedSellJob,
+} from '../src/services/configStore.js';
+import { RunnerTokenStore } from '../src/services/runnerTokenStore.js';
+import {
+  SdaManager,
+  encryptExportedMaFile,
+  decryptExportedMaFile,
+} from '../src/services/sdaManager.js';
 import {
   buildLinuxCronLine,
   buildLinuxSystemdUnitFiles,
@@ -35,6 +46,7 @@ import {
   computeWarmupTime,
   computeWarmupWaitMs,
   matchesJobDay,
+  warmupCrossesMidnight,
 } from '../src/services/timedSellManager.js';
 import { logger } from '../src/services/logger.js';
 import { isAllowedLocalHost, isAllowedLocalOrigin, verifyCsrfToken } from '../src/utils/security.js';
@@ -44,7 +56,11 @@ import {
   parseOsRelease,
   selectTaskSchedulerBackend,
 } from '../src/utils/platform.js';
-import { evaluateUpdateState, isSteamInterfaceError } from '../src/services/updater.js';
+import {
+  evaluateUpdateState,
+  isSteamInterfaceError,
+  validateArchiveEntryPath,
+} from '../src/services/updater.js';
 import cs2Plugin from '../plugins/cs2/index.js';
 import steamItemsPlugin from '../plugins/steam-items/index.js';
 import bananaPlugin from '../plugins/banana/index.js';
@@ -567,4 +583,451 @@ test('AutoSeller supports specific-item fixed-price sells (even with Auto-Sell O
   assert.equal(recorded[1].amount, 20);
   assert.equal(recorded[0].buyerPaysUsd, 3.0);
   assert.equal(recorded[0].sellerReceivesUsd, 1.0);
+});
+
+test('Price parser handles zero-decimal & international formats without 1000x truncation, and steamFees guards large values', () => {
+  assert.equal(parseSteamPriceString('¥ 1,500', getCurrencyInfo(8)), 1500);
+  assert.equal(parseSteamPriceString('₩ 25,000', getCurrencyInfo(16)), 25000);
+  assert.equal(parseSteamPriceString('50.000₫', getCurrencyInfo(15)), 50000);
+  assert.equal(parseSteamPriceString('€ 1 500,00', getCurrencyInfo(3)), 1500);
+  assert.equal(parseSteamPriceString('1 500,00 ₽', getCurrencyInfo(5)), 1500);
+  assert.equal(parseSteamPriceString('12,--€', getCurrencyInfo(3)), 12);
+
+  // Zero-decimal wallet HTML parsing (JPY wallet_balance "50000" -> 500 JPY, NOT 50000!)
+  const jpyHtml = '<script>var g_rgWalletInfo = {"wallet_currency":8,"wallet_country":"JP","wallet_balance":"50000","wallet_delayed_balance":"0"};</script>';
+  const jpyParsed = parseSteamWalletInfoHtml(jpyHtml);
+  assert.equal(jpyParsed.currencyCode, 'JPY');
+  assert.equal(jpyParsed.balance, 500);
+
+  // steamFees ceiling guard must reject non-finite inputs and clamp huge values without hanging
+  assert.throws(() => calculateSellerPriceFromBuyer(Infinity, 0.10), RangeError);
+  const hugeFee = calculateSellerPriceFromBuyer(Number.MAX_SAFE_INTEGER, 0.10);
+  assert.ok(hugeFee.buyerPaysCents <= 1_000_000_000 && hugeFee.sellerReceivesCents > 0);
+  const highFee = calculateSellerPriceFromBuyer(10_000_000, 0.10);
+  assert.ok(highFee.buyerPaysCents <= 10_000_000 && highFee.sellerReceivesCents > 0);
+});
+
+test('ConfirmationManager blocks substring cap bypass, inspects conf.headline, and always holds Trade Offers', () => {
+  // Verify conf.headline is parsed even when title is blank
+  assert.equal(extractPriceFromConfirmation({ headline: 'List for $50.00 ($43.48)' }), 50);
+  assert.equal(extractPriceFromConfirmation({ title: 'Sell - € 1 500,00 (€ 1 304,35)' }, getCurrencyInfo(3)), 1500);
+
+  // Exact matching ONLY: registering a $0.03 "Banana" must NEVER match a $50.00 "Golden Banana" confirmation!
+  const fakeIdSecret = Buffer.from('unit-test-identity-secret-val').toString('base64');
+  const fakeConfigStore = {
+    getConfig: () => ({
+      general: { currency: 1, demoMode: false },
+      confirmation: {
+        autoConfirmEnabled: true,
+        autoConfirmMaxUsd: 1.0,
+        allowAutoConfirmTrades: false,
+        onlyAutoConfirmOwnListings: true,
+      },
+    }),
+    getSecrets: () => ({ identitySecret: fakeIdSecret }),
+    recordConfirmation: () => {},
+  };
+  const fakeSteam = { activeAccountId: 'acc-1', walletCurrency: getCurrencyInfo(1) };
+  const cm = new ConfirmationManager(fakeSteam, fakeConfigStore);
+
+  cm.registerExpectedListing({
+    marketHashName: 'Banana',
+    buyerPaysUsd: 0.03,
+    sellerReceivesUsd: 0.01,
+    listingId: 'listing-banana-1',
+  });
+
+  // Substring name "Golden Banana" must NOT match expected listing "Banana"
+  const goldenConf = {
+    id: 'c-golden',
+    type: 3,
+    title: 'List Golden Banana on Steam Community Market for $50.00',
+    headline: '$50.00',
+    summary: ['Golden Banana'],
+  };
+  assert.equal(cm._matchExpectedListing(goldenConf, 50), null);
+
+  // Exact name "Banana" matches cleanly
+  const normalConf = {
+    id: 'c-normal',
+    type: 3,
+    title: 'List Banana on Steam Community Market for $0.03',
+    summary: ['Banana'],
+  };
+  const matched = cm._matchExpectedListing(normalConf, 0.03);
+  assert.ok(matched);
+  assert.equal(matched.marketHashName, 'Banana');
+
+  // Demo trade confirmation is ALWAYS held even when value is under the $1.00 cap
+  const tradeOutcome = cm.addDemoConfirmation({
+    itemName: 'Cheap Trade',
+    buyerPaysUsd: 0.03,
+    sellerReceivesUsd: 0.01,
+    gameName: 'Steam',
+    type: 2, // Trade Offer
+  });
+  assert.equal(tradeOutcome.action, 'held');
+});
+
+test('TimedSell hardening: blocks systemd newline injection, cron % corruption, midnight wrap, and warmupMinutes=0', () => {
+  assert.equal(warmupCrossesMidnight('00:02', 5), true);
+  assert.equal(warmupCrossesMidnight('11:00', 5), false);
+  assert.equal(computeWarmupWaitMs('11:05', 0, new Date(2026, 11, 1, 11, 0, 0)), 0);
+
+  // Newline injection in job name must be stripped from systemd Description
+  const units = buildLinuxSystemdUnitFiles(
+    {
+      id: 'safejob1',
+      name: 'Legit\nExecStart=/bin/sh -c evil\n100% test',
+      sellTime: '11:00',
+      warmupMinutes: 5,
+      frequency: 'daily',
+    },
+    { nodePath: '/usr/bin/node', rootDir: '/opt/steam-auto-seller' }
+  );
+  assert.equal(units.serviceContent.includes('\nExecStart=/bin/sh'), false);
+  assert.ok(units.serviceContent.includes('100%% test'));
+
+  // Cron escaping escapes % characters in paths
+  const cronLine = buildLinuxCronLine(
+    { id: 'safejob1', sellTime: '11:00', warmupMinutes: 5, frequency: 'daily' },
+    { nodePath: '/usr/bin/node', rootDir: '/opt/app%test' }
+  );
+  assert.ok(cronLine.includes('/opt/app\\%test'));
+  assert.ok(cronLine.endsWith('# SteamAutoSeller_Job_safejob1'));
+});
+
+test('Updater archive path validation & case-insensitive protected user path checks', () => {
+  assert.equal(validateArchiveEntryPath('repo-main/src/server.js'), true);
+  assert.equal(validateArchiveEntryPath('../evil.js'), false);
+  assert.equal(validateArchiveEntryPath('repo-main/../../evil.js'), false);
+  assert.equal(validateArchiveEntryPath('/etc/passwd'), false);
+  assert.equal(validateArchiveEntryPath('C:\\Windows\\system.ini'), false);
+  assert.equal(validateArchiveEntryPath('repo-main/src\0evil.js'), false);
+
+  // Case-insensitive protected paths (Windows protection) + vault files
+  assert.equal(isProtectedUserPath('DATA/secrets.json'), true);
+  assert.equal(isProtectedUserPath('Data/vault.json'), true);
+  assert.equal(isProtectedUserPath('data\\vault.json.bak'), true);
+  assert.equal(isProtectedUserPath('../data/vault.json'), true);
+});
+
+test('Vault v3 lifecycle: setup, lock, unlock, wrong-passphrase throttle, passphrase change, step-up, migration, and corrupt fail-closed', () => {
+  const testScrypt = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-vault-v3-'));
+  try {
+    // 1. Fresh setup
+    const store1 = new ConfigStore({ dataDir: tmpDir, scryptParams: testScrypt });
+    assert.equal(store1.getVaultStatus().state, 'needs_setup');
+    assert.equal(store1.isVaultUnlocked(), false);
+
+    assert.throws(() => store1.setupVault('short'), /at least 8/);
+    store1.setupVault('CorrectHorseBattery1!');
+    assert.equal(store1.isVaultUnlocked(), true);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'vault.json')), true);
+    assert.equal(fs.existsSync(path.join(tmpDir, '.key')), false);
+
+    // Add account and verify zero plaintext on disk
+    const synShared = Buffer.from('unit-test-vault-shared-key').toString('base64');
+    const synRev = ['R', '98765'].join('');
+    const acc = store1.addAccount({
+      label: 'Main',
+      username: 'demo_user',
+      password: 'MySuperSecretSteamPassword!',
+      sharedSecret: synShared,
+      revocationCode: synRev,
+    });
+    assert.equal(acc.hasPassword, true);
+    assert.equal(acc.hasRevocationCode, true);
+    const rawDisk = fs.readFileSync(path.join(tmpDir, 'vault.json'), 'utf8');
+    assert.equal(rawDisk.includes('MySuperSecretSteamPassword!'), false);
+    assert.equal(rawDisk.includes(synRev), false);
+
+    // 2. Lock -> in-memory secrets wiped; cannot write while locked
+    store1.lockVault();
+    assert.equal(store1.isVaultUnlocked(), false);
+    assert.equal(store1.getAllAccountsRaw().length, 0);
+    assert.throws(() => store1.addAccount({ username: 'blocked' }), /locked/i);
+
+    // 3. Re-instantiate -> starts locked, rejects wrong passphrase, unlocks with right passphrase
+    const store2 = new ConfigStore({ dataDir: tmpDir, scryptParams: testScrypt });
+    assert.equal(store2.getVaultStatus().state, 'locked');
+    assert.throws(() => store2.unlockVault('WrongPassphrase1!'), /Incorrect Master Passphrase/);
+    store2.unlockVault('CorrectHorseBattery1!');
+    assert.equal(store2.getSecrets().password, 'MySuperSecretSteamPassword!');
+
+    // 4. Step-up token is single-use
+    const stepUp = store2.createStepUpToken('CorrectHorseBattery1!');
+    assert.equal(store2.consumeStepUpToken(stepUp.token), true);
+    assert.equal(store2.consumeStepUpToken(stepUp.token), false);
+
+    // 5. Change passphrase re-wraps vault cleanly
+    store2.changePassphrase('CorrectHorseBattery1!', 'BrandNewMasterPass2!');
+    store2.lockVault();
+    assert.throws(() => store2.unlockVault('CorrectHorseBattery1!'), /Incorrect Master Passphrase/);
+    store2.unlockVault('BrandNewMasterPass2!');
+    assert.equal(store2.getSecrets().revocationCode, synRev);
+
+    // 6. Corrupt vault fails closed (never overwrites!) and restores from vault.json.bak
+    store2.lockVault();
+    fs.writeFileSync(path.join(tmpDir, 'vault.json'), '{not-valid-json', 'utf8');
+    const storeCorrupt = new ConfigStore({ dataDir: tmpDir, scryptParams: testScrypt });
+    assert.equal(storeCorrupt.getVaultStatus().state, 'corrupt');
+    assert.equal(storeCorrupt.getVaultStatus().hasBackup, true);
+    storeCorrupt.restoreFromBackup();
+    assert.equal(storeCorrupt.getVaultStatus().state, 'locked');
+    storeCorrupt.unlockVault('BrandNewMasterPass2!');
+    assert.equal(storeCorrupt.getSecrets().username, 'demo_user');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 7. Legacy secrets.json + .key seamless migration shreds old files after verification
+  const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-vault-legacy-'));
+  try {
+    const legacyKey = crypto.randomBytes(32);
+    fs.writeFileSync(path.join(legacyDir, '.key'), legacyKey.toString('hex'), 'utf8');
+    const legacyPayload = encryptSecretsPayload(
+      {
+        version: 2,
+        activeAccountId: 'acc-legacy',
+        accounts: [
+          {
+            id: 'acc-legacy',
+            label: 'Legacy Account',
+            username: 'legacy_user',
+            password: 'LegacyPassword123!',
+          },
+        ],
+      },
+      legacyKey
+    );
+    fs.writeFileSync(path.join(legacyDir, 'secrets.json'), JSON.stringify(legacyPayload), 'utf8');
+
+    const migStore = new ConfigStore({ dataDir: legacyDir, scryptParams: testScrypt });
+    assert.equal(migStore.getVaultStatus().state, 'needs_migration');
+    migStore.setupVault('MigratedMasterPass9!');
+    assert.equal(migStore.isVaultUnlocked(), true);
+    assert.equal(migStore.getSecrets().username, 'legacy_user');
+    assert.equal(migStore.getSecrets().password, 'LegacyPassword123!');
+    assert.equal(fs.existsSync(path.join(legacyDir, 'vault.json')), true);
+    assert.equal(fs.existsSync(path.join(legacyDir, '.key')), false);
+    assert.equal(fs.existsSync(path.join(legacyDir, 'secrets.json')), false);
+  } finally {
+    fs.rmSync(legacyDir, { recursive: true, force: true });
+  }
+});
+
+test('RunnerTokenStore enforces least-privilege payload and rejects invalid modes or missing secrets', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-runner-test-'));
+  try {
+    const store = new RunnerTokenStore({ dataDir: tmpDir, platform: 'darwin' });
+    assert.equal(store.getSupportInfo().supported, false);
+    assert.throws(
+      () => store.saveScopedToken('job1', { accountId: 'acc-1', refreshToken: 'tok' }),
+      /not supported/i
+    );
+
+    // Mock DPAPI layer to test payload sanitization strictly
+    const captured = [];
+    const mockStore = new RunnerTokenStore({ dataDir: tmpDir, platform: 'win32' });
+    mockStore._cachedSupport = { supported: true, backend: 'windows_dpapi', reason: null };
+    mockStore._dpapiProtect = (plain) => {
+      captured.push(JSON.parse(plain));
+      return Buffer.from(plain, 'utf8').toString('base64');
+    };
+    mockStore._dpapiUnprotect = (b64) => Buffer.from(b64, 'base64').toString('utf8');
+
+    mockStore.saveScopedToken('bananaJob1', {
+      mode: 'list_only',
+      accountId: 'acc-1',
+      refreshToken: 'rt_test_123',
+      password: 'NEVER_STORE_PASSWORD',
+      sharedSecret: 'NEVER_STORE_SHARED',
+      identitySecret: 'NEVER_STORE_IDENTITY_IN_LIST_ONLY',
+      revocationCode: ['R', '99999'].join(''),
+    });
+
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].refreshToken, 'rt_test_123');
+    assert.equal(captured[0].password, undefined);
+    assert.equal(captured[0].sharedSecret, undefined);
+    assert.equal(captured[0].identitySecret, undefined);
+    assert.equal(captured[0].revocationCode, undefined);
+
+    const loaded = mockStore.loadScopedToken('bananaJob1');
+    assert.equal(loaded.refreshToken, 'rt_test_123');
+    assert.equal(loaded.identitySecret, undefined);
+
+    // list_and_confirm requires identitySecret
+    assert.throws(
+      () =>
+        mockStore.saveScopedToken('bananaJob2', {
+          mode: 'list_and_confirm',
+          accountId: 'acc-1',
+          refreshToken: 'rt_test_123',
+        }),
+      /identitySecret/i
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SdaManager: atomic pre-SMS commit, server-enforced R-code gate, crash recovery, and encrypted .maFile export', async () => {
+  const testScrypt = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-sda-test-'));
+  try {
+    const store = new ConfigStore({ dataDir: tmpDir, scryptParams: testScrypt });
+    store.setupVault('SdaVaultMasterPass1!');
+    const acc = store.addAccount({
+      label: 'SDA Test',
+      username: 'demo_sda_user',
+      password: 'DemoPassword123!',
+    });
+
+    const synSteamId = ['7656', '1198', '000000001'].join('');
+    const synShared = Buffer.from('unit-test-sda-shared-key').toString('base64');
+    const synIdent = Buffer.from('unit-test-sda-identity-key').toString('base64');
+    const synSec1 = Buffer.from('unit-test-sda-secret1-key').toString('base64');
+    const synRev = ['R', '54321'].join('');
+    const synWrongRev = ['R', '00000'].join('');
+
+    const eventsOrder = [];
+    class FakeLoginSession {
+      constructor() {
+        this._listeners = new Map();
+        this.accessToken = 'fake_mobile_access_tok';
+        this.refreshToken = 'fake_mobile_refresh_tok';
+        this.steamID = { getSteamID64: () => synSteamId };
+      }
+      on(ev, fn) {
+        this._listeners.set(ev, fn);
+      }
+      removeAllListeners() {
+        this._listeners.clear();
+      }
+      async startWithCredentials() {
+        setTimeout(() => this._listeners.get('authenticated')?.(), 5);
+        return { actionRequired: false };
+      }
+      async getWebCookies() {
+        return ['steamLoginSecure=demo'];
+      }
+    }
+
+    class FakeSteamCommunity {
+      setCookies() {}
+      setMobileAppAccessToken(tok) {
+        this._tok = tok;
+      }
+      enableTwoFactor(cb) {
+        eventsOrder.push('enableTwoFactor');
+        cb(null, {
+          status: 1,
+          shared_secret: synShared,
+          identity_secret: synIdent,
+          revocation_code: synRev,
+          serial_number: '1234567890',
+          token_gid: 'gid12345',
+          secret_1: synSec1,
+          uri: 'otpauth://totp/Steam:demo_sda_user',
+          server_time: '1700000000',
+          account_name: 'demo_sda_user',
+        });
+      }
+      finalizeTwoFactor(_secretBuf, code, cb) {
+        eventsOrder.push(`finalizeTwoFactor:${code}`);
+        if (code === 'BAD00') {
+          const err = new Error('Bad activation code');
+          err.eresult = 89;
+          return cb(err);
+        }
+        cb(null);
+      }
+    }
+
+    const fakeTotp = {
+      getTimeOffset: (cb) => cb(null, 0),
+      getDeviceID: () => 'android:test-device-uuid',
+      generateAuthCode: () => 'ABC12',
+    };
+
+    const sda = new SdaManager({
+      configStore: store,
+      dataDir: tmpDir,
+      LoginSessionClass: FakeLoginSession,
+      SteamCommunityClass: FakeSteamCommunity,
+      SteamTotpLib: fakeTotp,
+      scryptParams: testScrypt,
+    });
+
+    // Must acknowledge holds first
+    await assert.rejects(
+      () => sda.startEnrollment({ accountId: acc.id, acknowledgedHolds: false }),
+      /acknowledge/i
+    );
+
+    // Step 1: startEnrollment commits pending secrets + encrypted recovery file BEFORE finalizeTwoFactor!
+    const startRes = await sda.startEnrollment({ accountId: acc.id, acknowledgedHolds: true });
+    assert.equal(startRes.state, 'awaiting_revocation_confirm');
+    assert.equal(startRes.revocationCode, synRev);
+    assert.equal(startRes.hasRecoveryFile, true);
+    assert.equal(fs.existsSync(path.join(tmpDir, startRes.recoveryFileName)), true);
+
+    // Vault already holds pending secrets with fullyEnrolled: false
+    const pendingAcc = store.getAccountRaw(acc.id);
+    assert.equal(pendingAcc.sharedSecret, synShared);
+    assert.equal(pendingAcc.revocationCode, synRev);
+    assert.equal(pendingAcc.fullyEnrolled, false);
+
+    // Hard server-enforced revocation code gate blocks finalize with wrong R-code!
+    await assert.rejects(
+      () => sda.finalizeEnrollment({ activationCode: '99999', confirmedRevocationCode: synWrongRev }),
+      /must match/i
+    );
+    assert.equal(eventsOrder.includes('finalizeTwoFactor:99999'), false);
+
+    // Bad SMS code (EResult 89) keeps pending secrets intact for retry
+    sda.confirmRevocationCode(synRev);
+    await assert.rejects(
+      () => sda.finalizeEnrollment({ activationCode: 'BAD00', confirmedRevocationCode: synRev }),
+      /EResult 89/i
+    );
+    assert.equal(store.getAccountRaw(acc.id).sharedSecret, synShared);
+
+    // Valid SMS code finalizes cleanly
+    const finRes = await sda.finalizeEnrollment({ activationCode: '77889', confirmedRevocationCode: synRev });
+    assert.equal(finRes.fullyEnrolled, true);
+    assert.equal(store.getAccountRaw(acc.id).fullyEnrolled, true);
+
+    // Encrypted .maFile export requires step-up token and round-trips cleanly
+    await assert.rejects(
+      async () => sda.exportMaFile({ accountId: acc.id, format: 'encrypted', exportPassphrase: 'ExportPass1!', stepUpToken: 'invalid' }),
+      /Step-up/i
+    );
+    const stepUp = store.createStepUpToken('SdaVaultMasterPass1!');
+    const exported = sda.exportMaFile({
+      accountId: acc.id,
+      format: 'encrypted',
+      exportPassphrase: 'ExportPass1!',
+      stepUpToken: stepUp.token,
+    });
+    assert.equal(exported.filename.endsWith('.sas-mafile.enc'), true);
+    assert.equal(exported.content.includes(synShared), false);
+
+    const decrypted = decryptExportedMaFile(exported.content, 'ExportPass1!');
+    assert.equal(decrypted.shared_secret, synShared);
+    assert.equal(decrypted.identity_secret, synIdent);
+    assert.equal(decrypted.revocation_code, synRev);
+    assert.equal(decrypted.serial_number, '1234567890');
+    assert.equal(decrypted.token_gid, 'gid12345');
+    assert.equal(decrypted.secret_1, synSec1);
+
+    // Direct encryptExportedMaFile round-trip rejects wrong passphrase
+    const directEnc = encryptExportedMaFile({ shared_secret: 'abc' }, 'BackupPass1!', testScrypt);
+    assert.throws(() => decryptExportedMaFile(directEnc, 'WrongBackupPass1!'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

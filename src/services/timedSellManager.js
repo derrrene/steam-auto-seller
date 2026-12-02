@@ -14,6 +14,69 @@ const ROOT_DIR = path.resolve(__dirname, '../..');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const JOB_ID_RE = /^[a-zA-Z0-9_-]{3,40}$/;
+
+export function assertValidJobId(jobId) {
+  const id = String(jobId ?? '').trim();
+  if (!JOB_ID_RE.test(id)) {
+    throw new Error(`Invalid timed sell job ID "${jobId}" (must match /^[a-zA-Z0-9_-]{3,40}$/).`);
+  }
+  return id;
+}
+
+function parseTimeToMinutes(hhmm, fallbackMins = 11 * 60) {
+  const [hh, mm] = String(hhmm || '').split(':').map(Number);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm)) return fallbackMins;
+  return ((Math.floor(hh) % 24) + 24) % 24 * 60 + (((Math.floor(mm) % 60) + 60) % 60);
+}
+
+/**
+ * Return true if subtracting warmupMinutes from sellTime crosses midnight backward
+ * (e.g. sellTime "00:02", warmupMinutes 5 -> warmup "23:57" on the previous day).
+ */
+export function warmupCrossesMidnight(sellTime = '11:00', warmupMinutes = 5) {
+  const sellMins = parseTimeToMinutes(sellTime);
+  const offset = Math.max(0, Math.min(60, Number(warmupMinutes) || 0));
+  if (offset === 0) return false;
+  const warmupMins = ((sellMins - offset) % 1440 + 1440) % 1440;
+  return warmupMins > sellMins;
+}
+
+function computeNextWarmupDate(warmupHHMM, now = new Date()) {
+  const [hh, mm] = String(warmupHHMM).split(':').map(Number);
+  const target = new Date(now.getTime());
+  target.setHours(Number.isFinite(hh) ? hh : 11, Number.isFinite(mm) ? mm : 0, 0, 0);
+  if (target.getTime() <= now.getTime()) {
+    target.setDate(target.getDate() + 1);
+  }
+  return target;
+}
+
+function sanitizeSystemdDescription(value, fallback) {
+  const clean = String(value || '')
+    .replace(/[\r\n\x00-\x1f\x7f]/g, ' ')
+    .trim();
+  return (clean || fallback).replace(/%/g, '%%');
+}
+
+function escapeSystemdPath(p) {
+  return String(p || '')
+    .replace(/[\r\n\x00-\x1f\x7f]/g, '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/%/g, '%%');
+}
+
+function escapeCronShellArg(value) {
+  const clean = String(value || '').replace(/[\r\n\x00-\x1f\x7f]/g, '');
+  const singleQuoted = `'${clean.replace(/'/g, "'\\''")}'`;
+  return singleQuoted.replace(/%/g, '\\%');
+}
+
+function buildCronMarkerRegex(safeId) {
+  return new RegExp(`# SteamAutoSeller_Job_${safeId}\\s*$`);
+}
+
 /**
  * Compute HH:MM warmup start time given a target HH:MM sell time and warmupMinutes.
  * Example: computeWarmupTime("11:00", 5) -> "10:55"
@@ -30,9 +93,14 @@ export function computeWarmupTime(sellTime = '11:00', warmupMinutes = 5) {
 
 /**
  * Compute milliseconds from `now` until `sellTime` today if we woke up early during the warmup window.
- * If sellTime is already reached (or passed within 2 minutes), returns 0 so selling begins immediately.
+ * If warmupMinutes <= 0 or sellTime is already reached, returns 0 so selling begins immediately.
  */
 export function computeWarmupWaitMs(sellTime = '11:00', warmupMinutes = 5, now = new Date()) {
+  const numericWarmup = Number(warmupMinutes);
+  if (Number.isFinite(numericWarmup) && numericWarmup <= 0) {
+    return 0;
+  }
+
   const [hh, mm] = String(sellTime).split(':').map(Number);
   if (!Number.isFinite(hh) || !Number.isFinite(mm)) return 0;
 
@@ -46,7 +114,8 @@ export function computeWarmupWaitMs(sellTime = '11:00', warmupMinutes = 5, now =
     diffMs = target.getTime() - now.getTime();
   }
 
-  const maxWarmupMs = Math.max(1, Number(warmupMinutes) || 5) * 60 * 1000 + 90 * 1000;
+  const effectiveWarmup = Number.isFinite(numericWarmup) ? numericWarmup : 5;
+  const maxWarmupMs = effectiveWarmup * 60 * 1000 + 90 * 1000;
   if (diffMs > 0 && diffMs <= maxWarmupMs) {
     return diffMs;
   }
@@ -54,7 +123,7 @@ export function computeWarmupWaitMs(sellTime = '11:00', warmupMinutes = 5, now =
 }
 
 /**
- * Check whether today's weekday matches a job's frequency.
+ * Check whether a target sell date's weekday matches a job's frequency.
  */
 export function matchesJobDay(frequency, date = new Date()) {
   const day = date.getDay(); // 0 = Sun, 6 = Sat
@@ -64,29 +133,34 @@ export function matchesJobDay(frequency, date = new Date()) {
 }
 
 export function getWindowsTaskName(jobId) {
-  const safe = String(jobId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const safe = assertValidJobId(jobId);
   return `SteamAutoSeller_Job_${safe}`;
 }
 
 export function getLinuxUnitBaseName(jobId) {
-  const safe = String(jobId || '').replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase();
+  const safe = assertValidJobId(jobId).toLowerCase();
   return `steam-auto-seller-job-${safe}`;
 }
 
 /**
  * Build safe schtasks.exe arguments for registering a Timed Sell job on Windows.
  */
-export function buildWindowsSchtasksArgs(job, commandString) {
+export function buildWindowsSchtasksArgs(job, commandString, { now = new Date() } = {}) {
   const taskName = getWindowsTaskName(job.id);
   const startTime = computeWarmupTime(job.sellTime, job.warmupMinutes);
+  const crossesMidnight = warmupCrossesMidnight(job.sellTime, job.warmupMinutes);
 
   const args = ['/Create', '/TN', taskName, '/TR', commandString, '/ST', startTime, '/F'];
   if (job.frequency === 'weekdays') {
-    args.push('/SC', 'WEEKLY', '/D', 'MON,TUE,WED,THU,FRI');
+    args.push('/SC', 'WEEKLY', '/D', crossesMidnight ? 'SUN,MON,TUE,WED,THU' : 'MON,TUE,WED,THU,FRI');
   } else if (job.frequency === 'weekends') {
-    args.push('/SC', 'WEEKLY', '/D', 'SAT,SUN');
+    args.push('/SC', 'WEEKLY', '/D', crossesMidnight ? 'FRI,SAT' : 'SAT,SUN');
   } else if (job.frequency === 'once') {
-    args.push('/SC', 'ONCE');
+    const targetDate = computeNextWarmupDate(startTime, now);
+    const sd = `${String(targetDate.getMonth() + 1).padStart(2, '0')}/${String(
+      targetDate.getDate()
+    ).padStart(2, '0')}/${targetDate.getFullYear()}`;
+    args.push('/SC', 'ONCE', '/SD', sd);
   } else {
     args.push('/SC', 'DAILY');
   }
@@ -100,43 +174,45 @@ export function buildLinuxSystemdUnitFiles(
   job,
   { nodePath = process.execPath, rootDir = ROOT_DIR, now = new Date() } = {}
 ) {
-  const baseName = getLinuxUnitBaseName(job.id);
-  const safeId = String(job.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeId = assertValidJobId(job.id);
+  const baseName = getLinuxUnitBaseName(safeId);
   const warmup = computeWarmupTime(job.sellTime, job.warmupMinutes);
+  const crossesMidnight = warmupCrossesMidnight(job.sellTime, job.warmupMinutes);
   const [hh, mm] = warmup.split(':');
 
   let onCalendar = `*-*-* ${hh}:${mm}:00`;
   if (job.frequency === 'weekdays') {
-    onCalendar = `Mon..Fri *-*-* ${hh}:${mm}:00`;
+    onCalendar = `${crossesMidnight ? 'Sun..Thu' : 'Mon..Fri'} *-*-* ${hh}:${mm}:00`;
   } else if (job.frequency === 'weekends') {
-    onCalendar = `Sat,Sun *-*-* ${hh}:${mm}:00`;
+    onCalendar = `${crossesMidnight ? 'Fri,Sat' : 'Sat,Sun'} *-*-* ${hh}:${mm}:00`;
   } else if (job.frequency === 'once') {
-    const target = new Date(now.getTime());
-    target.setHours(Number(hh), Number(mm), 0, 0);
-    if (target.getTime() <= now.getTime()) {
-      target.setDate(target.getDate() + 1);
-    }
+    const target = computeNextWarmupDate(warmup, now);
     const yyyy = target.getFullYear();
     const mo = String(target.getMonth() + 1).padStart(2, '0');
     const dd = String(target.getDate()).padStart(2, '0');
     onCalendar = `${yyyy}-${mo}-${dd} ${hh}:${mm}:00`;
   }
 
+  const safeDesc = sanitizeSystemdDescription(job.name, safeId);
+  const safeRootDir = escapeSystemdPath(rootDir);
+  const safeNodePath = escapeSystemdPath(nodePath);
   const serverJs = path.posix.join(String(rootDir).replace(/\\/g, '/'), 'src', 'server.js');
+  const safeServerJs = escapeSystemdPath(serverJs);
+
   const serviceContent = [
     '[Unit]',
-    `Description=Steam Auto-Seller Timed Job (${job.name || safeId})`,
+    `Description=Steam Auto-Seller Timed Job (${safeDesc})`,
     '',
     '[Service]',
     'Type=oneshot',
-    `WorkingDirectory=${rootDir}`,
-    `ExecStart="${nodePath}" "${serverJs}" --run-job ${safeId}`,
+    `WorkingDirectory="${safeRootDir}"`,
+    `ExecStart="${safeNodePath}" "${safeServerJs}" --run-job ${safeId}`,
     '',
   ].join('\n');
 
   const timerContent = [
     '[Unit]',
-    `Description=Schedule for Steam Auto-Seller Timed Job (${job.name || safeId})`,
+    `Description=Schedule for Steam Auto-Seller Timed Job (${safeDesc})`,
     '',
     '[Timer]',
     `OnCalendar=${onCalendar}`,
@@ -160,14 +236,35 @@ export function buildLinuxSystemdUnitFiles(
 /**
  * Build a crontab line fallback for Linux systems without systemd --user.
  */
-export function buildLinuxCronLine(job, { nodePath = process.execPath, rootDir = ROOT_DIR } = {}) {
-  const safeId = String(job.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+export function buildLinuxCronLine(
+  job,
+  { nodePath = process.execPath, rootDir = ROOT_DIR, now = new Date() } = {}
+) {
+  const safeId = assertValidJobId(job.id);
   const marker = getWindowsTaskName(safeId);
   const warmup = computeWarmupTime(job.sellTime, job.warmupMinutes);
+  const crossesMidnight = warmupCrossesMidnight(job.sellTime, job.warmupMinutes);
   const [hh, mm] = warmup.split(':').map((n) => String(Number(n)));
-  const dow = job.frequency === 'weekdays' ? '1-5' : job.frequency === 'weekends' ? '0,6' : '*';
+
+  let dom = '*';
+  let month = '*';
+  let dow = '*';
+  if (job.frequency === 'once') {
+    const target = computeNextWarmupDate(warmup, now);
+    dom = String(target.getDate());
+    month = String(target.getMonth() + 1);
+    dow = '*';
+  } else if (job.frequency === 'weekdays') {
+    dow = crossesMidnight ? '0-4' : '1-5';
+  } else if (job.frequency === 'weekends') {
+    dow = crossesMidnight ? '5,6' : '0,6';
+  }
+
   const serverJs = path.posix.join(String(rootDir).replace(/\\/g, '/'), 'src', 'server.js');
-  return `${mm} ${hh} * * ${dow} cd "${rootDir}" && "${nodePath}" "${serverJs}" --run-job ${safeId} >/dev/null 2>&1 # ${marker}`;
+  const qRoot = escapeCronShellArg(rootDir);
+  const qNode = escapeCronShellArg(nodePath);
+  const qServer = escapeCronShellArg(serverJs);
+  return `${mm} ${hh} ${dom} ${month} ${dow} cd ${qRoot} && ${qNode} ${qServer} --run-job ${safeId} >/dev/null 2>&1 # ${marker}`;
 }
 
 function writeCrontabText(text) {
@@ -187,20 +284,35 @@ function writeCrontabText(text) {
 }
 
 export class TimedSellManager extends EventEmitter {
-  constructor({ configStore, steamClient, autoSeller, confirmationManager, onAutoShutdown }) {
+  constructor({
+    configStore,
+    steamClient,
+    autoSeller,
+    confirmationManager,
+    runnerTokenStore = null,
+    onAutoShutdown,
+  }) {
     super();
     this.configStore = configStore;
     this.steamClient = steamClient;
     this.autoSeller = autoSeller;
     this.confirmationManager = confirmationManager;
+    this.runnerTokenStore = runnerTokenStore;
     this.onAutoShutdown = onAutoShutdown;
 
     this.activeRun = null;
+    this._isShuttingDown = false;
     this.cancelRequested = false;
     this.ticker = null;
-    this.lastTriggeredMinuteByJob = new Map();
+    this.lastTriggeredDateByJob = new Map(); // jobId -> sellDateKey (YYYY-M-D)
+    this.pendingQueue = []; // [{ jobId, launchedForJob, skipWarmupWait }]
     this.taskSyncStatus = new Map(); // jobId -> { synced, taskName, warmupTime, error }
     this.platformInfo = null;
+
+    if (this.autoSeller) {
+      this.autoSeller.isExternalJobActive = () => Boolean(this.activeRun || this._isShuttingDown);
+    }
+
     detectPlatformInfo()
       .then((info) => {
         this.platformInfo = info;
@@ -209,16 +321,24 @@ export class TimedSellManager extends EventEmitter {
   }
 
   getState() {
-    const jobs = this.configStore.getTimedSells().map((j) => ({
-      ...j,
-      warmupTime: computeWarmupTime(j.sellTime, j.warmupMinutes),
-      windowsTask: this.taskSyncStatus.get(j.id) || {
-        synced: false,
-        taskName: getWindowsTaskName(j.id),
+    const jobs = this.configStore.getTimedSells().map((j) => {
+      let defaultTaskName = `SteamAutoSeller_Job_${String(j.id || '')}`;
+      try {
+        defaultTaskName = getWindowsTaskName(j.id);
+      } catch {
+        // Keep display-safe fallback if a legacy job ID is invalid
+      }
+      return {
+        ...j,
         warmupTime: computeWarmupTime(j.sellTime, j.warmupMinutes),
-        error: null,
-      },
-    }));
+        windowsTask: this.taskSyncStatus.get(j.id) || {
+          synced: false,
+          taskName: defaultTaskName,
+          warmupTime: computeWarmupTime(j.sellTime, j.warmupMinutes),
+          error: null,
+        },
+      };
+    });
 
     return {
       platform: process.platform,
@@ -227,6 +347,7 @@ export class TimedSellManager extends EventEmitter {
       platformInfo: this.platformInfo,
       jobs,
       activeRun: this.activeRun ? { ...this.activeRun } : null,
+      queuedJobIds: this.pendingQueue.map((q) => q.jobId),
     };
   }
 
@@ -235,35 +356,37 @@ export class TimedSellManager extends EventEmitter {
   }
 
   _getLauncherCommand(jobId) {
+    const safeId = assertValidJobId(jobId);
     const exePath = path.join(ROOT_DIR, 'SteamAutoSeller.exe');
     if (fs.existsSync(exePath)) {
-      return `"${exePath}" --run-job ${jobId}`;
+      return `"${exePath}" --run-job ${safeId}`;
     }
-    return `"${process.execPath}" "${path.join(ROOT_DIR, 'src', 'server.js')}" --run-job ${jobId}`;
+    return `"${process.execPath}" "${path.join(ROOT_DIR, 'src', 'server.js')}" --run-job ${safeId}`;
   }
 
   /**
    * Register, update, or remove the OS auto-start task (Windows Task Scheduler or Linux systemd/cron).
    */
   async syncWindowsTask(job) {
-    const taskName = getWindowsTaskName(job.id);
+    const safeId = assertValidJobId(job.id);
+    const taskName = getWindowsTaskName(safeId);
     const warmupTime = computeWarmupTime(job.sellTime, job.warmupMinutes);
 
     if (!job.enabled || !job.autoStartWithWindowsTask) {
-      await this.deleteWindowsTask(job.id);
-      this.taskSyncStatus.set(job.id, {
+      await this.deleteWindowsTask(safeId);
+      this.taskSyncStatus.set(safeId, {
         synced: false,
         taskName,
         warmupTime,
         error: null,
       });
       this._emitState();
-      return this.taskSyncStatus.get(job.id);
+      return this.taskSyncStatus.get(safeId);
     }
 
     if (process.platform === 'win32') {
-      const cmd = this._getLauncherCommand(job.id);
-      const args = buildWindowsSchtasksArgs(job, cmd);
+      const cmd = this._getLauncherCommand(safeId);
+      const args = buildWindowsSchtasksArgs({ ...job, id: safeId }, cmd);
 
       try {
         await execFileAsync('schtasks.exe', args, { timeout: 10000 });
@@ -271,7 +394,7 @@ export class TimedSellManager extends EventEmitter {
           'timed-sell',
           `Scheduled Windows auto-start task "${taskName}" for ${warmupTime} (${job.frequency}, sells at ${job.sellTime})`
         );
-        this.taskSyncStatus.set(job.id, {
+        this.taskSyncStatus.set(safeId, {
           synced: true,
           taskName,
           warmupTime,
@@ -281,7 +404,7 @@ export class TimedSellManager extends EventEmitter {
       } catch (err) {
         const msg = err.stderr?.trim() || err.message;
         logger.warn('timed-sell', `Could not register Windows task "${taskName}": ${msg}`);
-        this.taskSyncStatus.set(job.id, {
+        this.taskSyncStatus.set(safeId, {
           synced: false,
           taskName,
           warmupTime,
@@ -290,27 +413,27 @@ export class TimedSellManager extends EventEmitter {
       }
 
       this._emitState();
-      return this.taskSyncStatus.get(job.id);
+      return this.taskSyncStatus.get(safeId);
     }
 
     if (process.platform === 'linux') {
-      const result = await this._syncLinuxTask(job, taskName, warmupTime);
-      this.taskSyncStatus.set(job.id, result);
+      const result = await this._syncLinuxTask({ ...job, id: safeId }, safeId, taskName, warmupTime);
+      this.taskSyncStatus.set(safeId, result);
       this._emitState();
       return result;
     }
 
-    this.taskSyncStatus.set(job.id, {
+    this.taskSyncStatus.set(safeId, {
       synced: false,
       taskName,
       warmupTime,
       error: 'OS auto-start is supported on Windows and Linux',
     });
     this._emitState();
-    return this.taskSyncStatus.get(job.id);
+    return this.taskSyncStatus.get(safeId);
   }
 
-  async _syncLinuxTask(job, taskName, warmupTime) {
+  async _syncLinuxTask(job, safeId, taskName, warmupTime) {
     // 1. Prefer systemd --user timers on modern Linux desktops/servers
     try {
       const units = buildLinuxSystemdUnitFiles(job);
@@ -350,10 +473,10 @@ export class TimedSellManager extends EventEmitter {
       } catch {
         existing = '';
       }
-      const marker = `# ${taskName}`;
+      const markerRe = buildCronMarkerRegex(safeId);
       const lines = existing
         .split(/\r?\n/)
-        .filter((l) => l.trim() && !l.includes(marker));
+        .filter((l) => l.trim() && !markerRe.test(l));
       lines.push(cronLine);
       await writeCrontabText(`${lines.join('\n')}\n`);
       logger.success(
@@ -380,7 +503,8 @@ export class TimedSellManager extends EventEmitter {
   }
 
   async deleteWindowsTask(jobId) {
-    const taskName = getWindowsTaskName(jobId);
+    const safeId = assertValidJobId(jobId);
+    const taskName = getWindowsTaskName(safeId);
 
     if (process.platform === 'win32') {
       try {
@@ -389,12 +513,12 @@ export class TimedSellManager extends EventEmitter {
       } catch {
         // Task may not exist yet — safe to ignore
       }
-      this.taskSyncStatus.delete(jobId);
+      this.taskSyncStatus.delete(safeId);
       return;
     }
 
     if (process.platform === 'linux') {
-      const baseName = getLinuxUnitBaseName(jobId);
+      const baseName = getLinuxUnitBaseName(safeId);
       const systemdDir = path.join(os.homedir(), '.config', 'systemd', 'user');
       try {
         await execFileAsync('systemctl', ['--user', 'disable', '--now', `${baseName}.timer`], {
@@ -409,21 +533,25 @@ export class TimedSellManager extends EventEmitter {
 
       try {
         const res = await execFileAsync('crontab', ['-l'], { timeout: 8000 });
-        const marker = `# ${taskName}`;
+        const markerRe = buildCronMarkerRegex(safeId);
         const lines = String(res.stdout || '').split(/\r?\n/);
-        const filtered = lines.filter((l) => !l.includes(marker));
+        const filtered = lines.filter((l) => !markerRe.test(l));
         if (filtered.length !== lines.length) {
           const clean = filtered.filter((l) => l.trim());
           await writeCrontabText(clean.length > 0 ? `${clean.join('\n')}\n` : '');
         }
       } catch {}
-      this.taskSyncStatus.delete(jobId);
+      this.taskSyncStatus.delete(safeId);
     }
   }
 
   async syncAllWindowsTasks() {
     for (const job of this.configStore.getTimedSells()) {
-      await this.syncWindowsTask(job);
+      try {
+        await this.syncWindowsTask(job);
+      } catch (err) {
+        logger.warn('timed-sell', `Could not sync task for job "${job.id}": ${err.message}`);
+      }
     }
   }
 
@@ -441,26 +569,65 @@ export class TimedSellManager extends EventEmitter {
     }
   }
 
-  _checkInProcessSchedule() {
-    if (this.activeRun) return;
-    const now = new Date();
+  _checkInProcessSchedule(now = new Date()) {
+    if (this._isShuttingDown) return;
     const curHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-    const todayKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${curHHMM}`;
 
     for (const job of this.configStore.getTimedSells()) {
       if (!job.enabled) continue;
-      if (!matchesJobDay(job.frequency, now)) continue;
       const warmupHHMM = computeWarmupTime(job.sellTime, job.warmupMinutes);
-      if (curHHMM !== warmupHHMM && curHHMM !== job.sellTime) continue;
-      if (this.lastTriggeredMinuteByJob.get(job.id) === todayKey) continue;
+      const isWarmupMatch = curHHMM === warmupHHMM;
+      const isSellMatch = curHHMM === job.sellTime;
+      if (!isWarmupMatch && !isSellMatch) continue;
 
-      this.lastTriggeredMinuteByJob.set(job.id, todayKey);
-      logger.info('timed-sell', `In-app schedule matched "${job.name}" (${curHHMM}) — starting job...`);
-      this.executeJob(job.id, { launchedForJob: false, skipWarmupWait: curHHMM === job.sellTime }).catch((err) => {
-        logger.error('timed-sell', `Timed job "${job.name}" failed: ${err.message}`);
-      });
-      break;
+      const crossesMidnight = warmupCrossesMidnight(job.sellTime, job.warmupMinutes);
+      const sellDate = new Date(now.getTime());
+      if (isWarmupMatch && crossesMidnight) {
+        sellDate.setDate(sellDate.getDate() + 1);
+      }
+
+      if (!matchesJobDay(job.frequency, sellDate)) continue;
+
+      // Deduplicate per job per sell-date (YYYY-M-D), NEVER per minute — prevents 2x execution at warmup + sellTime!
+      const sellDateKey = `${sellDate.getFullYear()}-${sellDate.getMonth() + 1}-${sellDate.getDate()}`;
+      if (this.lastTriggeredDateByJob.get(job.id) === sellDateKey) continue;
+
+      this.lastTriggeredDateByJob.set(job.id, sellDateKey);
+      const skipWarmupWait = isSellMatch && !isWarmupMatch;
+
+      if (this.activeRun || this.pendingQueue.length > 0) {
+        if (!this.pendingQueue.some((q) => q.jobId === job.id) && this.activeRun?.jobId !== job.id) {
+          this.pendingQueue.push({ jobId: job.id, launchedForJob: false, skipWarmupWait });
+          logger.info(
+            'timed-sell',
+            `In-app schedule queued "${job.name}" (${curHHMM}) behind active job "${this.activeRun?.jobName || ''}".`
+          );
+          this._emitState();
+        }
+      } else {
+        this.pendingQueue.push({ jobId: job.id, launchedForJob: false, skipWarmupWait });
+      }
     }
+
+    this._drainQueue();
+  }
+
+  _drainQueue() {
+    if (this.activeRun || this._isShuttingDown || this.pendingQueue.length === 0) return;
+    const next = this.pendingQueue.shift();
+    if (!next) return;
+    const job = this.configStore.getTimedSellById(next.jobId);
+    if (!job || !job.enabled) {
+      this._drainQueue();
+      return;
+    }
+    logger.info('timed-sell', `In-app schedule matched "${job.name}" — starting job...`);
+    this.executeJob(next.jobId, {
+      launchedForJob: next.launchedForJob,
+      skipWarmupWait: next.skipWarmupWait,
+    }).catch((err) => {
+      logger.error('timed-sell', `Timed job "${job.name}" failed: ${err.message}`);
+    });
   }
 
   cancelActiveRun() {
@@ -469,6 +636,28 @@ export class TimedSellManager extends EventEmitter {
       this.autoSeller.stopSelling();
       logger.warn('timed-sell', `Cancellation requested for "${this.activeRun.jobName}".`);
     }
+  }
+
+  _isVaultLocked() {
+    if (typeof this.configStore.isVaultUnlocked === 'function') {
+      return !this.configStore.isVaultUnlocked();
+    }
+    return false;
+  }
+
+  async _loadScopedRunnerToken(jobId) {
+    if (!this.runnerTokenStore || typeof this.runnerTokenStore.loadScopedToken !== 'function') {
+      return null;
+    }
+    try {
+      const tokenData = await Promise.resolve(this.runnerTokenStore.loadScopedToken(jobId));
+      if (tokenData && typeof tokenData === 'object' && typeof tokenData.refreshToken === 'string' && tokenData.refreshToken) {
+        return tokenData;
+      }
+    } catch (err) {
+      logger.warn('timed-sell', `Could not load scoped runner token for job "${jobId}": ${err.message}`);
+    }
+    return null;
   }
 
   _resolveJobAccounts(job) {
@@ -510,15 +699,35 @@ export class TimedSellManager extends EventEmitter {
     return !this.cancelRequested;
   }
 
+  _triggerAutoShutdown(job, delayMs = 2500) {
+    if (typeof this.onAutoShutdown !== 'function') return false;
+    this._isShuttingDown = true;
+    this.activeRun = {
+      ...(this.activeRun || { jobId: job.id, jobName: job.name }),
+      phase: 'shutting_down',
+      progressText: 'Sell complete — turning server off...',
+    };
+    this._emitState();
+    logger.info('timed-sell', `Job "${job.name}" complete — turning server off automatically.`);
+    setTimeout(() => {
+      this.onAutoShutdown(job);
+    }, delayMs);
+    return true;
+  }
+
   /**
    * Execute a Timed Sell job:
-   * 1. Connect target account(s) during warmup
-   * 2. Wait until exact sellTime (unless skipWarmupWait)
-   * 3. Scan selected game plugin(s) and sell up to job.maxItems
-   * 4. Run mobile confirmation check for safety-capped items
-   * 5. Auto-shutdown server if configured
+   * 1. Check vault lock & optional scoped runner token (Mode 2a/2b)
+   * 2. Connect target account(s) during warmup
+   * 3. Wait until exact sellTime (unless skipWarmupWait), then re-read config
+   * 4. Scan selected game plugin(s) and sell up to job.maxItems
+   * 5. Run mobile confirmation check (with waitIfBusy: true) for safety-capped items
+   * 6. Clean up one-shot tasks, restore account cleanly, or auto-shutdown if configured
    */
   async executeJob(jobId, { launchedForJob = false, skipWarmupWait = false } = {}) {
+    if (this._isShuttingDown) {
+      throw new Error('Server is currently shutting down after a completed timed job.');
+    }
     if (this.activeRun) {
       throw new Error(`Another timed job ("${this.activeRun.jobName}") is already running.`);
     }
@@ -528,8 +737,12 @@ export class TimedSellManager extends EventEmitter {
       throw new Error(`Timed sell job "${jobId}" not found.`);
     }
 
-    const config = this.configStore.getConfig();
-    const isDemo = Boolean(config.general.demoMode);
+    const initialConfig = this.configStore.getConfig();
+    const initialIsDemo = Boolean(initialConfig.general.demoMode);
+    const wasConnectedBeforeJob = this.steamClient.isLoggedIn();
+    const originalAccountId =
+      this.steamClient.activeAccountId || this.configStore.getActiveAccountId?.() || null;
+
     this.cancelRequested = false;
     this.activeRun = {
       jobId: job.id,
@@ -544,18 +757,113 @@ export class TimedSellManager extends EventEmitter {
     let totalProcessed = 0;
     let totalErrors = 0;
     const accountSummaries = [];
-    const originalAccountId = this.configStore.getActiveAccountId();
+    let usedScopedRunner = false;
+    let switchedAccount = false;
+    let skippedVaultLocked = false;
+    let willShutdown = false;
 
     try {
-      const targetAccounts = this._resolveJobAccounts(job);
+      let targetAccounts = [];
+      let scopedCredentials = null;
+      let onScopedRefreshTokenUpdated = null;
+
+      if (!initialIsDemo && this._isVaultLocked()) {
+        const scopedToken = await this._loadScopedRunnerToken(job.id);
+        if (!scopedToken) {
+          skippedVaultLocked = true;
+          const skipMsg =
+            'Master Vault is locked and no unattended runner token is configured for this job.';
+          logger.warn('timed-sell', `Skipped timed sell job "${job.name}": ${skipMsg}`);
+          this.configStore.updateTimedSellRunState(job.id, {
+            lastRunAt: new Date().toISOString(),
+            lastRunStatus: 'skipped_vault_locked',
+            lastRunSummary: skipMsg,
+          });
+          const shouldShutdownOnSkip =
+            job.shutdownMode === 'always' || (job.shutdownMode === 'auto_started_only' && launchedForJob);
+          if (shouldShutdownOnSkip) {
+            willShutdown = this._triggerAutoShutdown(job, 2500);
+          }
+          return {
+            jobId: job.id,
+            totalProcessed: 0,
+            totalErrors: 0,
+            skippedVaultLocked: true,
+            summary: skipMsg,
+            willShutdown,
+          };
+        }
+
+        usedScopedRunner = true;
+        const runnerMode =
+          scopedToken.mode ||
+          (job.unattendedMode === 'list_and_confirm' && scopedToken.identitySecret
+            ? 'list_and_confirm'
+            : scopedToken.identitySecret
+            ? 'list_and_confirm'
+            : 'list_only');
+
+        scopedCredentials = {
+          accountId: scopedToken.accountId || job.accountId || 'scoped',
+          steamId: scopedToken.steamId || null,
+          label: scopedToken.label || 'Scheduled Runner',
+          username: scopedToken.username || '',
+          refreshToken: scopedToken.refreshToken,
+          identitySecret: runnerMode === 'list_and_confirm' ? scopedToken.identitySecret || '' : '',
+          deviceId: scopedToken.deviceId || '',
+          mode: runnerMode,
+        };
+
+        onScopedRefreshTokenUpdated = async (newRefreshToken) => {
+          if (typeof this.runnerTokenStore?.saveScopedToken === 'function') {
+            await Promise.resolve(
+              this.runnerTokenStore.saveScopedToken(job.id, {
+                ...scopedToken,
+                refreshToken: newRefreshToken,
+              })
+            );
+          }
+        };
+
+        targetAccounts = [
+          {
+            id: scopedCredentials.accountId,
+            label: scopedCredentials.label,
+            identitySecret: scopedCredentials.identitySecret,
+            _scoped: true,
+          },
+        ];
+        logger.info(
+          'timed-sell',
+          `Running job "${job.name}" with scoped unattended runner (${runnerMode}) while Master Vault stays locked.`
+        );
+      } else {
+        targetAccounts = this._resolveJobAccounts(job);
+      }
+
       const pluginIds = job.pluginId && job.pluginId !== 'all' ? [job.pluginId] : null;
 
       // Connect first account early during warmup so session is ready right on time
-      if (!isDemo && targetAccounts.length > 0) {
+      if (!initialIsDemo && targetAccounts.length > 0) {
         this.activeRun.phase = 'connecting';
         this.activeRun.progressText = `Warming up connection for ${targetAccounts[0].label}...`;
         this._emitState();
-        await this.steamClient.connectAndWait({ accountId: targetAccounts[0].id, timeoutMs: 35000 });
+        if (usedScopedRunner) {
+          this.confirmationManager.resetState?.();
+          await this.steamClient.connectAndWait({
+            accountId: targetAccounts[0].id,
+            timeoutMs: 35000,
+            scopedCredentials,
+            onScopedRefreshTokenUpdated,
+          });
+        } else {
+          if (targetAccounts[0].id !== this.steamClient.activeAccountId) {
+            switchedAccount = true;
+            this.confirmationManager.resetState?.();
+            this.autoSeller.clearCachedViews?.();
+          }
+          await this.steamClient.connectAndWait({ accountId: targetAccounts[0].id, timeoutMs: 35000 });
+        }
       }
 
       // If started early (e.g. 10:55 for 11:00), wait cleanly until exact sellTime
@@ -574,6 +882,11 @@ export class TimedSellManager extends EventEmitter {
         }
       }
 
+      // Re-read config AFTER warmup so mid-warmup changes (e.g. toggling dryRun) take effect!
+      const liveConfig = this.configStore.getConfig();
+      const isDemo = Boolean(liveConfig.general.demoMode);
+      const isDryRun = Boolean(liveConfig.general.dryRun);
+
       // Run across each target account
       let remainingQuota = Number(job.maxItems || 100);
       for (let i = 0; i < targetAccounts.length; i++) {
@@ -585,7 +898,23 @@ export class TimedSellManager extends EventEmitter {
             this.activeRun.phase = 'connecting';
             this.activeRun.progressText = `Connecting ${acc.label} (${i + 1}/${targetAccounts.length})...`;
             this._emitState();
-            await this.steamClient.connectAndWait({ accountId: acc.id, timeoutMs: 35000 });
+            if (usedScopedRunner) {
+              if (!this.steamClient.isLoggedIn()) {
+                await this.steamClient.connectAndWait({
+                  accountId: acc.id,
+                  timeoutMs: 35000,
+                  scopedCredentials,
+                  onScopedRefreshTokenUpdated,
+                });
+              }
+            } else {
+              if (acc.id !== this.steamClient.activeAccountId) {
+                switchedAccount = true;
+                this.confirmationManager.resetState?.();
+                this.autoSeller.clearCachedViews?.();
+              }
+              await this.steamClient.connectAndWait({ accountId: acc.id, timeoutMs: 35000 });
+            }
           }
 
           this.activeRun.phase = 'scanning';
@@ -638,27 +967,33 @@ export class TimedSellManager extends EventEmitter {
           remainingQuota = Math.max(0, remainingQuota - sellResult.processedCount);
           accountSummaries.push(`${acc.label}: ${sellResult.processedCount} processed`);
 
-          // If a specific-item live sell sold every copy (keepAtLeast === 0), prune its saved price cache
+          // If a specific-item live sell sold every copy (keepAtLeast === 0), prune ALL sold-out unique items across all games!
           if (
             job.mode === 'specific_item' &&
-            !config.general.dryRun &&
+            !isDryRun &&
             !isDemo &&
             Number(job.keepAtLeast || 0) === 0 &&
             sellResult.processedCount >= totalAvailableUnits &&
-            toSell[0]
+            toSell.length > 0
           ) {
-            this.autoSeller.pricingEngine.deleteItem(toSell[0].appId, toSell[0].marketHashName, acc.id);
+            const prunedKeys = new Set();
+            for (const soldItem of toSell) {
+              const uniqueKey = `${soldItem.appId}:${soldItem.marketHashName}`;
+              if (prunedKeys.has(uniqueKey)) continue;
+              prunedKeys.add(uniqueKey);
+              this.autoSeller.pricingEngine.deleteItem(soldItem.appId, soldItem.marketHashName, acc.id);
+            }
           }
 
-          // Allow mobile confirmations to settle and run confirmation pass
-          if (!config.general.dryRun && !isDemo && acc.identitySecret && sellResult.processedCount > 0) {
+          // Allow mobile confirmations to settle and run a guaranteed fresh confirmation pass (waitIfBusy: true)
+          if (!isDryRun && !isDemo && acc.identitySecret && sellResult.processedCount > 0) {
             const confWaitSec = Math.max(0, Number(job.waitConfirmSeconds ?? 15));
             if (confWaitSec > 0) {
               this.activeRun.phase = 'confirming';
               await this._waitWithCancel(confWaitSec * 1000, `Confirming listings on ${acc.label}`);
             }
             if (!this.cancelRequested) {
-              await this.confirmationManager.checkAndProcess().catch((e) => {
+              await this.confirmationManager.checkAndProcess({ waitIfBusy: true }).catch((e) => {
                 logger.warn('timed-sell', `Confirmation pass warning on ${acc.label}: ${e.message}`);
               });
             }
@@ -671,7 +1006,7 @@ export class TimedSellManager extends EventEmitter {
       }
 
       const summaryText =
-        `${config.general.dryRun ? '[DRY-RUN] ' : ''}${totalProcessed} item(s) processed` +
+        `${isDryRun ? '[DRY-RUN] ' : ''}${totalProcessed} item(s) processed` +
         (accountSummaries.length > 0 ? ` (${accountSummaries.join(' | ')})` : '');
 
       this.configStore.updateTimedSellRunState(job.id, {
@@ -681,33 +1016,14 @@ export class TimedSellManager extends EventEmitter {
         enabled: job.frequency === 'once' ? false : job.enabled,
       });
 
-      if (job.frequency === 'once') {
-        await this.deleteWindowsTask(job.id);
-      }
-
       logger.success('timed-sell', `Timed sell job "${job.name}" finished: ${summaryText}`);
 
-      // Restore original active account if we're staying running
       const shouldShutdown =
         !this.cancelRequested &&
         (job.shutdownMode === 'always' || (job.shutdownMode === 'auto_started_only' && launchedForJob));
 
-      if (!shouldShutdown && !isDemo && originalAccountId && originalAccountId !== this.configStore.getActiveAccountId()) {
-        try {
-          this.configStore.setActiveAccount(originalAccountId);
-        } catch {
-          // Ignore if deleted
-        }
-      }
-
-      if (shouldShutdown && typeof this.onAutoShutdown === 'function') {
-        this.activeRun.phase = 'shutting_down';
-        this.activeRun.progressText = 'Sell complete — turning server off...';
-        this._emitState();
-        logger.info('timed-sell', `Job "${job.name}" complete — turning server off automatically.`);
-        setTimeout(() => {
-          this.onAutoShutdown(job);
-        }, 2500);
+      if (shouldShutdown) {
+        willShutdown = this._triggerAutoShutdown(job, 2500);
       }
 
       return {
@@ -715,13 +1031,14 @@ export class TimedSellManager extends EventEmitter {
         totalProcessed,
         totalErrors,
         summary: summaryText,
-        willShutdown: shouldShutdown,
+        willShutdown,
       };
     } catch (err) {
       this.configStore.updateTimedSellRunState(job.id, {
         lastRunAt: new Date().toISOString(),
         lastRunStatus: this.cancelRequested ? 'cancelled' : 'error',
         lastRunSummary: err.message,
+        enabled: job.frequency === 'once' ? false : job.enabled,
       });
       logger.error('timed-sell', `Job "${job.name}" failed: ${err.message}`);
 
@@ -729,17 +1046,56 @@ export class TimedSellManager extends EventEmitter {
       const shouldShutdownOnFail =
         !this.cancelRequested &&
         (job.shutdownMode === 'always' || (job.shutdownMode === 'auto_started_only' && launchedForJob));
-      if (shouldShutdownOnFail && typeof this.onAutoShutdown === 'function') {
-        setTimeout(() => {
-          this.onAutoShutdown(job);
-        }, 3000);
+      if (shouldShutdownOnFail) {
+        willShutdown = this._triggerAutoShutdown(job, 3000);
       }
 
       throw err;
     } finally {
-      this.activeRun = null;
-      this.cancelRequested = false;
-      this._emitState();
+      // Clean up one-shot OS tasks in finally so failed once jobs never linger/repeat
+      if (job.frequency === 'once' && !skippedVaultLocked) {
+        await this.deleteWindowsTask(job.id).catch(() => {});
+      }
+
+      if (!willShutdown) {
+        // Restore original account & clean up scoped/switched sessions
+        if (usedScopedRunner) {
+          this.confirmationManager.stopPolling?.();
+          this.confirmationManager.resetState?.();
+          this.steamClient.disconnect();
+          this.autoSeller.clearCachedViews?.();
+        } else if (!initialIsDemo && (switchedAccount || (originalAccountId && originalAccountId !== this.configStore.getActiveAccountId?.()))) {
+          this.confirmationManager.stopPolling?.();
+          this.confirmationManager.resetState?.();
+          this.steamClient.disconnect();
+          this.autoSeller.clearCachedViews?.();
+          if (originalAccountId && !this._isVaultLocked()) {
+            try {
+              this.configStore.setActiveAccount(originalAccountId);
+              if (wasConnectedBeforeJob) {
+                this.steamClient.connect({ accountId: originalAccountId }).catch((reErr) => {
+                  logger.warn('timed-sell', `Could not reconnect previous account: ${reErr.message}`);
+                });
+              }
+            } catch {
+              // Ignore if original account was deleted
+            }
+          }
+        }
+
+        this.activeRun = null;
+        this.cancelRequested = false;
+        this._emitState();
+
+        // Drain next queued timed sell job if any were waiting
+        if (this.pendingQueue.length > 0) {
+          setImmediate(() => this._drainQueue());
+        }
+      } else {
+        // Keep activeRun in 'shutting_down' state & _isShuttingDown = true until process exits!
+        this.cancelRequested = false;
+        this._emitState();
+      }
     }
   }
 }

@@ -9,7 +9,7 @@
     "dev": "node --watch src/server.js",
     "test": "node --test test/*.test.js",
     "check:privacy": "node scripts/privacy-check.mjs",
-    "prepare": "git config core.hooksPath .githooks || true"
+    "prepare": "node -e \"const fs=require('fs'),cp=require('child_process');if(fs.existsSync('.git'))try{cp.execFileSync('git',['config','core.hooksPath','.githooks'],{stdio:'ignore'})}catch{}\""
   },
   "dependencies": {
     "express": "^4.21.2",

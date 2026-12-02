@@ -143,7 +143,7 @@ const steamItemsPlugin = {
     const itemClass = detectItemClass(rawItem);
     const cardBorder = getSteamTag(rawItem, 'cardborder') || '';
     const isFoil = cardBorder.toLowerCase().includes('foil') || /\(Foil/i.test(marketHashName) || /Foil Trading Card/i.test(rawItem.type || '');
-    const gameName = getSteamTag(rawItem, 'Game') || rawItem._gameName || 'Steam';
+    const sourceGameName = getSteamTag(rawItem, 'Game') || rawItem._gameName || 'Steam';
     const dropRate = getSteamTag(rawItem, 'droprate') || (isFoil ? 'Foil' : 'Common');
 
     return {
@@ -155,18 +155,19 @@ const steamItemsPlugin = {
       amount: Math.max(1, Number.parseInt(rawItem.amount, 10) || 1),
       name,
       marketHashName,
-      marketable: rawItem.marketable !== 0 && rawItem.marketable !== false,
+      marketable: rawItem.marketable === 1 || rawItem.marketable === true || rawItem.marketable === '1',
       iconUrl: rawItem.icon_url
         ? rawItem.icon_url.startsWith('http')
           ? rawItem.icon_url
           : `https://community.steamstatic.com/economy/image/${rawItem.icon_url}/128fx128f`
         : '',
       itemClass,
-      gameName,
+      sourceGameName,
+      gameName: sourceGameName,
       isFoil,
       rarity: isFoil ? 'Foil' : dropRate,
       rarityColor: RARITY_COLOR_MAP[isFoil ? 'Foil' : dropRate] || '#66c0f4',
-      badges: [itemClass, gameName, isFoil ? 'Foil' : null].filter(Boolean),
+      badges: [itemClass, sourceGameName, isFoil ? 'Foil' : null].filter(Boolean),
       demoPriceHint: rawItem._demoPriceHint || null,
     };
   },
@@ -174,47 +175,59 @@ const steamItemsPlugin = {
   matchesCriteria(item, pluginConfig, context = {}) {
     const c = pluginConfig.criteria || {};
     if (!item.marketable) {
-      return { matched: false, reasons: ['Not marketable on Steam'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Not marketable on Steam'] };
     }
     if (c.excludeFoilCards && item.isFoil) {
-      return { matched: false, reasons: ['Protected: Foil Trading Card'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Protected: Foil Trading Card'] };
     }
     if (c.excludeGems && item.itemClass === 'Gems') {
-      return { matched: false, reasons: ['Protected: Gems'] };
+      return { matched: false, sellableAmount: 0, reasons: ['Protected: Gems'] };
     }
 
     const allowedClasses = Array.isArray(c.itemClasses) ? c.itemClasses : [];
     if (allowedClasses.length > 0 && !allowedClasses.includes(item.itemClass)) {
-      return { matched: false, reasons: [`Item type "${item.itemClass}" not selected`] };
+      return { matched: false, sellableAmount: 0, reasons: [`Item type "${item.itemClass}" not selected`] };
     }
 
-    const lowerGame = item.gameName.toLowerCase();
+    const itemGameName = String(item.sourceGameName || item.gameName || 'Steam');
+    const lowerGame = itemGameName.toLowerCase();
     const gameIncludes = parseKeywordList(c.gameIncludes);
     if (gameIncludes.length > 0 && !gameIncludes.some((g) => lowerGame.includes(g))) {
-      return { matched: false, reasons: [`Game "${item.gameName}" not in allowed list`] };
+      return { matched: false, sellableAmount: 0, reasons: [`Game "${itemGameName}" not in allowed list`] };
     }
 
     const gameExcludes = parseKeywordList(c.gameExcludes);
     const hitGameExclude = gameExcludes.find((g) => lowerGame.includes(g));
     if (hitGameExclude) {
-      return { matched: false, reasons: [`Protected game "${hitGameExclude}"`] };
+      return { matched: false, sellableAmount: 0, reasons: [`Protected game "${hitGameExclude}"`] };
     }
 
     const lowerName = item.marketHashName.toLowerCase();
     const nameExcludes = parseKeywordList(c.nameExcludes);
     const hitNameExclude = nameExcludes.find((kw) => lowerName.includes(kw));
     if (hitNameExclude) {
-      return { matched: false, reasons: [`Protected by keyword "${hitNameExclude}"`] };
+      return { matched: false, sellableAmount: 0, reasons: [`Protected by keyword "${hitNameExclude}"`] };
     }
 
-    const keepAtLeast = Number(pluginConfig.keepAtLeast || 0);
-    if (keepAtLeast > 0 && context.copyIndexFromZero !== undefined && context.copyIndexFromZero < keepAtLeast) {
-      return { matched: false, reasons: [`Keeping copy #${context.copyIndexFromZero + 1} (keep ${keepAtLeast})`] };
+    const stackAmount = Math.max(1, Number(context.stackAmount ?? item.amount ?? 1));
+    const totalCopies = Math.max(stackAmount, Number(context.totalCopies ?? stackAmount));
+    const seenBefore = Number(context.seenUnitsBefore ?? context.copyIndexFromZero ?? 0);
+    const keepAtLeast = Math.max(0, Number(pluginConfig.keepAtLeast || 0));
+    const keepInThisStack = Math.max(0, keepAtLeast - seenBefore);
+    const sellableAmount = Math.max(0, stackAmount - keepInThisStack);
+
+    if (sellableAmount <= 0) {
+      return {
+        matched: false,
+        sellableAmount: 0,
+        reasons: [`Keeping copy #${seenBefore + 1} of ${totalCopies.toLocaleString()} (keep ${keepAtLeast})`],
+      };
     }
 
     return {
       matched: true,
-      reasons: [`${item.itemClass} (${item.gameName})`],
+      sellableAmount,
+      reasons: [`${item.itemClass} (${itemGameName})`],
     };
   },
 

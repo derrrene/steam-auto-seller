@@ -14,9 +14,10 @@ A local Node.js tool with a web UI for automatically listing Steam inventory ite
 - **Pricing** — pulls Steam Market price history and defaults to the max price from the past 7 days (`week_max`). Also supports 7-day average, median, lowest listing, or undercutting by `0.01`. Calculates Steam's 5% + 10% fees so you see both the listing price and what you actually receive.
 - **Optional rule-based Auto-Sell** — toggle **Rule Auto-Sell** ON or OFF from the top bar anytime. Turn it off if you only want to browse prices/charts, sell directly from your inventory, or run fixed-price timed sells.
 - **Inventory, direct multi-select selling & persistent price cache** — browse all items across your games (with true stack counts), check one or more items to sell directly from the Inventory tab with an "Are you sure?" quantity/price confirmation modal, and click any item for an interactive historical price and volume chart (`7D`, `30D`, `90D`, `1Y`, `All`). Fetched prices and trends are saved locally per account in `data/price-cache.json` while you own the item and automatically deleted once you sell all copies.
-- **Mobile confirmations with a price cap** — if you import your `.maFile` (`shared_secret` and `identity_secret`), market listings at or below your cap (default `$1.00`) are confirmed automatically. Anything over the cap — and all trade offers — stay in the **Confirmations** tab for manual approval (or phone approval).
-- **Multiple Steam accounts** — add and switch between multiple Steam accounts right from the sidebar or Setup tab (all encrypted locally in `data/secrets.json`), or run a Timed Sell across all saved accounts sequentially.
-- **Timed Sell schedules (auto-start & auto-shutdown)** — schedule either rule-based plugin sells or **Specific Item** sells at a fixed price (e.g. *"sell 100 normal `Banana` at `$0.03` at 11:00 AM daily"*, even with Rule Auto-Sell off). Registers a Windows Task Scheduler job to wake `SteamAutoSeller.exe` early (e.g. `10:55 AM`), connect, sell at `11:00 AM`, confirm under your safety cap, and automatically shut the server back off when done.
+- **Built-in Steam Authenticator (SDA) & mobile confirmations** — enroll this app directly as your Steam Mobile Authenticator in the **Authenticator (SDA)** tab (or import an existing `.maFile`). Displays live 5-character Steam Guard codes for all saved accounts, auto-confirms market listings at or below your price cap (default `$1.00`), and holds anything over the cap — plus all trade offers (hard-blocked from auto-confirm) — in the **Confirmations** tab for manual approval. Sensitive actions (revealing your `Rxxxxx` revocation code, exporting an encrypted or plaintext `.maFile` backup, or disabling 2FA) require re-entering your Master Passphrase.
+- **Master-Password encrypted vault (`data/vault.json`)** — all saved Steam accounts, passwords, refresh tokens, and SDA keys are encrypted with `scrypt` + `AES-256-GCM` with no key file written to disk. Locks automatically after inactivity or when you lock your Windows screen, and seamlessly upgrades older `data/secrets.json` installs on first open.
+- **Multiple Steam accounts** — add and switch between multiple Steam accounts right from the sidebar or Setup tab, or run a Timed Sell across all saved accounts sequentially.
+- **Timed Sell schedules (auto-start, unattended options & auto-shutdown)** — schedule either rule-based plugin sells or **Specific Item** sells at a fixed price (e.g. *"sell 100 normal `Banana` at `$0.03` at 11:00 AM daily"*, even with Rule Auto-Sell off). Registers a Windows Task Scheduler job or Linux `systemd --user` timer (`cron` fallback) to wake the server early (e.g. `10:55 AM`), connect, sell at `11:00 AM`, confirm under your safety cap, and automatically shut the server back off when done. Supports strict locked-vault mode or optional per-job scoped unattended runner tokens (Windows DPAPI / Linux `secret-tool`) that let a scheduled job run while the Master Vault and web UI stay locked.
 - **Dry-Run and Demo modes** — Dry-Run is on by default so nothing gets listed until you turn it off. Demo mode loads fake inventory items so you can test the filters without logging into Steam.
 - **Updates** — use the **Check for Updates** button in the sidebar to check GitHub manually. The app does not check for updates automatically unless a Steam interface/API error occurs (in case Steam changed an endpoint and a fix is available).
 
@@ -71,11 +72,13 @@ Open the **Game Plugins** tab.
 - **Banana** defaults to keeping 1 copy of each item and selling duplicates.
 - Click **Save Rules** after changing anything.
 
-### 3. Connect your Steam account
-Open the **Steam & .maFile Setup** tab:
-- **Without `.maFile`:** Enter your Steam username and password, click **Save Locally**, then **Connect to Steam** and type the 5-character code from your phone. You can scan your real inventory and list items, then confirm them on your phone as usual.
-- **With `.maFile` (auto-confirm):** Import a `.maFile` from a desktop authenticator like Steam Desktop Authenticator (SDA) or ArchiSteamFarm. Once imported, the app generates login codes and auto-confirms market listings under your price cap.
-  - Note: switching Steam Guard to SDA triggers Steam's standard 7–15 day trade/market hold. Keep your Steam revocation code (`Rxxxxx`) written down somewhere safe.
+### 3. Unlock your vault & connect your Steam account
+On first open, create a **Master Passphrase** (at least 8 characters) to initialize `data/vault.json` (if you are upgrading from an older install, it automatically encrypts and migrates your existing saved accounts and shreds the old key file).
+
+Then open **Steam & Vault Setup**:
+- **Without 2FA keys:** Enter your Steam username and password, click **Save Account Locally**, then **Connect to Steam** and approve on your phone or enter your 5-character Guard code. You can scan your real inventory and list items, confirming them on your phone as usual.
+- **Built-in Authenticator (SDA) or `.maFile` (auto-confirm):** Open the **Authenticator (SDA)** tab to attach this app directly as your Steam Mobile Authenticator (write down your `Rxxxxx` revocation code — the app requires you to confirm it before finalizing with your SMS code), or import an existing `.maFile` in **Steam & Vault Setup**.
+  - Note: enabling or switching authenticators triggers Steam's standard 7–15 day trade/market hold. Keep your Steam revocation code (`Rxxxxx`) and an encrypted backup somewhere safe.
 
 ### 4. Go live
 1. Set your **Auto-Confirm Cap** (e.g. `$1.00`) in the Overview tab and click **Save Controls**.
@@ -91,9 +94,9 @@ Drop a new folder in `plugins/<game-id>/index.js` following [plugins/README.md](
 ## Privacy & security
 
 - **Local-only server:** Binds strictly to `127.0.0.1` and talks only to Steam (plus GitHub when you check for updates).
-- **Web security protections:** Enforces strict `Host` header validation (blocks DNS rebinding), `Origin` / `Sec-Fetch-Site` checks, per-session `X-CSRF-Token` validation on all state-changing API routes, `Content-Security-Policy`, `X-Frame-Options: DENY`, `no-store` API caching, and sanitized HTML/CSS rendering.
-- **Encrypted local credentials:** Saved Steam credentials and `.maFile` secrets are encrypted on disk (`AES-256-GCM`) inside the gitignored `data/` folder and redacted from logs. Never share `data/`, your `.maFile`, or your Steam revocation code.
-- **Pre-push privacy scanner:** A Git `pre-commit` / `pre-push` hook (`npm run check:privacy`) automatically scans tracked files before every commit and push to block accidental leaks of API keys, `.maFile` secrets, emails, or local PC paths/usernames.
+- **Web security protections:** Enforces strict `Host` header validation (blocks DNS rebinding), `Origin` / `Referer` / `Sec-Fetch-Site` checks, `HttpOnly; SameSite=Strict` session cookies, double-submit `X-CSRF-Token` validation on all state-changing API routes, `Content-Security-Policy`, `X-Frame-Options: DENY`, `no-store` API caching, and sanitized HTML/CSS rendering.
+- **Master-Password Vault (`data/vault.json`):** Saved Steam passwords, refresh tokens, and SDA keys are encrypted with `scrypt` (`N=131072`) + `AES-256-GCM` with zero key file on disk, atomic `fsync` writes + rolling backups, brute-force unlock backoff, idle + Windows screen-lock auto-lock, and log redaction. Never share `data/`, your `.maFile`, or your Steam revocation code.
+- **Pre-push privacy scanner:** A Git `pre-commit` / `pre-push` hook (`npm run check:privacy`) automatically scans tracked, staged, and pushed files before every commit and push to block accidental leaks of API keys, `.maFile` secrets, emails, or local PC paths/usernames.
 - Unit tests can be run with `npm test`.
 
 ## License

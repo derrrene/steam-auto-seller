@@ -1,0 +1,1189 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import SteamCommunity from 'steamcommunity';
+import SteamTotp from 'steam-totp';
+import { EAuthSessionGuardType, EAuthTokenPlatformType, LoginSession } from 'steam-session';
+import { DATA_DIR } from './configStore.js';
+import { logger } from './logger.js';
+
+const ENROLLMENT_IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
+const TIME_OFFSET_REFRESH_MS = 5 * 60 * 1000; // 5 minutes
+const EXPORT_AAD = 'sas-mafile-export-v1';
+const EXPORT_SCRYPT_PARAMS = Object.freeze({
+  alg: 'scrypt',
+  N: 131072,
+  r: 8,
+  p: 1,
+  maxmem: 268435456,
+});
+
+function makeHttpError(message, statusCode = 400, extra = {}) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  Object.assign(err, extra);
+  return err;
+}
+
+function timingSafeCodeEqual(a, b) {
+  const normA = String(a ?? '').trim().toUpperCase();
+  const normB = String(b ?? '').trim().toUpperCase();
+  if (!normA || !normB) return false;
+  const bufA = Buffer.from(normA, 'utf8');
+  const bufB = Buffer.from(normB, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isAmbiguousNetworkError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    ['ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN', 'EPIPE', 'ESOCKETTIMEDOUT'].includes(code) ||
+    /timeout|timed out|socket hang up|network|econnreset|http 5\d\d|service unavailable|bad gateway/i.test(msg)
+  );
+}
+
+function isBadActivationCodeError(err) {
+  const eresult = Number(err?.eresult ?? err?.status ?? 0);
+  const msg = String(err?.message || '').toLowerCase();
+  return eresult === 89 || /bad\s*activation|invalid.*code|mismatch|eresult\s*89|wrong\s*code/i.test(msg);
+}
+
+function mapEnableTwoFactorError(err, res) {
+  const status = Number(res?.status ?? err?.eresult ?? 0);
+  if (status === 29) {
+    return 'This Steam account already has a Mobile Authenticator enabled (EResult 29). Remove the existing authenticator in Steam first (note: Steam applies a 15-day trade/market hold when switching authenticators).';
+  }
+  if (status === 84) {
+    return 'Steam rejected 2FA setup (EResult 84): rate limited or no verified phone number is linked to this Steam account.';
+  }
+  if (status === 2) {
+    return 'Steam rejected the Mobile App session token (EResult 2). Please retry enrollment.';
+  }
+  if (err?.message) {
+    return `Failed to initiate Steam Mobile Authenticator: ${err.message}`;
+  }
+  return `Steam enableTwoFactor returned unexpected status ${status || 'unknown'}.`;
+}
+
+function writeAtomicRestrictedFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'wx', 0o600);
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, filePath);
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(filePath, 0o600);
+      } catch {}
+    }
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    if (fs.existsSync(tmp)) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Encrypt an exported .maFile object with scrypt + AES-256-GCM for safe portable backup.
+ */
+export function encryptExportedMaFile(maFileObj, exportPassphrase, scryptParams = EXPORT_SCRYPT_PARAMS) {
+  if (typeof exportPassphrase !== 'string' || exportPassphrase.length < 8 || exportPassphrase.length > 512) {
+    throw makeHttpError('Export passphrase must be between 8 and 512 characters.', 400);
+  }
+  const salt = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(12);
+  const N = Number(scryptParams.N || EXPORT_SCRYPT_PARAMS.N);
+  const r = Number(scryptParams.r || EXPORT_SCRYPT_PARAMS.r);
+  const p = Number(scryptParams.p || EXPORT_SCRYPT_PARAMS.p);
+  const maxmem = Number(scryptParams.maxmem || EXPORT_SCRYPT_PARAMS.maxmem);
+  const key = crypto.scryptSync(Buffer.from(exportPassphrase, 'utf8'), salt, 32, { N, r, p, maxmem });
+  const plaintext = Buffer.from(JSON.stringify(maFileObj), 'utf8');
+
+  try {
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    cipher.setAAD(Buffer.from(EXPORT_AAD, 'utf8'));
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return {
+      format: 'sas-mafile-encrypted',
+      version: 1,
+      kdf: { alg: 'scrypt', N, r, p, maxmem, salt: salt.toString('base64') },
+      cipher: {
+        alg: 'aes-256-gcm',
+        iv: iv.toString('base64'),
+        tag: tag.toString('base64'),
+        aad: EXPORT_AAD,
+        data: encrypted.toString('base64'),
+      },
+    };
+  } finally {
+    key.fill(0);
+    plaintext.fill(0);
+  }
+}
+
+/**
+ * Decrypt a portable .sas-mafile.enc bundle produced by exportMaFile(format='encrypted').
+ */
+export function decryptExportedMaFile(bundleInput, exportPassphrase) {
+  const bundle = typeof bundleInput === 'string' ? JSON.parse(bundleInput) : bundleInput;
+  if (!bundle || typeof bundle !== 'object' || bundle.format !== 'sas-mafile-encrypted' || bundle.version !== 1) {
+    throw new Error('Invalid encrypted .sas-mafile.enc bundle.');
+  }
+  if (!bundle.kdf || bundle.kdf.alg !== 'scrypt' || !bundle.cipher || bundle.cipher.alg !== 'aes-256-gcm') {
+    throw new Error('Unsupported encrypted .maFile algorithm.');
+  }
+  const salt = Buffer.from(String(bundle.kdf.salt || ''), 'base64');
+  const iv = Buffer.from(String(bundle.cipher.iv || ''), 'base64');
+  const tag = Buffer.from(String(bundle.cipher.tag || ''), 'base64');
+  const data = Buffer.from(String(bundle.cipher.data || ''), 'base64');
+  if (salt.length !== 32 || iv.length !== 12 || tag.length !== 16) {
+    throw new Error('Malformed encrypted .maFile cryptographic parameters.');
+  }
+  const key = crypto.scryptSync(Buffer.from(String(exportPassphrase || ''), 'utf8'), salt, 32, {
+    N: Number(bundle.kdf.N),
+    r: Number(bundle.kdf.r),
+    p: Number(bundle.kdf.p),
+    maxmem: Number(bundle.kdf.maxmem || 268435456),
+  });
+  let plaintext = null;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    decipher.setAAD(Buffer.from(EXPORT_AAD, 'utf8'));
+    decipher.setAuthTag(tag);
+    plaintext = Buffer.concat([decipher.update(data), decipher.final()]);
+    return JSON.parse(plaintext.toString('utf8'));
+  } finally {
+    key.fill(0);
+    if (Buffer.isBuffer(plaintext)) plaintext.fill(0);
+  }
+}
+
+export class SdaManager extends EventEmitter {
+  constructor({
+    configStore,
+    dataDir = null,
+    LoginSessionClass = LoginSession,
+    SteamCommunityClass = SteamCommunity,
+    SteamTotpLib = SteamTotp,
+    scryptParams = EXPORT_SCRYPT_PARAMS,
+  } = {}) {
+    super();
+    this.configStore = configStore;
+    this.dataDir = dataDir || configStore?.dataDir || DATA_DIR;
+    this._LoginSession = LoginSessionClass;
+    this._SteamCommunity = SteamCommunityClass;
+    this._SteamTotp = SteamTotpLib;
+    this._scryptParams = scryptParams;
+
+    this._timeOffset = 0;
+    this._lastOffsetSyncAt = 0;
+    this._session = null;
+    this._idleTimer = null;
+  }
+
+  _requireUnlockedVault() {
+    if (!this.configStore || !this.configStore.isVaultUnlocked()) {
+      throw makeHttpError('Vault is locked. Unlock your Master Passphrase first.', 423, {
+        code: 'VAULT_LOCKED',
+      });
+    }
+  }
+
+  _clearIdleTimer() {
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+  }
+
+  _touchSessionExpiry() {
+    this._clearIdleTimer();
+    if (!this._session) return;
+    this._session.expiresAt = Date.now() + ENROLLMENT_IDLE_TIMEOUT_MS;
+    this._idleTimer = setTimeout(() => {
+      logger.warn('sda', 'SDA enrollment session expired after 15 minutes of inactivity — clearing transient memory.');
+      this._zeroizeSession();
+      this.emit('status', this.getState());
+    }, ENROLLMENT_IDLE_TIMEOUT_MS);
+    this._idleTimer.unref?.();
+  }
+
+  _zeroizeSession() {
+    this._clearIdleTimer();
+    const s = this._session;
+    if (!s) return;
+    if (s.mobileSession) {
+      try {
+        s.mobileSession.cancelLoginAttempt?.();
+      } catch {}
+      try {
+        s.mobileSession.removeAllListeners?.();
+      } catch {}
+    }
+    if (s.pending) {
+      s.pending.sharedSecret = '';
+      s.pending.identitySecret = '';
+      s.pending.revocationCode = '';
+      s.pending.secret1 = '';
+      s.pending.uri = '';
+    }
+    s.mobileSession = null;
+    s.community = null;
+    s.authPromise = null;
+    this._session = null;
+  }
+
+  /**
+   * Public safe status snapshot (NEVER includes sharedSecret, identitySecret, secret1, or revocationCode).
+   */
+  getState() {
+    const s = this._session;
+    if (!s) {
+      return {
+        state: 'idle',
+        accountId: null,
+        accountLabel: '',
+        steamId: null,
+        guardDomain: null,
+        awaitingDeviceConfirm: false,
+        hasRecoveryFile: false,
+        recoveryFileName: null,
+        revocationConfirmed: false,
+        needsReauth: false,
+        lastError: null,
+        startedAt: null,
+        expiresAt: null,
+      };
+    }
+    return {
+      state: s.state,
+      accountId: s.accountId,
+      accountLabel: s.accountLabel,
+      steamId: s.steamId || null,
+      guardDomain: s.guardDomain || null,
+      awaitingDeviceConfirm: Boolean(s.awaitingDeviceConfirm),
+      hasRecoveryFile: Boolean(s.hasRecoveryFile),
+      recoveryFileName: s.recoveryFileName || null,
+      revocationConfirmed: Boolean(s.revocationConfirmed),
+      needsReauth: Boolean(!s.community && (s.state === 'awaiting_revocation_confirm' || s.state === 'awaiting_sms_code' || s.state === 'uncertain')),
+      lastError: s.lastError ? logger.redactText(s.lastError) : null,
+      startedAt: s.startedAt,
+      expiresAt: s.expiresAt ? new Date(s.expiresAt).toISOString() : null,
+    };
+  }
+
+  cancelEnrollment() {
+    this._zeroizeSession();
+    this.emit('status', this.getState());
+    return this.getState();
+  }
+
+  async _syncTimeOffset({ force = false } = {}) {
+    if (!force && this._lastOffsetSyncAt > 0 && Date.now() - this._lastOffsetSyncAt < TIME_OFFSET_REFRESH_MS) {
+      return this._timeOffset;
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(this._timeOffset);
+      }, 10_000);
+      timer.unref?.();
+
+      try {
+        this._SteamTotp.getTimeOffset((err, offset) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (!err && Number.isFinite(offset)) {
+            this._timeOffset = offset;
+            this._lastOffsetSyncAt = Date.now();
+            logger.info('sda', `Synced Steam server time offset for SDA: ${offset}s`);
+          }
+          resolve(this._timeOffset);
+        });
+      } catch {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(this._timeOffset);
+        }
+      }
+    });
+  }
+
+  generateAuthCode(accountId = null) {
+    this._requireUnlockedVault();
+    const acc = this.configStore.getAccountRaw(accountId);
+    if (!acc || !acc.sharedSecret) return null;
+    const code = this._SteamTotp.generateAuthCode(acc.sharedSecret, this._timeOffset);
+    const secondsRemaining = 30 - (Math.floor(Date.now() / 1000 + this._timeOffset) % 30);
+    return {
+      accountId: acc.id,
+      code,
+      secondsRemaining,
+    };
+  }
+
+  async _authenticateMobileSession({ accountName, password, steamGuardCode = undefined, timeoutMs = 45_000 }) {
+    const mobileSession = new this._LoginSession(EAuthTokenPlatformType.MobileApp);
+    mobileSession.loginTimeout = 120_000;
+
+    let resolveAuth;
+    let rejectAuth;
+    let settled = false;
+
+    const authPromise = new Promise((resolve, reject) => {
+      resolveAuth = resolve;
+      rejectAuth = reject;
+    });
+    // Prevent unhandled rejection if caller doesn't await immediately
+    authPromise.catch(() => {});
+
+    const cleanupListeners = () => {
+      try {
+        mobileSession.removeAllListeners?.('authenticated');
+        mobileSession.removeAllListeners?.('timeout');
+        mobileSession.removeAllListeners?.('error');
+      } catch {}
+    };
+
+    mobileSession.on('authenticated', () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolveAuth(mobileSession);
+    });
+
+    mobileSession.on('timeout', () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      rejectAuth(makeHttpError('Steam MobileApp login timed out. Please try again.', 408));
+    });
+
+    mobileSession.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      rejectAuth(makeHttpError(`Steam MobileApp login error: ${err?.message || 'Unknown error'}`, 400));
+    });
+
+    const startRes = await mobileSession.startWithCredentials({
+      accountName,
+      password,
+      steamGuardCode,
+    });
+
+    return { mobileSession, startRes, authPromise, timeoutMs };
+  }
+
+  async _awaitAuthenticated(authPromise, timeoutMs = 30_000) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        reject(makeHttpError('Timed out waiting for Steam MobileApp authentication.', 408));
+      }, timeoutMs);
+      timer.unref?.();
+
+      authPromise.then(
+        (session) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(session);
+        },
+        (err) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+
+  async _buildCommunityFromMobileSession(mobileSession) {
+    const cookies = await mobileSession.getWebCookies();
+    const accessToken = mobileSession.accessToken;
+    const refreshToken = mobileSession.refreshToken;
+    const steamId64 =
+      typeof mobileSession.steamID?.getSteamID64 === 'function'
+        ? mobileSession.steamID.getSteamID64()
+        : String(mobileSession.steamID || '');
+
+    logger.addRedactedValues([accessToken, refreshToken, ...(Array.isArray(cookies) ? cookies : [])].filter(Boolean));
+
+    if (!accessToken) {
+      throw makeHttpError('Steam MobileApp session did not provide an access token.', 500);
+    }
+
+    const community = new this._SteamCommunity();
+    community.setCookies(cookies);
+    community.setMobileAppAccessToken(accessToken);
+
+    return { community, steamId64 };
+  }
+
+  _writeEmergencyRecoveryFile(steamId64, maFileRecord) {
+    const safeSteamId = String(steamId64 || 'unknown').replace(/[^0-9a-zA-Z_-]/g, '') || 'unknown';
+    const fileName = `sda-recovery-${safeSteamId}-${Date.now()}.enc`;
+    const filePath = path.join(this.dataDir, fileName);
+    const encryptedEnvelope = this.configStore.encryptWithVaultKey(
+      {
+        createdAt: new Date().toISOString(),
+        kind: 'sda_emergency_recovery',
+        maFile: maFileRecord,
+      },
+      'sas-sda-recovery-v1'
+    );
+    writeAtomicRestrictedFile(filePath, JSON.stringify(encryptedEnvelope, null, 2));
+    return { fileName, filePath };
+  }
+
+  _findExistingRecoveryFile(steamId64) {
+    if (!steamId64 || !fs.existsSync(this.dataDir)) return null;
+    const prefix = `sda-recovery-${String(steamId64).replace(/[^0-9a-zA-Z_-]/g, '')}-`;
+    try {
+      const files = fs
+        .readdirSync(this.dataDir)
+        .filter((f) => f.startsWith(prefix) && f.endsWith('.enc'))
+        .sort()
+        .reverse();
+      return files[0] || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async _completeMobileAuthAndEnableTwoFactor() {
+    const s = this._session;
+    if (!s || !s.mobileSession) {
+      throw makeHttpError('No active SDA login session.', 400);
+    }
+
+    s.state = 'enabling_2fa';
+    s.lastError = null;
+    this._touchSessionExpiry();
+    this.emit('status', this.getState());
+
+    const { community, steamId64 } = await this._buildCommunityFromMobileSession(s.mobileSession);
+    s.community = community;
+    s.steamId = steamId64;
+    s.mobileSession = null;
+    s.authPromise = null;
+
+    const enableRes = await new Promise((resolve, reject) => {
+      community.enableTwoFactor((err, response) => {
+        if (err || !response || Number(response.status) !== 1) {
+          return reject(makeHttpError(mapEnableTwoFactorError(err, response), 400, { eresult: response?.status ?? err?.eresult }));
+        }
+        resolve(response);
+      });
+    });
+
+    const sharedSecret = String(enableRes.shared_secret || '').trim();
+    const identitySecret = String(enableRes.identity_secret || '').trim();
+    const revocationCode = String(enableRes.revocation_code || '').trim();
+    if (!sharedSecret || !identitySecret || !revocationCode) {
+      throw makeHttpError('Steam enableTwoFactor response was missing required authenticator secrets.', 502);
+    }
+
+    const serialNumber = String(enableRes.serial_number || '').trim();
+    const tokenGid = String(enableRes.token_gid || '').trim();
+    const secret1 = String(enableRes.secret_1 || '').trim();
+    const uri = String(enableRes.uri || '').trim();
+    const serverTime = String(enableRes.server_time || '').trim();
+    const deviceId = this._SteamTotp.getDeviceID(steamId64);
+
+    // Register ALL new secrets in logger redaction BEFORE any disk write or log
+    logger.addRedactedValues([sharedSecret, identitySecret, revocationCode, secret1, uri].filter(Boolean));
+
+    const maFileRecord = {
+      shared_secret: sharedSecret,
+      serial_number: serialNumber,
+      revocation_code: revocationCode,
+      uri,
+      server_time: serverTime,
+      account_name: enableRes.account_name || s.username,
+      token_gid: tokenGid,
+      identity_secret: identitySecret,
+      secret_1: secret1,
+      status: Number(enableRes.status || 1),
+      device_id: deviceId,
+      fully_enrolled: false,
+      Session: { SteamID: steamId64 },
+    };
+
+    // ATOMIC CRASH-SAFE COMMIT BEFORE SMS / FINALIZE:
+    // 1. Save pending record into encrypted vault (with fsync + rolling backup)
+    this.configStore.updateAccount(s.accountId, {
+      sharedSecret,
+      identitySecret,
+      revocationCode,
+      serialNumber,
+      tokenGid,
+      secret1,
+      uri,
+      serverTime,
+      deviceId,
+      steamId: steamId64,
+      fullyEnrolled: false,
+      sdaManaged: true,
+      enrollmentState: 'awaiting_revocation_confirm',
+    });
+
+    // 2. Write vault-key-encrypted emergency recovery file (NEVER plaintext on disk!)
+    const recovery = this._writeEmergencyRecoveryFile(steamId64, maFileRecord);
+
+    s.pending = {
+      sharedSecret,
+      identitySecret,
+      revocationCode,
+      serialNumber,
+      tokenGid,
+      secret1,
+      uri,
+      serverTime,
+      deviceId,
+      steamId: steamId64,
+    };
+    s.hasRecoveryFile = true;
+    s.recoveryFileName = recovery.fileName;
+    s.revocationConfirmed = false;
+    s.state = 'awaiting_revocation_confirm';
+    s.lastError = null;
+    this._touchSessionExpiry();
+
+    logger.success(
+      'sda',
+      `Initiated Steam Mobile Authenticator for "${s.accountLabel}" and committed encrypted pending secrets + emergency recovery snapshot.`
+    );
+    this.emit('status', this.getState());
+
+    return {
+      state: 'awaiting_revocation_confirm',
+      accountId: s.accountId,
+      steamId: steamId64,
+      revocationCode,
+      hasRecoveryFile: true,
+      recoveryFileName: recovery.fileName,
+    };
+  }
+
+  /**
+   * Step 1: Begin Built-in Steam Desktop Authenticator enrollment.
+   */
+  async startEnrollment({ accountId = null, password = null, acknowledgedHolds = false } = {}) {
+    this._requireUnlockedVault();
+
+    if (acknowledgedHolds !== true) {
+      throw makeHttpError(
+        'You must acknowledge Steam 7-day / 15-day Market & Trade hold rules before enabling Steam Guard Authenticator.',
+        400
+      );
+    }
+
+    if (this._session && this._session.state !== 'idle' && this._session.state !== 'completed' && this._session.state !== 'error') {
+      throw makeHttpError('An authenticator enrollment session is already active. Cancel or finish it first.', 409);
+    }
+
+    const acc = this.configStore.getAccountRaw(accountId);
+    if (!acc) {
+      throw makeHttpError('Selected Steam account was not found in the vault.', 404);
+    }
+    if (!acc.username) {
+      throw makeHttpError('Steam username must be saved on this account before enrolling SDA.', 400);
+    }
+    if (acc.fullyEnrolled && acc.sharedSecret) {
+      throw makeHttpError('This account already has an enrolled Steam Guard Authenticator.', 409);
+    }
+
+    const effectivePassword = typeof password === 'string' && password.length > 0 ? password : acc.password;
+    if (!effectivePassword) {
+      throw makeHttpError('Steam account password is required to start Mobile Authenticator enrollment.', 400);
+    }
+    logger.addRedactedValues([effectivePassword]);
+
+    await this._syncTimeOffset({ force: true });
+
+    this._zeroizeSession();
+    this._session = {
+      state: 'authenticating',
+      accountId: acc.id,
+      accountLabel: acc.label || acc.username,
+      username: acc.username,
+      steamId: acc.steamId || null,
+      guardDomain: null,
+      awaitingDeviceConfirm: false,
+      mobileSession: null,
+      authPromise: null,
+      community: null,
+      pending: null,
+      hasRecoveryFile: false,
+      recoveryFileName: null,
+      revocationConfirmed: false,
+      lastError: null,
+      startedAt: new Date().toISOString(),
+      expiresAt: Date.now() + ENROLLMENT_IDLE_TIMEOUT_MS,
+    };
+    this._touchSessionExpiry();
+    this.emit('status', this.getState());
+
+    try {
+      const { mobileSession, startRes, authPromise } = await this._authenticateMobileSession({
+        accountName: acc.username,
+        password: effectivePassword,
+      });
+
+      this._session.mobileSession = mobileSession;
+      this._session.authPromise = authPromise;
+
+      if (startRes?.actionRequired) {
+        const actions = Array.isArray(startRes.validActions) ? startRes.validActions : [];
+        const emailAction = actions.find((a) => a.type === EAuthSessionGuardType.EmailCode);
+        const hasDeviceConfirm = actions.some((a) => a.type === EAuthSessionGuardType.DeviceConfirmation);
+
+        this._session.state = 'awaiting_login_guard';
+        this._session.awaitingDeviceConfirm = hasDeviceConfirm;
+        this._session.guardDomain = emailAction?.detail
+          ? `email (${emailAction.detail})`
+          : hasDeviceConfirm
+          ? 'Steam Mobile App'
+          : 'Steam Guard Code';
+        this._touchSessionExpiry();
+        this.emit('status', this.getState());
+
+        logger.info('sda', `SDA enrollment waiting for login Guard code (${this._session.guardDomain}).`);
+        return {
+          state: 'awaiting_login_guard',
+          accountId: acc.id,
+          guardDomain: this._session.guardDomain,
+          awaitingDeviceConfirm: hasDeviceConfirm,
+        };
+      }
+
+      await this._awaitAuthenticated(authPromise, 30_000);
+      return await this._completeMobileAuthAndEnableTwoFactor();
+    } catch (err) {
+      if (this._session) {
+        this._session.lastError = err.message;
+        this._session.state = 'error';
+        this.emit('status', this.getState());
+      }
+      this._zeroizeSession();
+      throw err;
+    }
+  }
+
+  /**
+   * Step 2 (if required): Feed Steam Guard login code (Email/Device) to MobileApp LoginSession.
+   */
+  async submitLoginGuardCode(code) {
+    this._requireUnlockedVault();
+    const s = this._session;
+    if (!s || s.state !== 'awaiting_login_guard' || !s.mobileSession) {
+      throw makeHttpError('SDA enrollment is not currently waiting for a login Guard code.', 400);
+    }
+
+    const trimmed = String(code ?? '').trim();
+    if (!trimmed) {
+      throw makeHttpError('Steam Guard code is required.', 400);
+    }
+
+    this._touchSessionExpiry();
+
+    try {
+      await s.mobileSession.submitSteamGuardCode(trimmed);
+    } catch (err) {
+      s.lastError = `Steam Guard code rejected: ${err.message}`;
+      this.emit('status', this.getState());
+      throw makeHttpError(s.lastError, 400);
+    }
+
+    try {
+      await this._awaitAuthenticated(s.authPromise, 30_000);
+      return await this._completeMobileAuthAndEnableTwoFactor();
+    } catch (err) {
+      s.lastError = err.message;
+      s.state = 'error';
+      this.emit('status', this.getState());
+      this._zeroizeSession();
+      throw err;
+    }
+  }
+
+  /**
+   * Step 3: Verify user recorded the revocation code (Rxxxxx) before accepting SMS code.
+   */
+  confirmRevocationCode(typedCode) {
+    this._requireUnlockedVault();
+    const s = this._session;
+    if (!s || !s.pending || !s.pending.revocationCode) {
+      throw makeHttpError('No pending authenticator revocation code to confirm.', 400);
+    }
+    if (!['awaiting_revocation_confirm', 'awaiting_sms_code', 'uncertain'].includes(s.state)) {
+      throw makeHttpError(`Cannot confirm revocation code in state "${s.state}".`, 400);
+    }
+
+    if (!timingSafeCodeEqual(typedCode, s.pending.revocationCode)) {
+      throw makeHttpError(
+        'Revocation code does not match. Carefully verify and re-type your Rxxxxx revocation code.',
+        400
+      );
+    }
+
+    s.revocationConfirmed = true;
+    s.state = 'awaiting_sms_code';
+    s.lastError = null;
+    this._touchSessionExpiry();
+
+    this.configStore.updateAccount(s.accountId, {
+      enrollmentState: 'awaiting_sms_code',
+    });
+
+    this.emit('status', this.getState());
+    return {
+      state: 'awaiting_sms_code',
+      accountId: s.accountId,
+      steamId: s.steamId,
+      revocationConfirmed: true,
+    };
+  }
+
+  /**
+   * Step 4: Finalize 2FA activation with SMS/Email activation code.
+   * HARD REJECTS unless confirmedRevocationCode matches pending.revocationCode via timingSafeEqual!
+   */
+  async finalizeEnrollment({ activationCode, confirmedRevocationCode, password = null } = {}) {
+    this._requireUnlockedVault();
+    const s = this._session;
+    if (!s || !s.pending || !s.pending.sharedSecret || !s.pending.revocationCode) {
+      throw makeHttpError('No pending authenticator enrollment to finalize.', 400);
+    }
+
+    // Hard server-enforced revocation code backup gate
+    if (!timingSafeCodeEqual(confirmedRevocationCode, s.pending.revocationCode)) {
+      throw makeHttpError(
+        'Cannot finalize 2FA: confirmedRevocationCode must match your saved Rxxxxx revocation code.',
+        400
+      );
+    }
+
+    const trimmedCode = String(activationCode ?? '').trim();
+    if (!trimmedCode || trimmedCode.length < 3 || trimmedCode.length > 20) {
+      throw makeHttpError('A valid SMS/Email activation code is required.', 400);
+    }
+
+    this._touchSessionExpiry();
+    s.revocationConfirmed = true;
+
+    // If resumed after crash/restart without an active community instance, re-authenticate MobileApp session
+    if (!s.community) {
+      const acc = this.configStore.getAccountRaw(s.accountId);
+      const effectivePassword =
+        typeof password === 'string' && password.length > 0 ? password : acc?.password || '';
+      if (!acc?.username || !effectivePassword) {
+        throw makeHttpError(
+          'Re-authentication password is required to resume finalization after a restart.',
+          400
+        );
+      }
+      logger.addRedactedValues([effectivePassword]);
+      const { mobileSession, startRes, authPromise } = await this._authenticateMobileSession({
+        accountName: acc.username,
+        password: effectivePassword,
+      });
+      if (startRes?.actionRequired) {
+        try {
+          mobileSession.cancelLoginAttempt?.();
+        } catch {}
+        throw makeHttpError(
+          'Steam requires a fresh login Guard code to re-authenticate. Please verify TOTP or re-authenticate first.',
+          400
+        );
+      }
+      await this._awaitAuthenticated(authPromise, 30_000);
+      const built = await this._buildCommunityFromMobileSession(mobileSession);
+      s.community = built.community;
+    }
+
+    await this._syncTimeOffset();
+
+    s.state = 'finalizing';
+    s.lastError = null;
+    this.emit('status', this.getState());
+
+    const secretBuf = Buffer.from(s.pending.sharedSecret, 'base64');
+    try {
+      await new Promise((resolve, reject) => {
+        s.community.finalizeTwoFactor(secretBuf, trimmedCode, (err) => {
+          if (err) return reject(err);
+          resolve();
+        });
+      });
+
+      const enrolledAt = new Date().toISOString();
+      const accountId = s.accountId;
+      const steamId = s.steamId;
+      const accountLabel = s.accountLabel;
+
+      this.configStore.updateAccount(accountId, {
+        fullyEnrolled: true,
+        sdaManaged: true,
+        enrolledAt,
+        enrollmentState: 'enrolled',
+      });
+
+      logger.success(
+        'sda',
+        `Steam Guard Mobile Authenticator finalized and active for "${accountLabel}"!`
+      );
+
+      this._zeroizeSession();
+      this.emit('status', this.getState());
+
+      return {
+        state: 'completed',
+        accountId,
+        steamId,
+        fullyEnrolled: true,
+        sdaManaged: true,
+        enrolledAt,
+      };
+    } catch (err) {
+      if (isBadActivationCodeError(err)) {
+        // Keep pending secrets completely intact for retry!
+        s.state = 'awaiting_sms_code';
+        s.lastError = 'Invalid SMS/Email activation code (EResult 89). Please check the code and retry.';
+        this._touchSessionExpiry();
+        this.emit('status', this.getState());
+        throw makeHttpError(s.lastError, 400, { eresult: 89, retryable: true });
+      }
+
+      if (isAmbiguousNetworkError(err)) {
+        // NEVER delete pending secrets on ambiguous failure!
+        s.state = 'uncertain';
+        s.lastError = `Network error during finalization (${err.message}). Your authenticator secrets are safely preserved — test a live TOTP code or retry.`;
+        this._touchSessionExpiry();
+        this.configStore.updateAccount(s.accountId, {
+          enrollmentState: 'uncertain',
+        });
+        this.emit('status', this.getState());
+        throw makeHttpError(s.lastError, 502, { enrollmentState: 'uncertain', retryable: true });
+      }
+
+      // Preserve pending secrets on any unexpected error too
+      s.state = 'awaiting_sms_code';
+      s.lastError = `Finalize failed: ${err.message}`;
+      this._touchSessionExpiry();
+      this.emit('status', this.getState());
+      throw makeHttpError(s.lastError, 400, { retryable: true });
+    } finally {
+      secretBuf.fill(0);
+    }
+  }
+
+  /**
+   * Recover an incomplete (fullyEnrolled === false) authenticator enrollment after crash/restart.
+   */
+  resumePendingEnrollment(accountId = null) {
+    this._requireUnlockedVault();
+    const acc = this.configStore.getAccountRaw(accountId);
+    if (!acc) {
+      throw makeHttpError('Account not found in vault.', 404);
+    }
+    if (acc.fullyEnrolled) {
+      throw makeHttpError('This account authenticator is already fully enrolled.', 400);
+    }
+    if (!acc.sharedSecret || !acc.revocationCode) {
+      throw makeHttpError('No pending incomplete authenticator secrets found for this account.', 404);
+    }
+
+    this._zeroizeSession();
+    const recoveryFileName = this._findExistingRecoveryFile(acc.steamId);
+
+    this._session = {
+      state: 'awaiting_revocation_confirm',
+      accountId: acc.id,
+      accountLabel: acc.label || acc.username,
+      username: acc.username,
+      steamId: acc.steamId || null,
+      guardDomain: null,
+      awaitingDeviceConfirm: false,
+      mobileSession: null,
+      authPromise: null,
+      community: null,
+      pending: {
+        sharedSecret: acc.sharedSecret,
+        identitySecret: acc.identitySecret,
+        revocationCode: acc.revocationCode,
+        serialNumber: acc.serialNumber,
+        tokenGid: acc.tokenGid,
+        secret1: acc.secret1,
+        uri: acc.uri,
+        serverTime: acc.serverTime,
+        deviceId: acc.deviceId,
+        steamId: acc.steamId,
+      },
+      hasRecoveryFile: Boolean(recoveryFileName),
+      recoveryFileName,
+      revocationConfirmed: false,
+      lastError: null,
+      startedAt: new Date().toISOString(),
+      expiresAt: Date.now() + ENROLLMENT_IDLE_TIMEOUT_MS,
+    };
+    this._touchSessionExpiry();
+    this.emit('status', this.getState());
+
+    return {
+      state: 'awaiting_revocation_confirm',
+      accountId: acc.id,
+      steamId: acc.steamId || null,
+      revocationCode: acc.revocationCode,
+      hasRecoveryFile: Boolean(recoveryFileName),
+      recoveryFileName,
+      needsReauth: true,
+    };
+  }
+
+  /**
+   * Disable Steam Guard Mobile Authenticator on Steam using revocation_code.
+   * Requires step-up passphrase verification token and archives old authenticator BEFORE clearing!
+   */
+  async disableTwoFactor({ accountId = null, revocationCode, stepUpToken, password = null } = {}) {
+    this._requireUnlockedVault();
+
+    if (!this.configStore.consumeStepUpToken(stepUpToken)) {
+      throw makeHttpError(
+        'Step-up Master Passphrase verification is required or has expired.',
+        403,
+        { code: 'STEP_UP_REQUIRED' }
+      );
+    }
+
+    const acc = this.configStore.getAccountRaw(accountId);
+    if (!acc) {
+      throw makeHttpError('Account not found in vault.', 404);
+    }
+    if (!acc.sharedSecret && !acc.revocationCode) {
+      throw makeHttpError('This account does not have a Steam Guard Mobile Authenticator configured.', 400);
+    }
+
+    const providedRev = String(revocationCode ?? '').trim().toUpperCase();
+    if (!/^R[0-9A-Z]{4,12}$/.test(providedRev)) {
+      throw makeHttpError('A valid Steam revocation code (e.g. R12345) is required to disable 2FA.', 400);
+    }
+    if (acc.revocationCode && !timingSafeCodeEqual(providedRev, acc.revocationCode)) {
+      throw makeHttpError('Provided revocation code does not match the stored revocation code for this account.', 400);
+    }
+
+    const effectivePassword = typeof password === 'string' && password.length > 0 ? password : acc.password;
+    if (!acc.username || !effectivePassword) {
+      throw makeHttpError('Steam username and password are required to authenticate and disable 2FA.', 400);
+    }
+    logger.addRedactedValues([effectivePassword, providedRev]);
+
+    await this._syncTimeOffset({ force: true });
+
+    const twoFactorCode = acc.sharedSecret
+      ? this._SteamTotp.generateAuthCode(acc.sharedSecret, this._timeOffset)
+      : undefined;
+
+    const { mobileSession, startRes, authPromise } = await this._authenticateMobileSession({
+      accountName: acc.username,
+      password: effectivePassword,
+      steamGuardCode: twoFactorCode,
+    });
+
+    if (startRes?.actionRequired) {
+      try {
+        mobileSession.cancelLoginAttempt?.();
+      } catch {}
+      throw makeHttpError(
+        'Steam requested additional Guard verification during disableTwoFactor login. Verify your TOTP secret/clock and retry.',
+        400
+      );
+    }
+
+    await this._awaitAuthenticated(authPromise, 30_000);
+    const { community } = await this._buildCommunityFromMobileSession(mobileSession);
+
+    await new Promise((resolve, reject) => {
+      community.disableTwoFactor(providedRev, (err) => {
+        if (err) return reject(makeHttpError(`Steam disableTwoFactor failed: ${err.message}`, 400));
+        resolve();
+      });
+    });
+
+    // Archive old authenticator secrets BEFORE clearing active fields!
+    const archivedList = Array.isArray(acc.archivedAuthenticators) ? [...acc.archivedAuthenticators] : [];
+    archivedList.push({
+      archivedAt: new Date().toISOString(),
+      reason: 'disabled',
+      steamId: acc.steamId || '',
+      username: acc.username || '',
+      sharedSecret: acc.sharedSecret || '',
+      identitySecret: acc.identitySecret || '',
+      revocationCode: acc.revocationCode || providedRev,
+      serialNumber: acc.serialNumber || '',
+      tokenGid: acc.tokenGid || '',
+      secret1: acc.secret1 || '',
+      uri: acc.uri || '',
+      serverTime: acc.serverTime || '',
+      deviceId: acc.deviceId || '',
+      enrolledAt: acc.enrolledAt || null,
+    });
+
+    this.configStore.updateAccount(acc.id, {
+      archivedAuthenticators: archivedList,
+      sharedSecret: '',
+      identitySecret: '',
+      revocationCode: '',
+      serialNumber: '',
+      tokenGid: '',
+      secret1: '',
+      uri: '',
+      serverTime: '',
+      fullyEnrolled: false,
+      sdaManaged: false,
+      enrolledAt: null,
+      enrollmentState: null,
+    });
+
+    if (this._session?.accountId === acc.id) {
+      this._zeroizeSession();
+      this.emit('status', this.getState());
+    }
+
+    logger.warn(
+      'sda',
+      `Disabled Steam Guard Mobile Authenticator for "${acc.label || acc.username}". Old secrets were archived inside the encrypted vault.`
+    );
+
+    return {
+      disabled: true,
+      accountId: acc.id,
+      steamId: acc.steamId || null,
+      archivedCount: archivedList.length,
+    };
+  }
+
+  /**
+   * Export account authenticator as encrypted (.sas-mafile.enc) or plaintext (.maFile) JSON.
+   * Requires single-use step-up Master Passphrase token. NEVER writes export file to disk.
+   */
+  exportMaFile({ accountId = null, format = 'encrypted', exportPassphrase = '', stepUpToken } = {}) {
+    this._requireUnlockedVault();
+
+    if (!this.configStore.consumeStepUpToken(stepUpToken)) {
+      throw makeHttpError(
+        'Step-up Master Passphrase verification is required or has expired.',
+        403,
+        { code: 'STEP_UP_REQUIRED' }
+      );
+    }
+
+    const acc = this.configStore.getAccountRaw(accountId);
+    if (!acc) {
+      throw makeHttpError('Account not found in vault.', 404);
+    }
+    if (!acc.sharedSecret && !acc.identitySecret) {
+      throw makeHttpError('This account has no Steam Guard authenticator secrets to export.', 400);
+    }
+
+    const safeId = String(acc.steamId || acc.username || acc.id).replace(/[^0-9a-zA-Z_-]/g, '') || 'account';
+    const maFileObj = {
+      shared_secret: acc.sharedSecret || '',
+      serial_number: acc.serialNumber || '',
+      revocation_code: acc.revocationCode || '',
+      uri: acc.uri || '',
+      server_time: acc.serverTime || '',
+      account_name: acc.username || '',
+      token_gid: acc.tokenGid || '',
+      identity_secret: acc.identitySecret || '',
+      secret_1: acc.secret1 || '',
+      status: 1,
+      device_id: acc.deviceId || (acc.steamId ? this._SteamTotp.getDeviceID(acc.steamId) : ''),
+      fully_enrolled: Boolean(acc.fullyEnrolled),
+      Session: {
+        SteamID: acc.steamId || '',
+      },
+    };
+
+    if (format === 'plaintext') {
+      logger.warn('sda', `Exported plaintext .maFile download for "${acc.label || acc.username}".`);
+      return {
+        format: 'plaintext',
+        filename: `${safeId}.maFile`,
+        contentType: 'application/json; charset=utf-8',
+        content: JSON.stringify(maFileObj, null, 2),
+      };
+    }
+
+    if (format !== 'encrypted') {
+      throw makeHttpError('Invalid export format. Expected "encrypted" or "plaintext".', 400);
+    }
+
+    logger.addRedactedValues([exportPassphrase].filter(Boolean));
+    const bundle = encryptExportedMaFile(maFileObj, exportPassphrase, this._scryptParams);
+    logger.info('sda', `Exported encrypted .sas-mafile.enc backup for "${acc.label || acc.username}".`);
+    return {
+      format: 'encrypted',
+      filename: `${safeId}.sas-mafile.enc`,
+      contentType: 'application/json; charset=utf-8',
+      content: JSON.stringify(bundle, null, 2),
+    };
+  }
+
+  /**
+   * Reveal stored revocation code (Rxxxxx) after step-up Master Passphrase verification.
+   */
+  revealRevocationCode({ accountId = null, stepUpToken } = {}) {
+    this._requireUnlockedVault();
+
+    if (!this.configStore.consumeStepUpToken(stepUpToken)) {
+      throw makeHttpError(
+        'Step-up Master Passphrase verification is required or has expired.',
+        403,
+        { code: 'STEP_UP_REQUIRED' }
+      );
+    }
+
+    const acc = this.configStore.getAccountRaw(accountId);
+    if (!acc) {
+      throw makeHttpError('Account not found in vault.', 404);
+    }
+    if (!acc.revocationCode) {
+      throw makeHttpError('No revocation code is stored for this account.', 404);
+    }
+
+    return {
+      accountId: acc.id,
+      steamId: acc.steamId || null,
+      revocationCode: acc.revocationCode,
+    };
+  }
+}
