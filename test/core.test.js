@@ -2013,6 +2013,17 @@ test('Multi-Device LAN Cluster: AES-256-GCM packets, Priority + Automatic Failov
     assert.notEqual(store2.getLocalNodeId(), pc1NodeId, 'Cloned PC must have its own unique nodeId');
     assert.ok(store2.getConfig().cluster.priority < store1.getConfig().cluster.priority, 'Cloned PC starts at lower backup priority');
 
+    // Test manual revealClusterKey & setClusterKey persistence to disk
+    const revStep = store1.createStepUpToken('ClusterTestPass1!');
+    assert.equal(store1.revealClusterKey({ stepUpToken: revStep.token }), pc1Key);
+    const manualKey = crypto.randomBytes(32).toString('hex');
+    const setStep = store2.createStepUpToken('ClusterTransfer1!');
+    assert.equal(store2.setClusterKey(manualKey, { stepUpToken: setStep.token }), manualKey);
+    assert.equal(store2.getClusterKey(), manualKey);
+    const setBackStep = store2.createStepUpToken('ClusterTransfer1!');
+    store2.setClusterKey(pc1Key, { stepUpToken: setBackStep.token });
+    assert.equal(store2.getClusterKey(), pc1Key);
+
     // 4. Standby gating: scheduled Timed Sell & background Auto-Confirm skip cleanly when Standby
     const coord2 = new ClusterCoordinator({ configStore: store2 });
     // Inject a live higher-priority Primary peer

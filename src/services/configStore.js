@@ -1775,7 +1775,7 @@ export class ConfigStore {
     }
     if (!/^[0-9a-f]{64}$/i.test(String(this.vault.security.clusterKey || ''))) {
       this.vault.security.clusterKey = crypto.randomBytes(32).toString('hex');
-      this._saveVaultToDisk();
+      this._saveVault();
       this._syncLoggerRedaction();
     }
     return this.vault.security.clusterKey;
@@ -1802,7 +1802,7 @@ export class ConfigStore {
       this.vault.security = this._makeEmptySecurity();
     }
     this.vault.security.clusterKey = clean;
-    this._saveVaultToDisk();
+    this._saveVault();
     this._syncLoggerRedaction();
     return clean;
   }
