@@ -1031,3 +1031,158 @@ test('SdaManager: atomic pre-SMS commit, server-enforced R-code gate, crash reco
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('SdaManager: async 1-tap DeviceConfirmation advances automatically & built-in LoginApprover approves/denies sign-ins', async () => {
+  const testScrypt = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-sda-approve-'));
+  try {
+    const store = new ConfigStore({ dataDir: tmpDir, scryptParams: testScrypt });
+    store.setupVault('SdaApprovePass1!');
+    const acc = store.addAccount({
+      label: 'Phone Approval Acc',
+      username: 'demo_phone_user',
+      password: 'DemoPassword123!',
+    });
+
+    const synSteamId = ['7656', '1198', '000000002'].join('');
+    const synShared = Buffer.from('unit-test-sda-shared-two').toString('base64');
+    const synIdent = Buffer.from('unit-test-sda-ident-two!').toString('base64');
+    const synRev = ['R', '67890'].join('');
+
+    let triggerApprove = null;
+    class DeferredApprovalLoginSession {
+      constructor() {
+        this._listeners = new Map();
+        this.accessToken = 'fake_mobile_access_tok_2';
+        this.refreshToken = 'fake_mobile_refresh_tok_2';
+        this.steamID = { getSteamID64: () => synSteamId };
+      }
+      on(ev, fn) {
+        this._listeners.set(ev, fn);
+      }
+      removeAllListeners() {
+        this._listeners.clear();
+      }
+      async refreshAccessToken() {
+        this.accessToken = 'fake_refreshed_mobile_access_tok';
+      }
+      async startWithCredentials() {
+        triggerApprove = () => this._listeners.get('authenticated')?.();
+        return {
+          actionRequired: true,
+          validActions: [{ type: 4 }], // EAuthSessionGuardType.DeviceConfirmation ONLY (no code!)
+        };
+      }
+      async getWebCookies() {
+        return ['steamLoginSecure=demo2'];
+      }
+    }
+
+    class FakeCommunity {
+      setCookies() {}
+      setMobileAppAccessToken() {}
+      enableTwoFactor(cb) {
+        cb(null, {
+          status: 1,
+          shared_secret: synShared,
+          identity_secret: synIdent,
+          revocation_code: synRev,
+          serial_number: '9876543210',
+          token_gid: 'gid999',
+          secret_1: Buffer.from('unit-test-sec1-val').toString('base64'),
+          uri: 'otpauth://totp/Steam:demo_phone_user',
+          server_time: '1700000000',
+          account_name: 'demo_phone_user',
+        });
+      }
+    }
+
+    const approvedCalls = [];
+    class FakeLoginApprover {
+      constructor(accessToken, sharedSecret) {
+        this.accessToken = accessToken;
+        this.sharedSecret = sharedSecret;
+      }
+      async getAuthSessionInfo(url) {
+        assert.ok(url.includes('9988776655'));
+        return {
+          ip: '203.0.113.10',
+          location: { city: 'Seattle', state: 'WA', geoloc: 'US' },
+          platformType: 1,
+          deviceFriendlyName: 'Gaming-PC',
+          version: 1,
+          locationMismatch: false,
+          highUsageLogin: false,
+          requestedPersistence: 1,
+        };
+      }
+      async approveAuthSession(req) {
+        approvedCalls.push(req);
+      }
+    }
+
+    const fakeFetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ response: { client_ids: ['9988776655'] } }),
+    });
+
+    const sda = new SdaManager({
+      configStore: store,
+      dataDir: tmpDir,
+      LoginSessionClass: DeferredApprovalLoginSession,
+      LoginApproverClass: FakeLoginApprover,
+      SteamCommunityClass: FakeCommunity,
+      SteamTotpLib: {
+        getTimeOffset: (cb) => cb(null, 0),
+        getDeviceID: () => 'android:test-dev-2',
+        generateAuthCode: () => 'XYZ89',
+      },
+      fetchFn: fakeFetch,
+      scryptParams: testScrypt,
+    });
+
+    // 1. Start enrollment -> returns awaiting_login_guard with acceptsGuardCode=false (no code box!)
+    const startRes = await sda.startEnrollment({ accountId: acc.id, acknowledgedHolds: true });
+    assert.equal(startRes.state, 'awaiting_login_guard');
+    assert.equal(startRes.awaitingDeviceConfirm, true);
+    assert.equal(startRes.acceptsGuardCode, false);
+
+    // 2. Simulate user tapping "Approve" on their phone -> advances automatically to awaiting_revocation_confirm!
+    const advancedPromise = new Promise((resolve) => {
+      const handler = (st) => {
+        if (st.state === 'awaiting_revocation_confirm') {
+          sda.off('status', handler);
+          resolve(st);
+        }
+      };
+      sda.on('status', handler);
+    });
+    triggerApprove();
+    const advancedState = await advancedPromise;
+    assert.equal(advancedState.state, 'awaiting_revocation_confirm');
+
+    // UI can fetch pending revocation code after async transition
+    const pendingRev = sda.getPendingRevocationCode();
+    assert.equal(pendingRev.revocationCode, synRev);
+
+    // 3. Built-in Sign-In Approvals: list pending sign-in and approve it with 1 click
+    const pendingLogins = await sda.getPendingLoginApprovals(acc.id);
+    assert.equal(pendingLogins.sessions.length, 1);
+    assert.equal(pendingLogins.sessions[0].deviceFriendlyName, 'Gaming-PC');
+    assert.equal(pendingLogins.sessions[0].city, 'Seattle');
+
+    const appRes = await sda.respondToLoginApproval({
+      accountId: acc.id,
+      clientId: '9988776655',
+      version: 1,
+      approve: true,
+    });
+    assert.equal(appRes.approved, true);
+    assert.equal(approvedCalls.length, 1);
+    assert.equal(approvedCalls[0].qrChallengeUrl, 'https://s.team/q/1/9988776655');
+    assert.equal(approvedCalls[0].approve, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

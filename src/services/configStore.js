@@ -95,6 +95,7 @@ const EMPTY_ACCOUNT_FIELDS = {
   deviceId: '',
   steamId: '',
   refreshToken: '',
+  mobileRefreshToken: '',
   revocationCode: '',
   serialNumber: '',
   tokenGid: '',
@@ -117,6 +118,7 @@ const ACCOUNT_STRING_FIELDS = [
   'deviceId',
   'steamId',
   'refreshToken',
+  'mobileRefreshToken',
   'revocationCode',
   'serialNumber',
   'tokenGid',
@@ -694,6 +696,7 @@ export class ConfigStore {
       if (acc.sharedSecret) sensitive.push(acc.sharedSecret);
       if (acc.identitySecret) sensitive.push(acc.identitySecret);
       if (acc.refreshToken) sensitive.push(acc.refreshToken);
+      if (acc.mobileRefreshToken) sensitive.push(acc.mobileRefreshToken);
       if (acc.revocationCode) sensitive.push(acc.revocationCode);
       if (acc.secret1) sensitive.push(acc.secret1);
       if (acc.uri) sensitive.push(acc.uri);
@@ -1857,6 +1860,9 @@ export class ConfigStore {
     // Never reuse an old account's refreshToken / steamId after changing username or password
     if ((usernameChanged || passwordChanged) && patch.refreshToken === undefined) {
       acc.refreshToken = '';
+      if (patch.mobileRefreshToken === undefined) {
+        acc.mobileRefreshToken = '';
+      }
       if (usernameChanged && patch.steamId === undefined) {
         acc.steamId = '';
       }

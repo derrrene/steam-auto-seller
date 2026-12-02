@@ -4,7 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import SteamCommunity from 'steamcommunity';
 import SteamTotp from 'steam-totp';
-import { EAuthSessionGuardType, EAuthTokenPlatformType, LoginSession } from 'steam-session';
+import {
+  EAuthSessionGuardType,
+  EAuthTokenPlatformType,
+  ESessionPersistence,
+  LoginApprover,
+  LoginSession,
+} from 'steam-session';
 import { DATA_DIR } from './configStore.js';
 import { logger } from './logger.js';
 
@@ -182,22 +188,32 @@ export class SdaManager extends EventEmitter {
     configStore,
     dataDir = null,
     LoginSessionClass = LoginSession,
+    LoginApproverClass = LoginApprover,
     SteamCommunityClass = SteamCommunity,
     SteamTotpLib = SteamTotp,
+    fetchFn = fetch,
     scryptParams = EXPORT_SCRYPT_PARAMS,
   } = {}) {
     super();
     this.configStore = configStore;
     this.dataDir = dataDir || configStore?.dataDir || DATA_DIR;
     this._LoginSession = LoginSessionClass;
+    this._LoginApprover = LoginApproverClass;
     this._SteamCommunity = SteamCommunityClass;
     this._SteamTotp = SteamTotpLib;
+    this._fetch = fetchFn;
     this._scryptParams = scryptParams;
 
     this._timeOffset = 0;
     this._lastOffsetSyncAt = 0;
     this._session = null;
+    this._lastTerminalError = null;
+    this._mobileTokenCache = new Map(); // accountId -> { accessToken, expiresAtMs }
     this._idleTimer = null;
+  }
+
+  clearMobileSessions() {
+    this._mobileTokenCache.clear();
   }
 
   _requireUnlockedVault() {
@@ -265,11 +281,13 @@ export class SdaManager extends EventEmitter {
         steamId: null,
         guardDomain: null,
         awaitingDeviceConfirm: false,
+        acceptsGuardCode: false,
+        remoteInteractionSeen: false,
         hasRecoveryFile: false,
         recoveryFileName: null,
         revocationConfirmed: false,
         needsReauth: false,
-        lastError: null,
+        lastError: this._lastTerminalError ? logger.redactText(this._lastTerminalError) : null,
         startedAt: null,
         expiresAt: null,
       };
@@ -281,6 +299,8 @@ export class SdaManager extends EventEmitter {
       steamId: s.steamId || null,
       guardDomain: s.guardDomain || null,
       awaitingDeviceConfirm: Boolean(s.awaitingDeviceConfirm),
+      acceptsGuardCode: Boolean(s.acceptsGuardCode),
+      remoteInteractionSeen: Boolean(s.remoteInteractionSeen),
       hasRecoveryFile: Boolean(s.hasRecoveryFile),
       recoveryFileName: s.recoveryFileName || null,
       revocationConfirmed: Boolean(s.revocationConfirmed),
@@ -292,9 +312,34 @@ export class SdaManager extends EventEmitter {
   }
 
   cancelEnrollment() {
+    this._lastTerminalError = null;
     this._zeroizeSession();
     this.emit('status', this.getState());
     return this.getState();
+  }
+
+  /**
+   * Return the active session's pending revocation code ONLY while enrollment is awaiting user confirmation.
+   * Used by the UI when asynchronous DeviceConfirmation / EmailConfirmation advances the wizard in the background.
+   */
+  getPendingRevocationCode() {
+    this._requireUnlockedVault();
+    const s = this._session;
+    if (
+      !s ||
+      !s.pending ||
+      !s.pending.revocationCode ||
+      !['awaiting_revocation_confirm', 'awaiting_sms_code', 'uncertain'].includes(s.state)
+    ) {
+      throw makeHttpError('No active enrollment awaiting revocation code confirmation.', 404);
+    }
+    return {
+      accountId: s.accountId,
+      steamId: s.steamId || null,
+      revocationCode: s.pending.revocationCode,
+      hasRecoveryFile: Boolean(s.hasRecoveryFile),
+      recoveryFileName: s.recoveryFileName || null,
+    };
   }
 
   async _syncTimeOffset({ force = false } = {}) {
@@ -444,7 +489,7 @@ export class SdaManager extends EventEmitter {
     community.setCookies(cookies);
     community.setMobileAppAccessToken(accessToken);
 
-    return { community, steamId64 };
+    return { community, steamId64, accessToken, refreshToken };
   }
 
   _writeEmergencyRecoveryFile(steamId64, maFileRecord) {
@@ -489,11 +534,24 @@ export class SdaManager extends EventEmitter {
     this._touchSessionExpiry();
     this.emit('status', this.getState());
 
-    const { community, steamId64 } = await this._buildCommunityFromMobileSession(s.mobileSession);
+    const { community, steamId64, accessToken, refreshToken } = await this._buildCommunityFromMobileSession(
+      s.mobileSession
+    );
     s.community = community;
     s.steamId = steamId64;
     s.mobileSession = null;
     s.authPromise = null;
+
+    if (refreshToken && this.configStore.isVaultUnlocked()) {
+      try {
+        this.configStore.updateAccount(s.accountId, { mobileRefreshToken: refreshToken });
+      } catch {
+        // Non-fatal
+      }
+    }
+    if (accessToken) {
+      this._cacheMobileAccessToken(s.accountId, accessToken);
+    }
 
     const enableRes = await new Promise((resolve, reject) => {
       community.enableTwoFactor((err, response) => {
@@ -629,8 +687,9 @@ export class SdaManager extends EventEmitter {
 
     await this._syncTimeOffset({ force: true });
 
+    this._lastTerminalError = null;
     this._zeroizeSession();
-    this._session = {
+    const sessionObj = {
       state: 'authenticating',
       accountId: acc.id,
       accountLabel: acc.label || acc.username,
@@ -638,8 +697,11 @@ export class SdaManager extends EventEmitter {
       steamId: acc.steamId || null,
       guardDomain: null,
       awaitingDeviceConfirm: false,
+      acceptsGuardCode: false,
+      remoteInteractionSeen: false,
       mobileSession: null,
       authPromise: null,
+      _completionPromise: null,
       community: null,
       pending: null,
       hasRecoveryFile: false,
@@ -649,6 +711,7 @@ export class SdaManager extends EventEmitter {
       startedAt: new Date().toISOString(),
       expiresAt: Date.now() + ENROLLMENT_IDLE_TIMEOUT_MS,
     };
+    this._session = sessionObj;
     this._touchSessionExpiry();
     this.emit('status', this.getState());
 
@@ -658,44 +721,121 @@ export class SdaManager extends EventEmitter {
         password: effectivePassword,
       });
 
-      this._session.mobileSession = mobileSession;
-      this._session.authPromise = authPromise;
+      sessionObj.mobileSession = mobileSession;
+      sessionObj.authPromise = authPromise;
+
+      if (typeof mobileSession.on === 'function') {
+        mobileSession.on('remoteInteraction', () => {
+          if (this._session !== sessionObj) return;
+          sessionObj.remoteInteractionSeen = true;
+          this._touchSessionExpiry();
+          logger.info('sda', `Sign-in approval opened on Steam Mobile App for "${sessionObj.accountLabel}" — tap Approve to continue.`);
+          this.emit('status', this.getState());
+        });
+      }
 
       if (startRes?.actionRequired) {
         const actions = Array.isArray(startRes.validActions) ? startRes.validActions : [];
         const emailAction = actions.find((a) => a.type === EAuthSessionGuardType.EmailCode);
+        const hasDeviceCode = actions.some((a) => a.type === EAuthSessionGuardType.DeviceCode);
         const hasDeviceConfirm = actions.some((a) => a.type === EAuthSessionGuardType.DeviceConfirmation);
+        const hasEmailConfirm = actions.some((a) => a.type === EAuthSessionGuardType.EmailConfirmation);
+        const acceptsGuardCode = Boolean(emailAction || hasDeviceCode);
+        const awaitingDeviceConfirm = Boolean(hasDeviceConfirm || hasEmailConfirm);
 
-        this._session.state = 'awaiting_login_guard';
-        this._session.awaitingDeviceConfirm = hasDeviceConfirm;
-        this._session.guardDomain = emailAction?.detail
+        sessionObj.state = 'awaiting_login_guard';
+        sessionObj.awaitingDeviceConfirm = awaitingDeviceConfirm;
+        sessionObj.acceptsGuardCode = acceptsGuardCode;
+        sessionObj.guardDomain = emailAction?.detail
           ? `email (${emailAction.detail})`
+          : hasEmailConfirm
+          ? 'Email Confirmation Link'
           : hasDeviceConfirm
           ? 'Steam Mobile App'
+          : hasDeviceCode
+          ? 'Steam Guard Mobile Code'
           : 'Steam Guard Code';
         this._touchSessionExpiry();
         this.emit('status', this.getState());
 
-        logger.info('sda', `SDA enrollment waiting for login Guard code (${this._session.guardDomain}).`);
+        // CRITICAL: Watch authPromise in the background so 1-tap Mobile App Approve or Email Confirmation
+        // advances enrollment automatically without requiring the user to type a code!
+        this._attachBackgroundAuthWatcher(sessionObj);
+
+        logger.info(
+          'sda',
+          awaitingDeviceConfirm && !acceptsGuardCode
+            ? `SDA enrollment waiting for approval on ${sessionObj.guardDomain} (no code needed).`
+            : `SDA enrollment waiting for login verification (${sessionObj.guardDomain}).`
+        );
         return {
           state: 'awaiting_login_guard',
           accountId: acc.id,
-          guardDomain: this._session.guardDomain,
-          awaitingDeviceConfirm: hasDeviceConfirm,
+          guardDomain: sessionObj.guardDomain,
+          awaitingDeviceConfirm,
+          acceptsGuardCode,
         };
       }
 
       await this._awaitAuthenticated(authPromise, 30_000);
-      return await this._completeMobileAuthAndEnableTwoFactor();
+      return await this._runCompletionOnce(sessionObj);
     } catch (err) {
-      if (this._session) {
-        this._session.lastError = err.message;
-        this._session.state = 'error';
+      this._lastTerminalError = err.message;
+      if (this._session === sessionObj) {
+        sessionObj.lastError = err.message;
+        sessionObj.state = 'error';
         this.emit('status', this.getState());
+        this._zeroizeSession();
       }
-      this._zeroizeSession();
       throw err;
     }
+  }
+
+  _runCompletionOnce(sessionObj) {
+    if (sessionObj._completionPromise) {
+      return sessionObj._completionPromise;
+    }
+    sessionObj._completionPromise = this._completeMobileAuthAndEnableTwoFactor();
+    return sessionObj._completionPromise;
+  }
+
+  _attachBackgroundAuthWatcher(sessionObj) {
+    if (!sessionObj?.authPromise) return;
+    sessionObj.authPromise.then(
+      async () => {
+        if (this._session !== sessionObj) return;
+        if (!this.configStore.isVaultUnlocked()) {
+          this._lastTerminalError = 'Vault was locked before Steam sign-in approval completed.';
+          this._zeroizeSession();
+          this.emit('status', this.getState());
+          return;
+        }
+        try {
+          logger.success('sda', `Steam sign-in approved for "${sessionObj.accountLabel}" — enabling authenticator...`);
+          await this._runCompletionOnce(sessionObj);
+        } catch (err) {
+          this._lastTerminalError = err.message;
+          logger.error('sda', `SDA enrollment failed after sign-in approval: ${err.message}`);
+          if (this._session === sessionObj) {
+            sessionObj.lastError = err.message;
+            sessionObj.state = 'error';
+            this.emit('status', this.getState());
+            this._zeroizeSession();
+            this.emit('status', this.getState());
+          }
+        }
+      },
+      (err) => {
+        if (this._session !== sessionObj) return;
+        this._lastTerminalError = err?.message || 'Steam MobileApp login did not complete.';
+        logger.warn('sda', `SDA login approval ended: ${this._lastTerminalError}`);
+        sessionObj.lastError = this._lastTerminalError;
+        sessionObj.state = 'error';
+        this.emit('status', this.getState());
+        this._zeroizeSession();
+        this.emit('status', this.getState());
+      }
+    );
   }
 
   /**
@@ -706,6 +846,12 @@ export class SdaManager extends EventEmitter {
     const s = this._session;
     if (!s || s.state !== 'awaiting_login_guard' || !s.mobileSession) {
       throw makeHttpError('SDA enrollment is not currently waiting for a login Guard code.', 400);
+    }
+    if (!s.acceptsGuardCode && s.awaitingDeviceConfirm) {
+      throw makeHttpError(
+        'Steam is waiting for you to tap "Approve" on your Steam Mobile App (or click the confirmation link in your email) — no code is needed.',
+        400
+      );
     }
 
     const trimmed = String(code ?? '').trim();
@@ -725,12 +871,16 @@ export class SdaManager extends EventEmitter {
 
     try {
       await this._awaitAuthenticated(s.authPromise, 30_000);
-      return await this._completeMobileAuthAndEnableTwoFactor();
+      return await this._runCompletionOnce(s);
     } catch (err) {
-      s.lastError = err.message;
-      s.state = 'error';
-      this.emit('status', this.getState());
-      this._zeroizeSession();
+      this._lastTerminalError = err.message;
+      if (this._session === s) {
+        s.lastError = err.message;
+        s.state = 'error';
+        this.emit('status', this.getState());
+        this._zeroizeSession();
+        this.emit('status', this.getState());
+      }
       throw err;
     }
   }
@@ -1184,6 +1334,224 @@ export class SdaManager extends EventEmitter {
       accountId: acc.id,
       steamId: acc.steamId || null,
       revocationCode: acc.revocationCode,
+    };
+  }
+
+  // --- Built-in Authenticator Sign-In Approvals ("Did you just try to sign in?" / QR Approvals) ---
+
+  _cacheMobileAccessToken(accountId, accessToken) {
+    if (!accountId || !accessToken) return;
+    let expiresAtMs = Date.now() + 10 * 60 * 1000;
+    try {
+      const parts = String(accessToken).split('.');
+      if (parts.length >= 2) {
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+        if (Number.isFinite(Number(payload.exp))) {
+          expiresAtMs = Number(payload.exp) * 1000;
+        }
+      }
+    } catch {
+      // Fallback 10m TTL
+    }
+    this._mobileTokenCache.set(accountId, { accessToken, expiresAtMs });
+  }
+
+  async _getMobileAccessToken(accountId = null, { forceRefresh = false } = {}) {
+    this._requireUnlockedVault();
+    const acc = this.configStore.getAccountRaw(accountId);
+    if (!acc) {
+      throw makeHttpError('Account not found in vault.', 404);
+    }
+    if (!acc.sharedSecret) {
+      throw makeHttpError('This account does not have a Steam Guard shared_secret configured.', 400);
+    }
+
+    const cached = this._mobileTokenCache.get(acc.id);
+    if (!forceRefresh && cached && cached.expiresAtMs - Date.now() > 60_000) {
+      return { acc, accessToken: cached.accessToken };
+    }
+
+    // 1. Try refreshing from stored MobileApp refresh token (no password needed!)
+    if (acc.mobileRefreshToken) {
+      try {
+        const session = new this._LoginSession(EAuthTokenPlatformType.MobileApp);
+        session.refreshToken = acc.mobileRefreshToken;
+        if (typeof session.refreshAccessToken === 'function') {
+          await session.refreshAccessToken();
+          if (session.accessToken) {
+            logger.addRedactedValues([session.accessToken, session.refreshToken].filter(Boolean));
+            this._cacheMobileAccessToken(acc.id, session.accessToken);
+            if (session.refreshToken && session.refreshToken !== acc.mobileRefreshToken) {
+              try {
+                this.configStore.updateAccount(acc.id, { mobileRefreshToken: session.refreshToken });
+              } catch {}
+            }
+            return { acc, accessToken: session.accessToken };
+          }
+        }
+      } catch (err) {
+        logger.warn('sda', `Stored MobileApp token refresh failed (${err.message}); authenticating with saved 2FA secret...`);
+      }
+    }
+
+    // 2. Authenticate a fresh MobileApp session automatically using saved credentials + built-in TOTP!
+    if (!acc.username || !acc.password) {
+      throw makeHttpError(
+        'Saved Steam username and password (or a MobileApp session from SDA enrollment) are required to check Steam sign-in approvals.',
+        400
+      );
+    }
+
+    await this._syncTimeOffset();
+    const twoFactorCode = this._SteamTotp.generateAuthCode(acc.sharedSecret, this._timeOffset);
+    const { mobileSession, startRes, authPromise } = await this._authenticateMobileSession({
+      accountName: acc.username,
+      password: acc.password,
+      steamGuardCode: twoFactorCode,
+    });
+
+    if (startRes?.actionRequired) {
+      try {
+        mobileSession.cancelLoginAttempt?.();
+      } catch {}
+      throw makeHttpError(
+        'Steam requested extra verification while opening the MobileApp approver session. Ensure your clock and shared_secret are valid.',
+        400
+      );
+    }
+
+    await this._awaitAuthenticated(authPromise, 30_000);
+    const accessToken = mobileSession.accessToken;
+    const refreshToken = mobileSession.refreshToken;
+    if (!accessToken) {
+      throw makeHttpError('Steam did not return a MobileApp access token.', 502);
+    }
+
+    logger.addRedactedValues([accessToken, refreshToken].filter(Boolean));
+    this._cacheMobileAccessToken(acc.id, accessToken);
+    if (refreshToken) {
+      try {
+        this.configStore.updateAccount(acc.id, { mobileRefreshToken: refreshToken });
+      } catch {}
+    }
+
+    return { acc, accessToken };
+  }
+
+  /**
+   * Fetch pending Steam Guard Mobile sign-in approval requests ("Did you just try to sign in?")
+   * for an enrolled account so the user can Approve or Deny them right inside the dashboard.
+   */
+  async getPendingLoginApprovals(accountId = null) {
+    const { acc, accessToken } = await this._getMobileAccessToken(accountId);
+    const url = `https://api.steampowered.com/IAuthenticationService/GetAuthSessionsForAccount/v1/?access_token=${encodeURIComponent(
+      accessToken
+    )}`;
+
+    const res = await this._fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (res.status === 401 || res.status === 403) {
+      this._mobileTokenCache.delete(acc.id);
+      throw makeHttpError('Steam MobileApp token expired. Click Check Sign-In Requests again to refresh.', 401);
+    }
+    if (!res.ok) {
+      throw makeHttpError(`Steam returned HTTP ${res.status} checking pending sign-in approvals.`, 502);
+    }
+
+    const body = await res.json();
+    const rawIds = Array.isArray(body?.response?.client_ids) ? body.response.client_ids : [];
+    const approver = new this._LoginApprover(accessToken, acc.sharedSecret);
+    const platformNames = {
+      1: 'Steam Client',
+      2: 'Web Browser',
+      3: 'Steam Mobile App',
+    };
+
+    const sessions = [];
+    for (const rawClientId of rawIds) {
+      const clientId = String(rawClientId || '').trim();
+      if (!/^\d+$/.test(clientId)) continue;
+      try {
+        const info = await approver.getAuthSessionInfo(`https://s.team/q/1/${clientId}`);
+        sessions.push({
+          accountId: acc.id,
+          accountLabel: acc.label || acc.username,
+          clientId,
+          version: Number(info?.version || 1),
+          deviceFriendlyName: info?.deviceFriendlyName || 'Steam Sign-In Request',
+          platformType: info?.platformType ?? 0,
+          platformLabel: platformNames[info?.platformType] || 'Steam',
+          ip: info?.ip || '',
+          city: info?.location?.city || '',
+          state: info?.location?.state || '',
+          geoloc: info?.location?.geoloc || '',
+          locationMismatch: Boolean(info?.locationMismatch),
+          highUsageLogin: Boolean(info?.highUsageLogin),
+          requestedPersistence: info?.requestedPersistence ?? ESessionPersistence.Persistent,
+        });
+      } catch (err) {
+        logger.warn('sda', `Could not load details for pending sign-in session ${clientId}: ${err.message}`);
+      }
+    }
+
+    return {
+      accountId: acc.id,
+      accountLabel: acc.label || acc.username,
+      checkedAt: new Date().toISOString(),
+      sessions,
+    };
+  }
+
+  /**
+   * Approve or Deny a pending Steam sign-in request (either by clientId+version or a Steam QR challenge URL).
+   */
+  async respondToLoginApproval({
+    accountId = null,
+    clientId = null,
+    version = 1,
+    qrUrl = null,
+    approve = true,
+    persistence = ESessionPersistence.Persistent,
+  } = {}) {
+    const { acc, accessToken } = await this._getMobileAccessToken(accountId);
+    let challengeUrl = '';
+    if (typeof qrUrl === 'string' && qrUrl.trim()) {
+      const trimmed = qrUrl.trim();
+      if (!/^https?:\/\/s\.team\/q\/\d+\/\d+(\?.*)?$/i.test(trimmed)) {
+        throw makeHttpError('Invalid Steam QR sign-in URL (expected https://s.team/q/...).', 400);
+      }
+      challengeUrl = trimmed;
+    } else {
+      const cleanClientId = String(clientId || '').trim();
+      const cleanVersion = Math.max(1, Math.round(Number(version || 1)));
+      if (!/^\d+$/.test(cleanClientId)) {
+        throw makeHttpError('A valid sign-in session clientId (or Steam QR URL) is required.', 400);
+      }
+      challengeUrl = `https://s.team/q/${cleanVersion}/${cleanClientId}`;
+    }
+
+    const approver = new this._LoginApprover(accessToken, acc.sharedSecret);
+    await approver.approveAuthSession({
+      qrChallengeUrl: challengeUrl,
+      approve: Boolean(approve),
+      persistence: Number.isInteger(Number(persistence))
+        ? Number(persistence)
+        : ESessionPersistence.Persistent,
+    });
+
+    logger.success(
+      'sda',
+      `${approve ? 'Approved' : 'Denied'} Steam sign-in request for "${acc.label || acc.username}".`
+    );
+
+    return {
+      accountId: acc.id,
+      approved: Boolean(approve),
+      clientId: clientId ? String(clientId) : null,
     };
   }
 }

@@ -139,13 +139,13 @@
         </div>
       </div>
 
-      <!-- Global Steam Guard Code Prompt Banner (visible from any tab when Steam requests a 2FA code) -->
+      <!-- Global Steam Guard Code Prompt Banner (visible from any tab when Steam requests a 2FA code or approval) -->
       <div id="globalGuardBanner" class="update-banner error-triggered hidden">
         <div class="update-banner-text">
-          <strong>Steam Guard Code Required</strong>
+          <strong id="globalGuardTitle">Steam Guard Verification Required</strong>
           <span id="globalGuardHint" class="muted">Enter the 5-character code from your Steam Mobile Authenticator:</span>
         </div>
-        <div class="btn-row">
+        <div class="btn-row" id="globalGuardCodeControls">
           <input type="text" id="globalGuardInput" placeholder="e.g. X7K9P" maxlength="10" style="width:130px; padding:5px 8px" />
           <button id="btnGlobalGuardSubmit" class="btn primary btn-sm">Submit Code</button>
         </div>
@@ -631,6 +631,32 @@
           </div>
         </div>
 
+        <!-- Pending Sign-In Approvals ("Did you just try to sign in?" / QR Logins) -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Steam Sign-In Approvals &amp; Confirmations</h2>
+              <p class="muted">
+                When signing into Steam Client or a browser with an account enrolled here, approve or deny <strong>"Did you just try to sign in?"</strong> requests with 1 click — no code needed. For trade offers, market listings, and account changes, open the <strong>Confirmations</strong> tab.
+              </p>
+            </div>
+            <div class="btn-row">
+              <select id="sdaApprovalAccount" style="width:auto; padding:6px 10px" title="Choose enrolled account to check sign-in requests"></select>
+              <button type="button" class="btn primary btn-sm" id="btnSdaCheckApprovals">Check Sign-In Requests</button>
+              <button type="button" class="btn secondary btn-sm" id="btnSdaJumpConfirmations">Trade &amp; Market Confirmations</button>
+            </div>
+          </div>
+          <div id="sdaApprovalsList" class="conf-list">
+            <div class="empty-cell">Click <strong>Check Sign-In Requests</strong> while a Steam login is waiting for Mobile App approval.</div>
+          </div>
+          <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border); display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+            <span class="muted" style="font-size:12.5px">Approve Steam QR URL:</span>
+            <input type="text" id="sdaQrUrlInput" placeholder="https://s.team/q/1/..." autocomplete="off" style="flex:1; min-width:220px; padding:6px 10px" />
+            <button type="button" class="btn success btn-sm" id="btnSdaApproveQr">Approve QR Sign-In</button>
+            <button type="button" class="btn danger btn-sm" id="btnSdaDenyQr">Deny QR</button>
+          </div>
+        </div>
+
         <div class="setup-grid">
           <!-- Enroll Built-in Authenticator Wizard -->
           <div class="card">
@@ -648,10 +674,13 @@
               <strong>Important Steam Requirements &amp; Hold Notice:</strong>
               <ul style="margin:6px 0 0; padding-left:18px">
                 <li>Your Steam account must already have a <strong>verified phone number</strong> attached (add one in Steam Account Details first).</li>
+                <li>If your account already uses Steam Mobile Guard on your phone, remove that phone authenticator in Steam first (Steam only allows one Mobile Authenticator per account).</li>
                 <li>Enabling or switching authenticators triggers Steam's one-time <strong>7-to-15 day trade &amp; market hold</strong>.</li>
                 <li>Write down your <strong>Revocation Code (<code>Rxxxxx</code>)</strong> and keep a backup — you need it to recover your account if you lose access.</li>
               </ul>
             </div>
+
+            <div id="sdaWizardError" class="vault-error hidden" style="margin-bottom:10px"></div>
 
             <!-- Wizard Step: Idle / Start -->
             <div id="sdaWizardStart" class="form-stack">
@@ -870,9 +899,9 @@
 
             <!-- Interactive Steam Guard Prompt (shown when connecting without shared_secret) -->
             <div class="guard-prompt hidden" id="guardCodeBox">
-              <h3>Enter Steam Guard Code</h3>
+              <h3 id="setupGuardTitle">Steam Guard Verification</h3>
               <p class="muted" id="guardCodeHint">Check your Steam Mobile app or email and enter the 5-character code:</p>
-              <div class="btn-row">
+              <div class="btn-row" id="setupGuardCodeControls">
                 <input type="text" id="inputGuardCode" placeholder="e.g. X7K9P" maxlength="10" style="max-width: 180px" />
                 <button class="btn primary" id="btnSubmitGuardCode">Submit Code</button>
               </div>

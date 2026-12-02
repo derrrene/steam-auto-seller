@@ -115,6 +115,7 @@ export class SteamClientService extends EventEmitter {
       walletUpdatedAt: this.walletUpdatedAt,
       awaitingGuardCode: Boolean(this._pendingGuardCallback || this._awaitingDeviceConfirm),
       awaitingDeviceConfirm: Boolean(this._awaitingDeviceConfirm),
+      acceptsGuardCode: Boolean(this._pendingGuardCallback),
       guardDomain: this._pendingGuardDomain,
       hasSharedSecret: Boolean(secrets.hasSharedSecret),
       hasIdentitySecret: Boolean(secrets.hasIdentitySecret),
@@ -382,6 +383,7 @@ export class SteamClientService extends EventEmitter {
       }
     });
 
+    let retriedTotpDrift = false;
     client.on('steamGuard', (domain, callback, lastCodeWrong) => {
       if (gen !== this._connectGen || this.client !== client) return;
       if (!isScoped) {
@@ -391,6 +393,25 @@ export class SteamClientService extends EventEmitter {
             const code = SteamTotp.generateAuthCode(currentSecrets.sharedSecret, this.timeOffset);
             logger.info('steam', 'Auto-generated Steam Guard 2FA login code from shared_secret.');
             callback(code);
+            return;
+          }
+          if (currentSecrets.sharedSecret && lastCodeWrong && !retriedTotpDrift) {
+            retriedTotpDrift = true;
+            logger.warn('steam', 'Steam rejected 2FA code — re-syncing Steam clock offset and retrying once...');
+            this.syncSteamTimeOffset()
+              .then(() => {
+                if (gen !== this._connectGen || this.client !== client) return;
+                const retryCode = SteamTotp.generateAuthCode(currentSecrets.sharedSecret, this.timeOffset);
+                callback(retryCode);
+              })
+              .catch(() => {
+                if (gen !== this._connectGen || this.client !== client) return;
+                this.status = 'awaiting_guard';
+                this._pendingGuardCallback = callback;
+                this._pendingGuardDomain = domain || 'Steam Mobile Authenticator';
+                this.lastError = 'Auto-generated 2FA code was rejected. Enter a fresh code manually.';
+                this.emit('status', this.getStatus());
+              });
             return;
           }
         } catch {

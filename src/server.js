@@ -209,6 +209,7 @@ async function bootstrap() {
       client.authenticated = false;
     }
     sdaManager.cancelEnrollment();
+    sdaManager.clearMobileSessions();
     resetActiveAccountRuntime({ clearInventoryBroadcast: true });
     const vaultStatus = configStore.lockVault();
     broadcast('vaultStatus', vaultStatus);
@@ -252,6 +253,7 @@ async function bootstrap() {
     timedSellManager.cancelActiveRun();
     confirmationManager.stopPolling();
     sdaManager.cancelEnrollment();
+    sdaManager.clearMobileSessions();
     activeSessions.clear();
     pricingEngine.flushToDisk();
     steamClient.disconnect();
@@ -490,6 +492,7 @@ async function bootstrap() {
       const vault = configStore.setupVault(req.body?.passphrase);
       issueAuthenticatedSession(res);
       broadcast('vaultStatus', vault);
+      steamClient.syncSteamTimeOffset().catch(() => {});
       tryAutoReconnectActiveAccount();
       logger.success('vault', 'Master Passphrase vault initialized and unlocked.');
       res.json({ ok: true, vault, csrfToken });
@@ -508,6 +511,7 @@ async function bootstrap() {
       const vault = configStore.unlockVault(req.body?.passphrase);
       issueAuthenticatedSession(res);
       broadcast('vaultStatus', vault);
+      steamClient.syncSteamTimeOffset().catch(() => {});
       tryAutoReconnectActiveAccount();
       logger.success('vault', 'Vault unlocked.');
       res.json({ ok: true, vault, csrfToken });
@@ -699,11 +703,29 @@ async function bootstrap() {
     }
   });
 
+  app.get('/api/sda/enroll/pending-revocation', requireUnlockedSession, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    try {
+      const result = sdaManager.getPendingRevocationCode();
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(err.statusCode || 404).json({
+        ok: false,
+        error: safeErrMsg(err),
+      });
+    }
+  });
+
   app.post('/api/sda/enroll/finalize', requireUnlockedSession, async (req, res) => {
     try {
       const result = await sdaManager.finalizeEnrollment(req.body || {});
       const accounts = configStore.getAllSafeAccounts();
       broadcast('accountsUpdated', accounts);
+      // Immediately enable mobile confirmation polling if Steam is already connected on this account
+      if (steamClient.isLoggedIn() && steamClient.activeAccountId === result.accountId) {
+        confirmationManager.startPolling();
+        confirmationManager.checkAndProcess().catch(() => {});
+      }
       res.json({ ok: true, ...result, accounts, sda: sdaManager.getState() });
     } catch (err) {
       res.status(err.statusCode || 400).json({
@@ -713,6 +735,35 @@ async function bootstrap() {
         enrollmentState: err.enrollmentState,
         error: safeErrMsg(err),
         sda: sdaManager.getState(),
+      });
+    }
+  });
+
+  app.get('/api/sda/login-approvals', requireUnlockedSession, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    try {
+      const accountId =
+        typeof req.query?.accountId === 'string' && req.query.accountId.trim()
+          ? req.query.accountId.trim()
+          : null;
+      const result = await sdaManager.getPendingLoginApprovals(accountId);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        error: safeErrMsg(err),
+      });
+    }
+  });
+
+  app.post('/api/sda/login-approvals/respond', requireUnlockedSession, async (req, res) => {
+    try {
+      const result = await sdaManager.respondToLoginApproval(req.body || {});
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(err.statusCode || 400).json({
+        ok: false,
+        error: safeErrMsg(err),
       });
     }
   });

@@ -8,6 +8,7 @@ const state = {
   sdaRevocationCode: null,
   sdaConfirmedRevCode: '',
   sdaTotpCache: {},
+  sdaLoginApprovals: null,
   config: null,
   currencies: [],
   account: null,
@@ -425,13 +426,35 @@ function renderTopAndSidebar() {
   guardBox.classList.toggle('hidden', !steam.awaitingGuardCode);
   if (globalGuard) globalGuard.classList.toggle('hidden', !steam.awaitingGuardCode);
   if (steam.awaitingGuardCode) {
-    const defaultMsg = steam.awaitingDeviceConfirm
-      ? `Tap "Approve" on the Steam Mobile notification on your phone for ${
-          steam.accountLabel || steam.username || 'your account'
-        } — OR enter a 5-character Guard code:`
-      : `Enter Steam Guard code for ${steam.accountLabel || steam.username || 'your account'} (${
-          steam.guardDomain || 'Steam Guard'
-        }):`;
+    const accLabel = steam.accountLabel || steam.username || 'your account';
+    const acceptsCode = steam.acceptsGuardCode !== false;
+    const gTitle = document.getElementById('globalGuardTitle');
+    const sTitle = document.getElementById('setupGuardTitle');
+    const gControls = document.getElementById('globalGuardCodeControls');
+    const sControls = document.getElementById('setupGuardCodeControls');
+
+    if (gControls) gControls.classList.toggle('hidden', !acceptsCode);
+    if (sControls) sControls.classList.toggle('hidden', !acceptsCode);
+
+    if (gTitle) {
+      gTitle.textContent =
+        steam.awaitingDeviceConfirm && !acceptsCode
+          ? 'Approve Steam Sign-In'
+          : 'Steam Guard Verification Required';
+    }
+    if (sTitle) {
+      sTitle.textContent =
+        steam.awaitingDeviceConfirm && !acceptsCode
+          ? 'Approve Steam Sign-In (No Code Needed)'
+          : 'Enter Steam Guard Code';
+    }
+
+    const defaultMsg =
+      steam.awaitingDeviceConfirm && !acceptsCode
+        ? `Tap "Approve" on the Steam notification on your phone (or click the link in your email) for ${accLabel} — signing in automatically, no code needed.`
+        : steam.awaitingDeviceConfirm
+        ? `Tap "Approve" on the Steam Mobile notification on your phone for ${accLabel} (no code needed) — OR enter a 5-character Guard code:`
+        : `Enter Steam Guard code for ${accLabel} (${steam.guardDomain || 'Steam Guard'}):`;
     const msg = steam.lastError || defaultMsg;
     document.getElementById('guardCodeHint').textContent = msg;
     const gHint = document.getElementById('globalGuardHint');
@@ -3427,6 +3450,7 @@ function clearSensitiveClientState() {
   state.sdaRevocationCode = null;
   state.sdaConfirmedRevCode = '';
   state.sdaTotpCache = {};
+  state.sdaLoginApprovals = null;
   hideSdaRevealBox();
   closeStepUpModal();
   const sidebarTotp = document.getElementById('sidebarTotpBox');
@@ -3929,6 +3953,28 @@ function renderAuthenticatorTab() {
     }
   }
 
+  // 2B. Sign-In Approvals Account Selector & List
+  const approvalSel = document.getElementById('sdaApprovalAccount');
+  const checkApprovalsBtn = document.getElementById('btnSdaCheckApprovals');
+  if (approvalSel) {
+    const prevApp = approvalSel.value || state.accounts?.activeAccountId || '';
+    if (enrolledAccounts.length === 0) {
+      approvalSel.innerHTML = '<option value="">No enrolled accounts</option>';
+      approvalSel.disabled = true;
+      if (checkApprovalsBtn) checkApprovalsBtn.disabled = true;
+    } else {
+      approvalSel.disabled = false;
+      if (checkApprovalsBtn) checkApprovalsBtn.disabled = false;
+      approvalSel.innerHTML = enrolledAccounts
+        .map((a) => `<option value="${esc(a.id)}">${esc(a.label || a.username)}</option>`)
+        .join('');
+      if (enrolledAccounts.some((a) => a.id === prevApp)) {
+        approvalSel.value = prevApp;
+      }
+    }
+  }
+  renderSdaLoginApprovals();
+
   // 3. Enroll Account Select Dropdown
   const enrollSel = document.getElementById('sdaEnrollAccount');
   if (enrollSel) {
@@ -3953,10 +3999,13 @@ function renderAuthenticatorTab() {
   const stageBadge = document.getElementById('sdaStageBadge');
   const startBox = document.getElementById('sdaWizardStart');
   const activeBox = document.getElementById('sdaWizardActive');
+  const wizardErrEl = document.getElementById('sdaWizardError');
   const stageLabels = {
     idle: 'Idle',
     authenticating: 'Signing In...',
-    awaiting_login_guard: 'Step 1: Login Guard Code',
+    awaiting_login_guard: sda.awaitingDeviceConfirm && !sda.acceptsGuardCode
+      ? 'Step 1: Approve Sign-In'
+      : 'Step 1: Steam Guard Verification',
     enabling_2fa: 'Contacting Steam...',
     awaiting_revocation_confirm: 'Step 2: Save Revocation Code',
     awaiting_sms_code: 'Step 3: Enter SMS Code',
@@ -3971,28 +4020,60 @@ function renderAuthenticatorTab() {
   startBox?.classList.toggle('hidden', !isIdle);
   activeBox?.classList.toggle('hidden', isIdle);
 
+  if (wizardErrEl) {
+    if (isIdle && sda.lastError) {
+      wizardErrEl.textContent = sda.lastError;
+      wizardErrEl.classList.remove('hidden');
+    } else {
+      wizardErrEl.textContent = '';
+      wizardErrEl.classList.add('hidden');
+    }
+  }
+
   if (!isIdle && activeBox) {
     const errHtml = sda.lastError ? `<div class="vault-error">${esc(sda.lastError)}</div>` : '';
     if (sda.state === 'awaiting_login_guard') {
-      activeBox.innerHTML = `
-        <div class="alert-box">
-          <strong>Steam Login Verification Required</strong><br />
-          ${
-            sda.awaitingDeviceConfirm
-              ? `Approve the sign-in notification or enter the Guard code from <strong>${esc(sda.guardDomain || 'Steam')}</strong> for <strong>${esc(sda.accountLabel)}</strong>.`
-              : `Enter the Steam Guard code sent to <strong>${esc(sda.guardDomain || 'your email')}</strong> for <strong>${esc(sda.accountLabel)}</strong>.`
-          }
-        </div>
-        ${errHtml}
-        <label class="field">
-          <span>Steam Guard Login Code</span>
-          <input type="text" id="sdaLoginGuardInput" maxlength="10" autocomplete="off" placeholder="e.g. X7K9P" style="font-family:monospace" />
-        </label>
-        <div class="btn-row">
-          <button type="button" class="btn primary" id="btnSdaSubmitLoginGuard">Submit Guard Code</button>
-          <button type="button" class="btn secondary" id="btnSdaCancelEnroll">Cancel</button>
-        </div>
-      `;
+      const acceptsCode = Boolean(sda.acceptsGuardCode);
+      const awaitingApproval = Boolean(sda.awaitingDeviceConfirm);
+      const interactionNote = sda.remoteInteractionSeen
+        ? '<div style="margin-top:6px; color:var(--accent); font-weight:600">Sign-in prompt opened on your device — tap Approve to continue automatically...</div>'
+        : '';
+
+      if (awaitingApproval && !acceptsCode) {
+        activeBox.innerHTML = `
+          <div class="alert-box">
+            <strong>Approve Sign-In to Continue (No Code Needed)</strong><br />
+            Steam sent a sign-in confirmation request via <strong>${esc(sda.guardDomain || 'Steam Mobile App')}</strong> for <strong>${esc(sda.accountLabel)}</strong>.
+            Tap <strong>Approve</strong> (or click the link in your email) — this page will automatically move to Step 2 as soon as you approve.
+            ${interactionNote}
+          </div>
+          ${errHtml}
+          <div class="btn-row">
+            <button type="button" class="btn secondary" id="btnSdaCancelEnroll">Cancel</button>
+          </div>
+        `;
+      } else {
+        activeBox.innerHTML = `
+          <div class="alert-box">
+            <strong>Steam Login Verification Required</strong><br />
+            ${
+              awaitingApproval
+                ? `Tap <strong>Approve</strong> on your <strong>${esc(sda.guardDomain || 'Steam Mobile App')}</strong> notification (no code needed — continues automatically), <strong>OR</strong> enter the 5-character Guard code below for <strong>${esc(sda.accountLabel)}</strong>.`
+                : `Enter the Steam Guard code sent to <strong>${esc(sda.guardDomain || 'your email')}</strong> for <strong>${esc(sda.accountLabel)}</strong>.`
+            }
+            ${interactionNote}
+          </div>
+          ${errHtml}
+          <label class="field">
+            <span>Steam Guard Login Code${awaitingApproval ? ' (Optional if approving on phone)' : ''}</span>
+            <input type="text" id="sdaLoginGuardInput" maxlength="10" autocomplete="off" placeholder="e.g. X7K9P" style="font-family:monospace" />
+          </label>
+          <div class="btn-row">
+            <button type="button" class="btn primary" id="btnSdaSubmitLoginGuard">Submit Guard Code</button>
+            <button type="button" class="btn secondary" id="btnSdaCancelEnroll">Cancel</button>
+          </div>
+        `;
+      }
     } else if (sda.state === 'awaiting_revocation_confirm') {
       const revDisplay = state.sdaRevocationCode || '(Use Reveal Code on the right if reloaded)';
       activeBox.innerHTML = `
@@ -4220,6 +4301,131 @@ function renderAuthenticatorTab() {
   }
 }
 
+document.getElementById('btnSdaJumpConfirmations')?.addEventListener('click', () => {
+  document.querySelector('.nav-btn[data-tab="confirmations"]')?.click();
+});
+
+function renderSdaLoginApprovals() {
+  const listEl = document.getElementById('sdaApprovalsList');
+  if (!listEl) return;
+  const data = state.sdaLoginApprovals;
+  if (!data) {
+    listEl.innerHTML =
+      '<div class="empty-cell">Click <strong>Check Sign-In Requests</strong> while a Steam login is waiting for Mobile App approval.</div>';
+    return;
+  }
+
+  const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+  if (sessions.length === 0) {
+    listEl.innerHTML = `<div class="empty-cell">No pending Steam sign-in requests for <strong>${esc(
+      data.accountLabel || 'selected account'
+    )}</strong> (checked ${new Date(data.checkedAt).toLocaleTimeString()}).</div>`;
+    return;
+  }
+
+  listEl.innerHTML = sessions
+    .map((s) => {
+      const locParts = [s.city, s.state, s.geoloc].filter(Boolean);
+      const locText = locParts.length > 0 ? locParts.join(', ') : 'Unknown location';
+      return `
+        <div class="conf-item" style="align-items:center">
+          <div>
+            <div style="font-weight:700; font-size:14px">
+              ${esc(s.deviceFriendlyName || 'Steam Sign-In')}
+              <span class="tag-badge" style="margin-left:6px">${esc(s.platformLabel || 'Steam')}</span>
+              ${s.locationMismatch ? '<span class="plan-badge err" style="margin-left:6px">Unusual Location</span>' : ''}
+            </div>
+            <div class="muted" style="margin-top:4px; font-size:12.5px">
+              Account: <strong>${esc(s.accountLabel)}</strong> · Location: ${esc(locText)}${s.ip ? ` · IP: <code>${esc(s.ip)}</code>` : ''}
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn success btn-sm btn-sda-approve-session" data-account-id="${esc(s.accountId)}" data-client-id="${esc(s.clientId)}" data-version="${esc(s.version)}" data-persistence="${esc(s.requestedPersistence)}" data-approve="true">Approve Sign-In</button>
+            <button type="button" class="btn danger btn-sm btn-sda-approve-session" data-account-id="${esc(s.accountId)}" data-client-id="${esc(s.clientId)}" data-version="${esc(s.version)}" data-persistence="${esc(s.requestedPersistence)}" data-approve="false">Deny</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('.btn-sda-approve-session').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const approve = btn.dataset.approve === 'true';
+      btn.disabled = true;
+      try {
+        await api('/api/sda/login-approvals/respond', {
+          method: 'POST',
+          body: JSON.stringify({
+            accountId: btn.dataset.accountId,
+            clientId: btn.dataset.clientId,
+            version: Number(btn.dataset.version || 1),
+            persistence: Number(btn.dataset.persistence || 1),
+            approve,
+          }),
+        });
+        toast(approve ? 'Steam sign-in approved!' : 'Steam sign-in denied.', approve ? 'success' : 'info');
+        if (state.sdaLoginApprovals?.sessions) {
+          state.sdaLoginApprovals.sessions = state.sdaLoginApprovals.sessions.filter(
+            (x) => x.clientId !== btn.dataset.clientId
+          );
+          renderSdaLoginApprovals();
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+async function checkPendingSdaLoginApprovals() {
+  const accountId = document.getElementById('sdaApprovalAccount')?.value || '';
+  const btn = document.getElementById('btnSdaCheckApprovals');
+  if (!accountId) return toast('Enroll an account or import a .maFile first.', 'error');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Checking...';
+  }
+  try {
+    const res = await api(`/api/sda/login-approvals?accountId=${encodeURIComponent(accountId)}`);
+    state.sdaLoginApprovals = res;
+    renderSdaLoginApprovals();
+    if (res.sessions?.length > 0) {
+      toast(`Found ${res.sessions.length} pending Steam sign-in request(s)!`, 'info');
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Check Sign-In Requests';
+    }
+  }
+}
+
+document.getElementById('btnSdaCheckApprovals')?.addEventListener('click', checkPendingSdaLoginApprovals);
+
+async function submitSdaQrApproval(approve) {
+  const accountId = document.getElementById('sdaApprovalAccount')?.value || '';
+  const qrInput = document.getElementById('sdaQrUrlInput');
+  const qrUrl = (qrInput?.value || '').trim();
+  if (!accountId) return toast('Select an enrolled account first.', 'error');
+  if (!qrUrl) return toast('Paste a Steam QR login URL (https://s.team/q/...) first.', 'error');
+  try {
+    await api('/api/sda/login-approvals/respond', {
+      method: 'POST',
+      body: JSON.stringify({ accountId, qrUrl, approve }),
+    });
+    if (qrInput) qrInput.value = '';
+    toast(approve ? 'Steam QR sign-in approved!' : 'Steam QR sign-in denied.', approve ? 'success' : 'info');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+document.getElementById('btnSdaApproveQr')?.addEventListener('click', () => submitSdaQrApproval(true));
+document.getElementById('btnSdaDenyQr')?.addEventListener('click', () => submitSdaQrApproval(false));
+
 document.getElementById('btnSdaStart')?.addEventListener('click', async () => {
   const accountId = document.getElementById('sdaEnrollAccount')?.value;
   const password = document.getElementById('sdaEnrollPassword')?.value || undefined;
@@ -4245,7 +4451,11 @@ document.getElementById('btnSdaStart')?.addEventListener('click', async () => {
     renderAuthenticatorTab();
     toast(
       res.state === 'awaiting_login_guard'
-        ? 'Check your email / Steam Guard for the login verification code.'
+        ? res.awaitingDeviceConfirm && !res.acceptsGuardCode
+          ? 'Tap Approve on the Steam notification on your phone (or email link) — no code needed!'
+          : res.awaitingDeviceConfirm
+          ? 'Tap Approve on your phone (or enter a 5-character Guard code).'
+          : 'Check your email / Steam Guard for the login verification code.'
         : 'Authenticator initialized! Save your Rxxxxx revocation code.',
       'info'
     );
@@ -4350,8 +4560,23 @@ function connectSse() {
       renderVaultOverlay();
     }
   });
-  es.addEventListener('sdaStatus', (e) => {
+  es.addEventListener('sdaStatus', async (e) => {
+    const prevState = state.sda?.state;
+    const prevErr = state.sda?.lastError;
     state.sda = JSON.parse(e.data);
+    if (state.sda?.state === 'awaiting_revocation_confirm' && !state.sdaRevocationCode) {
+      try {
+        const revRes = await api('/api/sda/enroll/pending-revocation');
+        if (revRes?.revocationCode) {
+          state.sdaRevocationCode = revRes.revocationCode;
+        }
+      } catch {
+        // Ignore if session changed
+      }
+      toast('Sign-in approved! Write down your Rxxxxx revocation code now.', 'success');
+    } else if (state.sda?.lastError && state.sda.lastError !== prevErr && prevState !== 'idle') {
+      toast(state.sda.lastError, 'error');
+    }
     renderAuthenticatorTab();
   });
   es.addEventListener('log', (e) => appendLogEntry(JSON.parse(e.data)));
