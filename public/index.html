@@ -345,9 +345,19 @@
 
           <div class="inv-filters">
             <input type="text" id="invSearch" placeholder="Search item name, rarity, wear..." />
-            <select id="invGameFilter">
-              <option value="all">All Games</option>
-            </select>
+            <div class="multi-select-dropdown" id="invGameFilterDropdown">
+              <button type="button" class="multi-select-trigger" id="invGameFilterBtn" aria-haspopup="listbox" aria-expanded="false">
+                <span id="invGameFilterLabel">All Games</span>
+                <span class="multi-select-caret" aria-hidden="true">&#9662;</span>
+              </button>
+              <div class="multi-select-menu hidden" id="invGameFilterMenu" role="listbox" aria-multiselectable="true">
+                <div class="multi-select-actions">
+                  <button type="button" class="multi-select-link" id="btnInvGamesAll">Select All</button>
+                  <button type="button" class="multi-select-link" id="btnInvGamesNone">Clear</button>
+                </div>
+                <div class="multi-select-options" id="invGameFilterOptions"></div>
+              </div>
+            </div>
             <select id="invRuleFilter">
               <option value="all">All Items</option>
               <option value="matched">Matches Sell Rules</option>
@@ -400,7 +410,7 @@
             <div>
               <h2>Rule-Based Auto-Sell Is Turned Off</h2>
               <p class="muted">
-                Game plugin rules are paused while <strong>Rule Auto-Sell</strong> is OFF. You can still toggle which games load in your Inventory below, or turn Rule Auto-Sell back on anytime.
+                Game plugin rules are paused while <strong>Rule Auto-Sell</strong> is OFF. Your <strong>Inventory &amp; Charts</strong> tab always shows all games independently using its own game filter, or you can turn Rule Auto-Sell back on anytime.
               </p>
             </div>
             <button class="btn primary btn-sm" id="btnEnableAutoSellFromPlugins">Turn Rule Auto-Sell On</button>

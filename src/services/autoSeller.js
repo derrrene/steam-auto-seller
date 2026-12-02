@@ -160,12 +160,11 @@ export class AutoSellerService extends EventEmitter {
     const startAccountKey = this.pricingEngine.getActiveAccountCacheKey?.() || null;
     const allPlugins = this.pluginManager.getAll();
     const hasExplicitRequest = Array.isArray(requestedPluginIds) && requestedPluginIds.length > 0;
-    const targetPlugins = allPlugins.filter((p) => {
-      if (hasExplicitRequest) {
-        return requestedPluginIds.includes(p.id);
-      }
-      return config.plugins[p.id]?.enabled !== false;
-    });
+    // Game Plugins' enabled toggle only controls Auto-Sell scanning — Inventory always loads all games
+    // unless a specific subset of pluginIds was explicitly requested.
+    const targetPlugins = hasExplicitRequest
+      ? allPlugins.filter((p) => requestedPluginIds.includes(p.id))
+      : allPlugins;
 
     if (targetPlugins.length === 0) {
       this.lastFullInventory = {
@@ -237,12 +236,19 @@ export class AutoSellerService extends EventEmitter {
           totalCopies = copyTotals.get(item.marketHashName) || amt;
         }
 
-        const evalResult = plugin.matchesCriteria(item, pluginConfig, {
-          copyIndexFromZero: seenBefore,
-          seenUnitsBefore: seenBefore,
-          stackAmount: amt,
-          totalCopies,
-        });
+        const evalResult =
+          pluginConfig.enabled === false
+            ? {
+                matched: false,
+                sellableAmount: 0,
+                reasons: ['Auto-Sell plugin disabled (manual sell still works)'],
+              }
+            : plugin.matchesCriteria(item, pluginConfig, {
+                copyIndexFromZero: seenBefore,
+                seenUnitsBefore: seenBefore,
+                stackAmount: amt,
+                totalCopies,
+              });
 
         const sellableAmount = evalResult.matched
           ? Math.min(amt, Math.max(1, Number(evalResult.sellableAmount ?? amt)))

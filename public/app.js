@@ -2518,17 +2518,124 @@ document.getElementById('btnQuitApp').addEventListener('click', async () => {
 });
 
 // --- Full Inventory Explorer & Interactive Price History Charts ---
+const invExcludedGames = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem('sas_inv_excluded_games') || '[]');
+    return new Set(Array.isArray(raw) ? raw.map(String) : []);
+  } catch {
+    return new Set();
+  }
+})();
+
+function saveInvExcludedGames() {
+  try {
+    localStorage.setItem('sas_inv_excluded_games', JSON.stringify(Array.from(invExcludedGames)));
+  } catch {}
+}
+
+function isInvGameSelected(pluginId) {
+  return !invExcludedGames.has(String(pluginId || ''));
+}
+
+function setInvGameDropdownOpen(open) {
+  const wrap = document.getElementById('invGameFilterDropdown');
+  const menu = document.getElementById('invGameFilterMenu');
+  const btn = document.getElementById('invGameFilterBtn');
+  if (!wrap || !menu || !btn) return;
+  wrap.classList.toggle('open', open);
+  menu.classList.toggle('hidden', !open);
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
 function syncInventoryGameDropdown() {
-  const sel = document.getElementById('invGameFilter');
-  if (!sel) return;
-  const current = sel.value || 'all';
-  sel.innerHTML =
-    '<option value="all">All Games</option>' +
-    state.plugins.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
-  if (Array.from(sel.options).some((o) => o.value === current)) {
-    sel.value = current;
+  const optionsEl = document.getElementById('invGameFilterOptions');
+  const labelEl = document.getElementById('invGameFilterLabel');
+  if (!optionsEl || !labelEl) return;
+
+  const plugins = Array.isArray(state.plugins) ? state.plugins : [];
+  const countsByPlugin = new Map();
+  for (const item of state.inventory?.items || []) {
+    const amt = Math.max(1, Number(item.amount || 1));
+    countsByPlugin.set(item.pluginId, (countsByPlugin.get(item.pluginId) || 0) + amt);
+  }
+
+  optionsEl.innerHTML = plugins
+    .map((p) => {
+      const checked = isInvGameSelected(p.id);
+      const cnt = countsByPlugin.get(p.id);
+      return `
+        <label class="multi-select-option">
+          <input type="checkbox" class="chk-inv-game-opt" value="${esc(p.id)}" ${checked ? 'checked' : ''} />
+          <span>${esc(p.name)}</span>
+          ${cnt !== undefined ? `<span class="multi-select-count">${cnt.toLocaleString()}</span>` : ''}
+        </label>
+      `;
+    })
+    .join('');
+
+  optionsEl.querySelectorAll('.chk-inv-game-opt').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      if (chk.checked) {
+        invExcludedGames.delete(chk.value);
+      } else {
+        invExcludedGames.add(chk.value);
+      }
+      saveInvExcludedGames();
+      renderInventoryExplorer();
+    });
+  });
+
+  const selectedPlugins = plugins.filter((p) => isInvGameSelected(p.id));
+  if (plugins.length === 0 || selectedPlugins.length === plugins.length) {
+    labelEl.textContent = 'All Games';
+  } else if (selectedPlugins.length === 0) {
+    labelEl.textContent = 'No Games Selected';
+  } else if (selectedPlugins.length === 1) {
+    labelEl.textContent = selectedPlugins[0].name;
+  } else if (selectedPlugins.length === 2) {
+    labelEl.textContent = `${selectedPlugins[0].shortName || selectedPlugins[0].name}, ${
+      selectedPlugins[1].shortName || selectedPlugins[1].name
+    }`;
+  } else {
+    labelEl.textContent = `${selectedPlugins.length} of ${plugins.length} Games`;
   }
 }
+
+document.getElementById('invGameFilterBtn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const menu = document.getElementById('invGameFilterMenu');
+  setInvGameDropdownOpen(Boolean(menu?.classList.contains('hidden')));
+});
+
+document.getElementById('invGameFilterMenu')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+});
+
+document.getElementById('btnInvGamesAll')?.addEventListener('click', () => {
+  invExcludedGames.clear();
+  saveInvExcludedGames();
+  renderInventoryExplorer();
+});
+
+document.getElementById('btnInvGamesNone')?.addEventListener('click', () => {
+  invExcludedGames.clear();
+  for (const p of state.plugins || []) invExcludedGames.add(p.id);
+  saveInvExcludedGames();
+  renderInventoryExplorer();
+});
+
+document.addEventListener('click', (e) => {
+  const wrap = document.getElementById('invGameFilterDropdown');
+  if (wrap && !wrap.contains(e.target)) {
+    setInvGameDropdownOpen(false);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    setInvGameDropdownOpen(false);
+  }
+});
 
 function getItemUnitPrice(item) {
   return (
@@ -2558,13 +2665,12 @@ function getFilteredInventoryRows() {
   if (!inv || !Array.isArray(inv.items)) return [];
 
   const q = (document.getElementById('invSearch')?.value || '').trim().toLowerCase();
-  const gameFilter = document.getElementById('invGameFilter')?.value || 'all';
   const ruleFilter = document.getElementById('invRuleFilter')?.value || 'all';
   const sortMode = document.getElementById('invSort')?.value || 'price_desc';
   const groupDups = Boolean(document.getElementById('invGroupDuplicates')?.checked);
 
   let filtered = inv.items.filter((item) => {
-    if (gameFilter !== 'all' && item.pluginId !== gameFilter) return false;
+    if (!isInvGameSelected(item.pluginId)) return false;
     if (ruleFilter === 'matched' && !item.ruleMatched) return false;
     if (ruleFilter === 'skipped' && item.ruleMatched) return false;
     if (ruleFilter === 'marketable' && !item.marketable) return false;
@@ -2687,36 +2793,44 @@ function renderInventoryExplorer() {
     if (!availableMarketableKeys.has(k)) state.selectedInvKeys.delete(k);
   }
 
-  const totalUnits = inv.items.reduce((sum, i) => sum + Math.max(1, Number(i.amount || 1)), 0);
-  navPill.textContent = totalUnits.toLocaleString();
+  const totalUnitsAllGames = inv.items.reduce((sum, i) => sum + Math.max(1, Number(i.amount || 1)), 0);
+  navPill.textContent = totalUnitsAllGames.toLocaleString();
   navPill.classList.remove('hidden');
-  fetchBtn.disabled = isFetching || inv.items.length === 0;
-  if (fetchNBtn) fetchNBtn.disabled = isFetching || inv.items.length === 0;
-  if (fetchNInput) fetchNInput.disabled = isFetching || inv.items.length === 0;
+
+  const visibleGameItems = inv.items.filter((i) => isInvGameSelected(i.pluginId));
+  const totalUnits = visibleGameItems.reduce((sum, i) => sum + Math.max(1, Number(i.amount || 1)), 0);
+  fetchBtn.disabled = isFetching || visibleGameItems.length === 0;
+  if (fetchNBtn) fetchNBtn.disabled = isFetching || visibleGameItems.length === 0;
+  if (fetchNInput) fetchNInput.disabled = isFetching || visibleGameItems.length === 0;
   updateFetchNChartsLabel();
 
-  // Summary stats (stack-aware!)
+  // Summary stats (stack-aware, scoped to the games selected in the Inventory game filter!)
   let totalEstUsd = 0;
-  for (const item of inv.items) {
+  let marketableUnits = 0;
+  let matchedUnits = 0;
+  for (const item of visibleGameItems) {
+    const amt = Math.max(1, Number(item.amount || 1));
     const unit = getItemUnitPrice(item);
-    if (unit !== null) totalEstUsd += unit * Math.max(1, Number(item.amount || 1));
+    if (unit !== null) totalEstUsd += unit * amt;
+    if (item.marketable) marketableUnits += amt;
+    matchedUnits += Math.max(0, Number(item.sellableAmount || 0));
   }
-  const uniqueKeys = new Set(inv.items.map((i) => `${i.appId}:${i.marketHashName}`));
+  const uniqueKeys = new Set(visibleGameItems.map((i) => `${i.appId}:${i.marketHashName}`));
   const pricedUnique = new Set(
-    inv.items.filter((i) => getItemUnitPrice(i) !== null).map((i) => `${i.appId}:${i.marketHashName}`)
+    visibleGameItems.filter((i) => getItemUnitPrice(i) !== null).map((i) => `${i.appId}:${i.marketHashName}`)
   );
 
   document.getElementById('invStatTotal').textContent = totalUnits.toLocaleString();
-  document.getElementById('invStatUnique').textContent = `${uniqueKeys.size} unique · ${inv.items.length} stack(s)`;
+  document.getElementById('invStatUnique').textContent = `${uniqueKeys.size} unique · ${visibleGameItems.length} stack(s)`;
   document.getElementById('invStatPriced').textContent = `${pricedUnique.size} / ${uniqueKeys.size}`;
-  document.getElementById('invStatMarketable').textContent = `${(inv.summary?.marketableCount || 0).toLocaleString()} marketable`;
+  document.getElementById('invStatMarketable').textContent = `${marketableUnits.toLocaleString()} marketable`;
   document.getElementById('invStatValue').textContent = formatUsd(totalEstUsd);
-  document.getElementById('invStatMatched').textContent = (inv.summary?.matchedRuleCount || 0).toLocaleString();
+  document.getElementById('invStatMatched').textContent = matchedUnits.toLocaleString();
   const errNote =
     Array.isArray(inv.errors) && inv.errors.length > 0
       ? ` <span style="color:#ffa198">(${esc(inv.errors.join(' | '))})</span>`
       : '';
-  document.getElementById('invSubtitle').innerHTML = `Loaded ${totalUnits.toLocaleString()} item(s) across ${inv.items.length} stack(s) at ${new Date(
+  document.getElementById('invSubtitle').innerHTML = `Loaded ${totalUnitsAllGames.toLocaleString()} item(s) across ${inv.items.length} stack(s) at ${new Date(
     inv.loadedAt
   ).toLocaleTimeString()} (${inv.demoMode ? 'Demo Inventory' : 'Steam Inventory'}). Prices &amp; trends stay saved while you own an item and auto-delete once sold out.${errNote}`;
 
@@ -3733,7 +3847,7 @@ document.getElementById('btnStopFetchPrices').addEventListener('click', async ()
   toast('Stopping batch price lookup...', 'info');
 });
 
-['invSearch', 'invGameFilter', 'invRuleFilter', 'invSort', 'invGroupDuplicates'].forEach((id) => {
+['invSearch', 'invRuleFilter', 'invSort', 'invGroupDuplicates'].forEach((id) => {
   const el = document.getElementById(id);
   if (el) {
     el.addEventListener(id === 'invSearch' ? 'input' : 'change', renderInventoryExplorer);

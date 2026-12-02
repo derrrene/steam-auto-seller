@@ -1866,4 +1866,39 @@ test('Bongo Cat plugin: parses AppID 3419430 quality/itemslot/event tags, sells 
   });
   assert.equal(eventMatch.matched, false);
   assert.match(eventMatch.reasons[0], /Event item/i);
+
+  // Verify disabling a Game Plugin does NOT hide its items from Full Inventory Explorer!
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sas-inv-indep-'));
+  try {
+    const store = new ConfigStore({ dataDir: tmpDir, scryptParams: { N: 16384, r: 8, p: 1 } });
+    store.setupVault('InvIndepPass123!');
+    store.ensurePluginDefaults([bananaPlugin, bongoCatPlugin]);
+    store.updatePluginConfig('bongo_cat', { ...bongoCatPlugin.defaultConfig, enabled: false });
+    store.updateConfig({ general: { demoMode: true } });
+
+    const mockPricing = {
+      getCachedSummary: () => null,
+      getActiveAccountCacheKey: () => 'demo',
+      pruneUnownedItems: () => {},
+    };
+    const mockPluginMgr = {
+      getAll: () => [bananaPlugin, bongoCatPlugin],
+      get: (id) => (id === 'banana' ? bananaPlugin : id === 'bongo_cat' ? bongoCatPlugin : null),
+    };
+    const seller = new AutoSellerService({
+      steamClient: { isLoggedIn: () => false, walletCurrency: getCurrencyInfo(1) },
+      pricingEngine: mockPricing,
+      confirmationManager: {},
+      pluginManager: mockPluginMgr,
+      configStore: store,
+    });
+
+    const fullInv = await seller.loadFullInventory();
+    const bongoLoaded = fullInv.items.filter((i) => i.pluginId === 'bongo_cat');
+    assert.ok(bongoLoaded.length > 0, 'Disabled plugin items must still appear in Full Inventory');
+    assert.equal(bongoLoaded[0].ruleMatched, false);
+    assert.match(bongoLoaded[0].ruleReasons[0], /Auto-Sell plugin disabled/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
