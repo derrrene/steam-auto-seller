@@ -103,6 +103,7 @@ export const DEFAULT_CONFIG = {
     roleMode: 'auto',
     udpPort: 34567,
     failoverTimeoutSec: 20,
+    peerIps: [],
   },
   plugins: {},
   disabledPlugins: [],
@@ -2234,6 +2235,15 @@ export class ConfigStore {
     cl.roleMode = cl.roleMode === 'standby_only' ? 'standby_only' : 'auto';
     cl.udpPort = Math.round(clampNum(cl.udpPort, 1024, 65535, 34567));
     cl.failoverTimeoutSec = Math.round(clampNum(cl.failoverTimeoutSec, 10, 300, 20));
+    cl.peerIps = Array.isArray(cl.peerIps)
+      ? Array.from(
+          new Set(
+            cl.peerIps
+              .map((s) => stripControlChars(String(s || '')).trim())
+              .filter((s) => /^[0-9a-zA-Z.:-]{3,64}$/.test(s))
+          )
+        ).slice(0, 16)
+      : [];
 
     clean.disabledPlugins = Array.from(
       new Set(clean.disabledPlugins.map((id) => String(id).trim()).filter(Boolean))

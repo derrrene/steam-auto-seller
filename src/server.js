@@ -909,6 +909,14 @@ async function bootstrap() {
       if (req.body.udpPort !== undefined) {
         nextPatch.udpPort = Number(req.body.udpPort);
       }
+      if (req.body.peerIps !== undefined) {
+        nextPatch.peerIps = Array.isArray(req.body.peerIps)
+          ? req.body.peerIps
+          : String(req.body.peerIps || '')
+              .split(/[\s,]+/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+      }
 
       const updated = configStore.updateConfig({ cluster: nextPatch });
       const portOrEnableChanged =

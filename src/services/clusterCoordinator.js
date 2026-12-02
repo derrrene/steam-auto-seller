@@ -105,8 +105,10 @@ export function getLanBroadcastAddresses() {
         const maskParts = info.netmask.split('.').map(Number);
         if (ipParts.length !== 4 || maskParts.length !== 4) continue;
         if (ipParts.some((n) => !Number.isInteger(n)) || maskParts.some((n) => !Number.isInteger(n))) continue;
+        // Skip /32 point-to-point / VPN interfaces (e.g. Tailscale 255.255.255.255) whose "broadcast" is just self
+        if (maskParts.every((m) => m === 255)) continue;
         const bcast = ipParts.map((ip, idx) => (ip | (~maskParts[idx] & 255)) & 255).join('.');
-        if (bcast !== '0.0.0.0') targets.add(bcast);
+        if (bcast !== '0.0.0.0' && bcast !== info.address) targets.add(bcast);
       }
     }
   } catch {
@@ -223,6 +225,9 @@ export class ClusterCoordinator extends EventEmitter {
       10,
       Math.min(300, Math.round(Number(cfg.failoverTimeoutSec ?? DEFAULT_FAILOVER_TIMEOUT_SEC)))
     );
+    const peerIps = Array.isArray(cfg.peerIps)
+      ? cfg.peerIps.map((s) => String(s || '').trim()).filter(Boolean)
+      : [];
     return {
       enabled: cfg.enabled !== false,
       nodeName,
@@ -230,6 +235,7 @@ export class ClusterCoordinator extends EventEmitter {
       roleMode,
       udpPort,
       failoverTimeoutSec,
+      peerIps,
     };
   }
 
@@ -353,12 +359,12 @@ export class ClusterCoordinator extends EventEmitter {
     this.start();
   }
 
-  sendHeartbeat(type = 'heartbeat') {
+  sendHeartbeat(type = 'heartbeat', extraTargets = []) {
     if (!this._running || !this.socket || !this.socketBound) return;
-    this._broadcastPacket(type);
+    this._broadcastPacket(type, extraTargets);
   }
 
-  _broadcastPacket(type = 'heartbeat') {
+  _broadcastPacket(type = 'heartbeat', extraTargets = []) {
     const key = this._getActiveClusterKey();
     if (!key || !this.socket || !this.socketBound) return;
     const cCfg = this._getClusterConfig();
@@ -375,10 +381,39 @@ export class ClusterCoordinator extends EventEmitter {
     } catch {
       return;
     }
-    const targets = getLanBroadcastAddresses();
-    for (const addr of targets) {
+
+    // Build deduplicated target list: LAN broadcasts + direct unicast to every known/configured peer
+    // (Unicast replies pass through Wi-Fi broadcast filters and stateful firewalls like Linux ufw!)
+    const targetPairs = new Map(); // "ip:port" -> { address, port }
+    const addTarget = (address, port = cCfg.udpPort) => {
+      const addr = String(address || '').trim();
+      const p = Number(port) || cCfg.udpPort;
+      if (!addr || p < 1 || p > 65535) return;
+      targetPairs.set(`${addr}:${p}`, { address: addr, port: p });
+    };
+
+    for (const addr of getLanBroadcastAddresses()) {
+      addTarget(addr, cCfg.udpPort);
+    }
+    for (const peer of this.peers.values()) {
+      if (peer.address) {
+        addTarget(peer.address, peer.port || cCfg.udpPort);
+        if (peer.port && peer.port !== cCfg.udpPort) {
+          addTarget(peer.address, cCfg.udpPort);
+        }
+      }
+    }
+    for (const ip of cCfg.peerIps || []) {
+      addTarget(ip, cCfg.udpPort);
+    }
+    for (const t of extraTargets || []) {
+      if (typeof t === 'string') addTarget(t, cCfg.udpPort);
+      else if (t && t.address) addTarget(t.address, t.port || cCfg.udpPort);
+    }
+
+    for (const { address, port } of targetPairs.values()) {
       try {
-        this.socket.send(packet, 0, packet.length, cCfg.udpPort, addr, () => {
+        this.socket.send(packet, 0, packet.length, port, address, () => {
           // Ignore transient per-interface UDP send errors (e.g., VPN or disconnected NIC)
         });
       } catch {
@@ -404,7 +439,11 @@ export class ClusterCoordinator extends EventEmitter {
       return;
     }
 
-    const isNew = !this.peers.has(msg.nodeId);
+    const prev = this.peers.get(msg.nodeId);
+    const isNew = !prev;
+    const peerAddress = rinfo?.address || prev?.address || '';
+    const peerPort = Number(rinfo?.port || 0) || prev?.port || this._getClusterConfig().udpPort;
+
     this.peers.set(msg.nodeId, {
       nodeId: String(msg.nodeId),
       nodeName: String(msg.nodeName || 'Peer PC').slice(0, 64),
@@ -416,17 +455,19 @@ export class ClusterCoordinator extends EventEmitter {
       isSelling: Boolean(msg.isSelling),
       activeJobId: msg.activeJobId || null,
       sdaCount: Number(msg.sdaCount || 0),
-      address: rinfo?.address || '',
+      address: peerAddress,
+      port: peerPort,
       lastSeenAt: Date.now(),
     });
 
+    const directReply = peerAddress ? [{ address: peerAddress, port: peerPort }] : [];
     if (isNew) {
       logger.info(
         'cluster',
-        `Discovered LAN peer "${msg.nodeName || msg.nodeId}" (${rinfo?.address || 'LAN'}, priority ${msg.priority}).`
+        `Discovered LAN peer "${msg.nodeName || msg.nodeId}" (${peerAddress || 'LAN'}, priority ${msg.priority}).`
       );
-      // Reply immediately so the new peer discovers us right away without waiting 4s
-      this.sendHeartbeat();
+      // Reply immediately via direct unicast + broadcast so the peer discovers us right away!
+      this.sendHeartbeat('heartbeat', directReply);
     }
     this._emitIfChanged(isNew);
   }

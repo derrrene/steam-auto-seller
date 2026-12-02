@@ -1354,6 +1354,10 @@
                     <input type="number" id="clusterFailoverSec" min="10" max="300" step="1" value="20" />
                   </label>
                 </div>
+                <label class="field">
+                  <span>Direct Peer IPs (optional — comma-separated, e.g. LAN or Tailscale IP if router/firewall blocks broadcast)</span>
+                  <input type="text" id="clusterPeerIps" placeholder="e.g. 192.168.1.200" />
+                </label>
                 <div class="btn-row">
                   <button type="submit" class="btn primary" id="btnSaveClusterConfig">Save Device Settings</button>
                 </div>

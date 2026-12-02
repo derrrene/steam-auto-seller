@@ -5873,6 +5873,7 @@ function renderClusterSettings() {
   setVal('clusterPriority', cfg.priority ?? c.self?.priority ?? 100);
   setVal('clusterRoleMode', cfg.roleMode || c.self?.roleMode || 'auto');
   setVal('clusterFailoverSec', cfg.failoverTimeoutSec ?? c.failoverTimeoutSec ?? 20);
+  setVal('clusterPeerIps', Array.isArray(cfg.peerIps) ? cfg.peerIps.join(', ') : '');
 
   if (nodesEl) {
     const nodes = Array.isArray(c.nodes) ? c.nodes : [];
@@ -5905,7 +5906,7 @@ function renderClusterSettings() {
               </div>
               <div class="badges-row">
                 ${n.isSelling ? '<span class="plan-badge hold">Selling Now</span>' : ''}
-                ${n.steamConnected ? '<span class="tag-badge" style="color:var(--green)">Steam Online</span>' : '<span class="tag-badge">Steam Offline</span>'}
+                ${n.steamConnected ? '<span class="tag-badge" style="color:var(--green)">Steam Connected</span>' : '<span class="tag-badge">Steam Not Connected</span>'}
                 ${roleTag}
               </div>
             </div>
@@ -5940,6 +5941,10 @@ document.getElementById('clusterConfigForm')?.addEventListener('submit', async (
     priority: Number(document.getElementById('clusterPriority')?.value || 100),
     roleMode: document.getElementById('clusterRoleMode')?.value || 'auto',
     failoverTimeoutSec: Number(document.getElementById('clusterFailoverSec')?.value || 20),
+    peerIps: (document.getElementById('clusterPeerIps')?.value || '')
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
   if (btn) {
     btn.disabled = true;
