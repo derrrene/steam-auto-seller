@@ -1,5 +1,6 @@
 # Dependencies
 node_modules/
+package-lock.json
 
 # Local secrets, vault, auth tokens, and user data (NEVER commit!)
 data/
