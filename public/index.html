@@ -326,7 +326,11 @@
             </div>
             <div class="card-actions">
               <button class="btn primary" id="btnLoadInventory">Load Inventory</button>
-              <button class="btn secondary" id="btnFetchAllPrices" disabled>Fetch Prices for Filtered</button>
+              <div class="chart-batch-control" title="Load prices &amp; 7d charts for a specific number of items (skips already-loaded charts first)">
+                <input type="number" id="inputFetchChartCount" min="1" max="500" step="1" value="10" aria-label="Number of charts to load" />
+                <button class="btn secondary" id="btnFetchNCharts" disabled>Load Next 10 Charts</button>
+              </div>
+              <button class="btn secondary" id="btnFetchAllPrices" disabled>Load All Filtered</button>
               <button class="btn danger hidden" id="btnStopFetchPrices">Stop Fetching</button>
               <button class="btn success" id="btnInvSellSelected" disabled>Sell Selected (0)</button>
             </div>

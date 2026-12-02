@@ -2650,6 +2650,8 @@ function renderInventoryExplorer() {
   const navPill = document.getElementById('navInventoryCount');
   const tbody = document.getElementById('inventoryTableBody');
   const fetchBtn = document.getElementById('btnFetchAllPrices');
+  const fetchNBtn = document.getElementById('btnFetchNCharts');
+  const fetchNInput = document.getElementById('inputFetchChartCount');
   const stopBtn = document.getElementById('btnStopFetchPrices');
   const selectAllChk = document.getElementById('chkInvSelectAll');
 
@@ -2662,6 +2664,8 @@ function renderInventoryExplorer() {
     if (selectAllChk) selectAllChk.checked = false;
     navPill.classList.add('hidden');
     fetchBtn.disabled = true;
+    if (fetchNBtn) fetchNBtn.disabled = true;
+    if (fetchNInput) fetchNInput.disabled = true;
     document.getElementById('invStatTotal').textContent = '0';
     document.getElementById('invStatUnique').textContent = '0 unique items';
     document.getElementById('invStatPriced').textContent = '0';
@@ -2687,6 +2691,9 @@ function renderInventoryExplorer() {
   navPill.textContent = totalUnits.toLocaleString();
   navPill.classList.remove('hidden');
   fetchBtn.disabled = isFetching || inv.items.length === 0;
+  if (fetchNBtn) fetchNBtn.disabled = isFetching || inv.items.length === 0;
+  if (fetchNInput) fetchNInput.disabled = isFetching || inv.items.length === 0;
+  updateFetchNChartsLabel();
 
   // Summary stats (stack-aware!)
   let totalEstUsd = 0;
@@ -3621,19 +3628,56 @@ async function triggerLoadInventory(silent = false) {
 
 document.getElementById('btnLoadInventory').addEventListener('click', () => triggerLoadInventory(false));
 
-document.getElementById('btnFetchAllPrices').addEventListener('click', async () => {
+function getFetchChartBatchCount() {
+  const inp = document.getElementById('inputFetchChartCount');
+  const raw = Math.round(Number(inp?.value || 10));
+  return Math.max(1, Math.min(500, Number.isFinite(raw) ? raw : 10));
+}
+
+function updateFetchNChartsLabel() {
+  const btn = document.getElementById('btnFetchNCharts');
+  if (!btn) return;
+  const n = getFetchChartBatchCount();
+  btn.textContent = `Load Next ${n} Chart${n === 1 ? '' : 's'}`;
+}
+
+async function runInventoryChartFetch({ maxCount = null } = {}) {
   const rows = getFilteredInventoryRows();
   if (rows.length === 0) return toast('No items in current filter.', 'info');
+
+  // Deduplicate unique items in current filter/sort order
+  const uniqueRows = [];
+  const seen = new Set();
+  for (const r of rows) {
+    if (!r?.marketHashName) continue;
+    const k = `${r.appId}:${r.marketHashName}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    uniqueRows.push(r);
+  }
+
+  let targetRows = uniqueRows;
+  if (maxCount !== null && Number.isFinite(maxCount) && maxCount > 0) {
+    // Prioritize items that do NOT have a full price chart loaded yet
+    const unpriced = uniqueRows.filter(
+      (r) => !r.marketSummary?.hasFullHistory || getItemUnitPrice(r) === null
+    );
+    const pool = unpriced.length > 0 ? unpriced : uniqueRows;
+    targetRows = pool.slice(0, maxCount);
+  }
+
+  if (targetRows.length === 0) return toast('No items to fetch prices for.', 'info');
+
   const wrap = document.getElementById('priceProgressWrap');
   wrap.classList.remove('hidden');
-  document.getElementById('priceProgressText').textContent = `Starting price lookup for ${rows.length} item(s)...`;
+  document.getElementById('priceProgressText').textContent = `Starting price & chart lookup for ${targetRows.length} unique item(s)...`;
   document.getElementById('priceProgressFill').style.width = '0%';
 
   try {
     const res = await api('/api/inventory/fetch-prices', {
       method: 'POST',
       body: JSON.stringify({
-        items: rows.map((r) => ({
+        items: targetRows.map((r) => ({
           appId: r.appId,
           pluginId: r.pluginId,
           marketHashName: r.marketHashName,
@@ -3644,10 +3688,44 @@ document.getElementById('btnFetchAllPrices').addEventListener('click', async () 
     });
     if (res.inventory) state.inventory = res.inventory;
     renderInventoryExplorer();
-    toast(`Loaded prices for ${res.summary.completed}/${res.summary.total} unique item(s).`, 'success');
+    toast(`Loaded prices & charts for ${res.summary.completed}/${res.summary.total} unique item(s).`, 'success');
   } catch (err) {
     toast(err.message, 'error');
   }
+}
+
+(() => {
+  const inp = document.getElementById('inputFetchChartCount');
+  if (inp) {
+    try {
+      const saved = Number(localStorage.getItem('sas_fetch_chart_count'));
+      if (Number.isInteger(saved) && saved >= 1 && saved <= 500) {
+        inp.value = String(saved);
+      }
+    } catch {}
+    updateFetchNChartsLabel();
+    inp.addEventListener('input', () => {
+      updateFetchNChartsLabel();
+      try {
+        localStorage.setItem('sas_fetch_chart_count', String(getFetchChartBatchCount()));
+      } catch {}
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const btn = document.getElementById('btnFetchNCharts');
+        if (btn && !btn.disabled) btn.click();
+      }
+    });
+  }
+})();
+
+document.getElementById('btnFetchNCharts')?.addEventListener('click', () => {
+  runInventoryChartFetch({ maxCount: getFetchChartBatchCount() });
+});
+
+document.getElementById('btnFetchAllPrices').addEventListener('click', () => {
+  runInventoryChartFetch({ maxCount: null });
 });
 
 document.getElementById('btnStopFetchPrices').addEventListener('click', async () => {

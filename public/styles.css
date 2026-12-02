@@ -1460,3 +1460,30 @@ input:focus, select:focus, textarea:focus {
 .settings-subpanel.active {
   display: block;
 }
+
+/* Inventory Load Next N Charts batch control */
+.chart-batch-control {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+.chart-batch-control input[type="number"] {
+  width: 64px;
+  border: none;
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text);
+  padding: 6px 8px;
+  font-size: 13px;
+  text-align: center;
+}
+
+.chart-batch-control .btn {
+  border: none;
+  border-radius: 0;
+}
